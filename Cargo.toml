@@ -2,7 +2,28 @@
 name = "twinpeaks"
 version = "0.1.0"
 edition = "2024"
-description = "Placeholder for Twinpeaks, a planned library for compact signatures over digest sequences with verifiable truncation."
+rust-version = "1.91"
+description = "Twin Peaks: compact dyadic Merkle + GGM blinded signatures over digest sequences with keyless slicing and redaction."
 license = "MIT"
+keywords = ["cryptography", "signatures", "merkle", "mmr", "redaction"]
+categories = ["cryptography", "data-structures", "no-std"]
+
+[lib]
+
+[features]
+default = ["std", "rand"]
+std = ["blake3/std", "ed25519-dalek/std"]
+rand = ["dep:getrandom"]
 
 [dependencies]
+blake3 = { version = "1.8.7", default-features = false }
+ed25519-dalek = { version = "2.2.0", default-features = false }
+zeroize = { version = "1.9.0", default-features = false }
+verus_builtin_macros = "=0.0.0-2026-11-01-0251"
+getrandom = { version = "0.4", optional = true }
+
+[dev-dependencies]
+ed25519-dalek = { version = "2.2.0", features = ["rand_core"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

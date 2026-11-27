@@ -1,0 +1,22 @@
+{
+  "src/trusted/blake3_boundary.rs": {
+    "sha256": "565f26bf0e5ba66d9e43864d225e7892494c999530ea855f77fd936f3a01895e",
+    "contracts": [
+      "BLAKE3-KEYED-1"
+    ]
+  },
+  "src/trusted/ed25519_boundary.rs": {
+    "sha256": "24e6b99c5759f5aefbbd868c48e48b330ab0964847721cc5e766cd1cf27bd88e",
+    "contracts": [
+      "ED25519-TYPE-1",
+      "ED25519-KEY-1",
+      "ED25519-VERIFY-1"
+    ]
+  },
+  "src/trusted/zeroize_boundary.rs": {
+    "sha256": "64b097ef7f7f8c58208ebf9efcb6b923a03536e2797899f93f055a66972ab407",
+    "contracts": [
+      "ZEROIZE-1"
+    ]
+  }
+}

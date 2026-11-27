@@ -1,0 +1,12 @@
+[package]
+name = "twinpeaks-verification-deps"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+blake3 = { version = "=1.8.8", default-features = false }
+ed25519-dalek = { version = "=2.2.0", default-features = false }
+zeroize = { version = "=1.9.2", default-features = false }
