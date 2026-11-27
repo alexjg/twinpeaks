@@ -4,32 +4,17 @@
   and `SequenceTracker` loose-step admission with non-blocking §7.2 fallback and `.advanced`
   peak-stack invariant preservation (§7.1–§7.2).
 -/
-import TwinPeaks.Slicing
+import TwinPeaks.Spec
+import TwinPeaks.Impl.Slicing
 
 namespace TwinPeaks
 
-/-- One leaf in a writer's sequence: either an own commit (`isOwn = true`) or an adopted
-    same-author commit (`isOwn = false`) (§3.1). -/
-structure LeafEntry (Digest : Type) where
-  isOwn  : Bool
-  digest : Digest
-  deriving DecidableEq, Repr
+open TwinPeaks.Spec
 
-/-- A strict, transitive, irreflexive causal ancestor relation on commits (§1). -/
-structure CausalOrder {Digest : Type} (anc : Digest → Digest → Prop) : Prop where
-  irrefl : ∀ d, ¬ anc d d
-  trans  : ∀ a b c, anc a b → anc b c → anc a c
+abbrev LeafEntry := Spec.SequenceEntry
+abbrev appendWriterStep := @Spec.appendSequenceStep
 
-/-- `D` is ancestor-closed (`y ∈ D` and `x ∈ Anc(y)` implies `x ∈ D`). -/
-def AncestorClosed {Digest : Type} (anc : Digest → Digest → Prop) (D : Digest → Prop) : Prop :=
-  ∀ x y, D y → anc x y → D x
-
-/-- Pairwise distinct elements (`Nodup` without external imports). -/
-inductive DistinctList {α : Type} : List α → Prop where
-  | nil : DistinctList []
-  | cons {x : α} {xs : List α} : x ∉ xs → DistinctList xs → DistinctList (x :: xs)
-
-theorem DistinctList.append {α : Type} {xs ys : List α}
+theorem Spec.DistinctList.append {α : Type} {xs ys : List α}
     (hx : DistinctList xs) (hy : DistinctList ys)
     (hdisj : ∀ a ∈ xs, a ∉ ys) : DistinctList (xs ++ ys) := by
   induction hx with
@@ -42,17 +27,6 @@ theorem DistinctList.append {α : Type} {xs ys : List α}
     rcases hmem with h1 | h2
     · exact hnot h1
     · exact hdisj x (List.mem_cons_self ..) h2
-
-/-- Writer sequence invariants `S1` (authorship), `S2` (causality), and `S3` (no duplicates) (§3.1). -/
-structure ValidSequence {Digest PubKey : Type}
-    (authorOf : Digest → PubKey)
-    (anc : Digest → Digest → Prop)
-    (author : PubKey)
-    (seq : List (LeafEntry Digest)) : Prop where
-  s1_auth : ∀ e ∈ seq, authorOf e.digest = author
-  s2_causal : ∀ (i j : Nat) (hi : i < seq.length) (hj : j < seq.length),
-    i < j → (seq[j]).isOwn = true → anc (seq[i]).digest (seq[j]).digest
-  s3_nodup : DistinctList (seq.map LeafEntry.digest)
 
 /-! ### Causal Slicing & Fragment Convexity Theorems (§3.1, §8.3) -/
 
@@ -98,12 +72,6 @@ theorem s2_fragment_own_leaves_convex {Digest PubKey : Type}
 
 /-! ### §6.2 Writer Step Preserves `S1`–`S3` -/
 
-/-- Append `adopted` digests followed by own commit `c` to `seq` (§6.2 Step 1). -/
-def appendWriterStep {Digest : Type}
-    (seq : List (LeafEntry Digest)) (adopted : List Digest) (c : Digest) :
-    List (LeafEntry Digest) :=
-  seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c]
-
 /-- **§6.2 Writer Step Invariant Preservation:**
     Appending adopted digests `x_0 … x_{m-1}` followed by own commit `c` preserves `S1`, `S2`,
     and `S3` (`ValidSequence`). -/
@@ -117,10 +85,10 @@ theorem appendWriterStep_preserves_valid {Digest PubKey : Type}
     (hprev_anc : ∀ e ∈ seq, anc e.digest c)
     (had_auth : ∀ x ∈ adopted, authorOf x = author)
     (had_anc : ∀ x ∈ adopted, anc x c)
-    (had_fresh : ∀ x ∈ adopted, x ∉ seq.map LeafEntry.digest)
+    (had_fresh : ∀ x ∈ adopted, x ∉ seq.map SequenceEntry.digest)
     (had_nodup : DistinctList adopted) :
     ValidSequence authorOf anc author (appendWriterStep seq adopted c) := by
-  have hc_not_seq : c ∉ seq.map LeafEntry.digest := by
+  have hc_not_seq : c ∉ seq.map SequenceEntry.digest := by
     intro hmem
     rw [List.mem_map] at hmem
     rcases hmem with ⟨e, he, heq⟩
@@ -130,35 +98,35 @@ theorem appendWriterStep_preserves_valid {Digest PubKey : Type}
   have hc_not_ad : c ∉ adopted := fun hmem => hcausal.irrefl c (had_anc c hmem)
   refine ⟨?_, ?_, ?_⟩
   · intro e he
-    dsimp [appendWriterStep] at he
+    dsimp [appendWriterStep, Spec.appendSequenceStep] at he
     simp only [List.mem_append, List.mem_map, List.mem_singleton] at he
     rcases he with (he_seq | ⟨x, hx, rfl⟩) | rfl
     · exact hv.s1_auth e he_seq
     · exact had_auth x hx
     · exact hc_auth
   · intro i j hi hj hij hown_j
-    dsimp [appendWriterStep] at hi hj hown_j ⊢
+    dsimp [appendWriterStep, Spec.appendSequenceStep] at hi hj hown_j ⊢
     let n := seq.length
     let m := adopted.length
-    have hlen : (seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c]).length =
+    have hlen : (seq ++ adopted.map (SequenceEntry.mk false) ++ [SequenceEntry.mk true c]).length =
         n + m + 1 := by simp [n, m, Nat.add_assoc]
     by_cases hj_last : j = n + m
-    · have hej : (seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c])[j] =
-          LeafEntry.mk true c := by
+    · have hej : (seq ++ adopted.map (SequenceEntry.mk false) ++ [SequenceEntry.mk true c])[j] =
+          SequenceEntry.mk true c := by
         subst hj_last
         rw [List.getElem_append_right (by simp only [List.length_append, List.length_map]; exact Nat.le_refl _)]
         simp
       rw [hej]
       by_cases hi_seq : i < n
-      · have hei : (seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c])[i] =
+      · have hei : (seq ++ adopted.map (SequenceEntry.mk false) ++ [SequenceEntry.mk true c])[i] =
             seq[i] := by
           rw [List.getElem_append_left (by simp; omega)]
           rw [List.getElem_append_left hi_seq]
         rw [hei]
         exact hprev_anc seq[i] (List.getElem_mem hi_seq)
       · have hi_ad : i - n < m := by omega
-        have hei : (seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c])[i] =
-            LeafEntry.mk false (adopted[i - n]'hi_ad) := by
+        have hei : (seq ++ adopted.map (SequenceEntry.mk false) ++ [SequenceEntry.mk true c])[i] =
+            SequenceEntry.mk false (adopted[i - n]'hi_ad) := by
           rw [List.getElem_append_left (by simp; omega)]
           rw [List.getElem_append_right (by omega)]
           simp [n]
@@ -166,11 +134,11 @@ theorem appendWriterStep_preserves_valid {Digest PubKey : Type}
         exact had_anc (adopted[i - n]'hi_ad) (List.getElem_mem hi_ad)
     · by_cases hj_seq : j < n
       · have hi_seq : i < n := by omega
-        have hej : (seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c])[j] =
+        have hej : (seq ++ adopted.map (SequenceEntry.mk false) ++ [SequenceEntry.mk true c])[j] =
             seq[j] := by
           rw [List.getElem_append_left (by simp; omega)]
           rw [List.getElem_append_left hj_seq]
-        have hei : (seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c])[i] =
+        have hei : (seq ++ adopted.map (SequenceEntry.mk false) ++ [SequenceEntry.mk true c])[i] =
             seq[i] := by
           rw [List.getElem_append_left (by simp; omega)]
           rw [List.getElem_append_left hi_seq]
@@ -178,23 +146,23 @@ theorem appendWriterStep_preserves_valid {Digest PubKey : Type}
         rw [hei]
         exact hv.s2_causal i j hi_seq hj_seq hij hown_j
       · have hj_ad : j - n < m := by omega
-        have hej : (seq ++ adopted.map (LeafEntry.mk false) ++ [LeafEntry.mk true c])[j] =
-            LeafEntry.mk false (adopted[j - n]'hj_ad) := by
+        have hej : (seq ++ adopted.map (SequenceEntry.mk false) ++ [SequenceEntry.mk true c])[j] =
+            SequenceEntry.mk false (adopted[j - n]'hj_ad) := by
           rw [List.getElem_append_left (by simp; omega)]
           rw [List.getElem_append_right (by omega)]
           simp [n]
         rw [hej] at hown_j
         cases hown_j
-  · dsimp [appendWriterStep]
+  · dsimp [appendWriterStep, Spec.appendSequenceStep]
     simp only [List.map_append, List.map_map, List.map_cons, List.map_nil]
     have hmap_id : ∀ xs : List Digest,
-        List.map (LeafEntry.digest ∘ LeafEntry.mk false) xs = xs := by
+        List.map (SequenceEntry.digest ∘ SequenceEntry.mk false) xs = xs := by
       intro xs
       induction xs with
       | nil => rfl
       | cons _ _ ih => simp [Function.comp, ih]
     rw [hmap_id]
-    have hd1 : DistinctList (seq.map LeafEntry.digest ++ adopted) :=
+    have hd1 : DistinctList (seq.map SequenceEntry.digest ++ adopted) :=
       hv.s3_nodup.append had_nodup (fun x hx₁ hx₂ => had_fresh x hx₂ hx₁)
     refine hd1.append (DistinctList.cons (by simp) DistinctList.nil) ?_
     intro x hx₁ hx₂

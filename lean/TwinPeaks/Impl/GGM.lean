@@ -2,7 +2,7 @@
   GGM binary seed tree, `deriveSubseed`, bounded-stack block salt streaming,
   wide-seed vs. sub-block seed equivalence, and symbolic redaction secrecy (§3.2, §5, §9.2).
 -/
-import TwinPeaks.Blocks
+import TwinPeaks.Impl.Blocks
 
 namespace TwinPeaks
 

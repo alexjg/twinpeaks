@@ -6,7 +6,7 @@
   - `redact = true` seed confinement (`sliceProof_redact_wideSeeds_false`), and
   - End-to-end slicing completeness (`sliceProof_verifies`).
 -/
-import TwinPeaks.Proof
+import TwinPeaks.Impl.Proof
 
 namespace TwinPeaks
 

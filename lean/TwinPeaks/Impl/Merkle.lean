@@ -3,7 +3,7 @@
   working-memory bounds (§10), collision-resistant soundness (§9.1), and
   §8.1 Step 1 node-recording completeness & soundness for nested slicing.
 -/
-import TwinPeaks.Blocks
+import TwinPeaks.Impl.Blocks
 
 namespace TwinPeaks
 

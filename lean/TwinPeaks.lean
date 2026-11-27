@@ -1,7 +1,9 @@
-import TwinPeaks.Blocks
-import TwinPeaks.GGM
-import TwinPeaks.Merkle
-import TwinPeaks.Proof
-import TwinPeaks.Slicing
-import TwinPeaks.Protocol
-import TwinPeaks.Examples
+import TwinPeaks.Spec
+import TwinPeaks.Impl.Blocks
+import TwinPeaks.Impl.GGM
+import TwinPeaks.Impl.Merkle
+import TwinPeaks.Impl.Proof
+import TwinPeaks.Impl.Slicing
+import TwinPeaks.Impl.Protocol
+import TwinPeaks.Impl.Refinement
+import TwinPeaks.Impl.Examples

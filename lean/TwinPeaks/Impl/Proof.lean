@@ -2,8 +2,8 @@
   \`PeakProof\`, domain-separated §5 stateless single-pass verification, completeness of
   full/reunited peaks (§4.2, §8.2), and collision-resistant + EUF-CMA soundness (§9.1).
 -/
-import TwinPeaks.GGM
-import TwinPeaks.Merkle
+import TwinPeaks.Impl.GGM
+import TwinPeaks.Impl.Merkle
 
 namespace TwinPeaks
 

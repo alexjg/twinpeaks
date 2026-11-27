@@ -6,7 +6,7 @@
   - branch-B fork, nested fork, prefix fork, boundary slice, §7.2 gap fallback, and
   - height-62 sparse proof run-interval slicing (`O(|entries| + |hashes| + height)`, zero OOM!).
 -/
-import TwinPeaks.Protocol
+import TwinPeaks.Impl.Protocol
 
 namespace TwinPeaks.Examples
 
