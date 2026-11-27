@@ -1,5 +1,8 @@
 # Twin Peaks (`twinpeaks`)
 
+> [!CAUTION] 
+> This is entirely LLM generated code
+
 `twinpeaks` is a `no_std + alloc` Rust library for **Twin Peaks Signatures** —
 compact dyadic Merkle + GGM blinded signatures over digest sequences with
 stateless single-pass verification, keyless compaction/reunification, and
