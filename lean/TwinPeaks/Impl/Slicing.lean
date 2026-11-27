@@ -488,7 +488,7 @@ private theorem pairwise_exact_range {α : Type} (key : α → Nat) (x c : Nat) 
         · omega
         · exact ⟨b, hb_as, by omega⟩
 
-private theorem parseRuns_revealed_pairwise
+theorem parseRuns_revealed_pairwise
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (resolve : DigestRef → Digest) (height start : Nat) (wideRoot : Option Seed)
@@ -647,7 +647,7 @@ private theorem sliceRevealedRun_kept_filter {DigestRef Seed : Type}
       rw [ih (pos + 1) ss hlen]
       cases hk : keepIdx pos <;> simp [hk]
 
-private theorem sliceRunsRaw_of_parseRuns
+theorem sliceRunsRaw_of_parseRuns
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (resolve : DigestRef → Digest) (height start : Nat) (wideRoot : Option Seed)

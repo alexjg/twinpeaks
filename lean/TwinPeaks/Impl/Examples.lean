@@ -6,7 +6,7 @@
   - branch-B fork, nested fork, prefix fork, boundary slice, §7.2 gap fallback, and
   - height-62 sparse proof run-interval slicing (`O(|entries| + |hashes| + height)`, zero OOM!).
 -/
-import TwinPeaks.Impl.Protocol
+import TwinPeaks.Impl.Refinement
 
 namespace TwinPeaks.Examples
 
@@ -208,6 +208,42 @@ def sparseHeight62Proof : PeakProof Nat Nat SymSeed SymHash String SymSig :=
     sliced.seeds.length == 1 &&
     sliced.entries == ["d_last"] &&
     verifyProof symOps appDomain sliced id
+  | none => false
+
+-- **End-to-End `Spec.Scheme` Lifecycle Check:**
+-- 1. Stream 8 commits -> `compact` collapses all 8 into 1 compact proof!
+-- 2. Split across two fragments (`redact = false`) -> `reunite` recovers 1 compact proof!
+-- 3. Fork history keeping `["a0", "a1", "a2", "b0", "b1"]` (`forkProofs`) -> redacted & locked!
+def symScheme : Spec.Scheme String Nat Nat String :=
+  Impl.twinPeaksScheme symOps
+
+#guard match symScheme.streamSession appDomain authorSk tabASeedRoot seqALeaves with
+  | some tracker =>
+    match symScheme.compact tracker with
+    | [compact8] =>
+      symScheme.isCompact compact8 &&
+      !symScheme.isRedacted compact8 &&
+      symScheme.verify appDomain compact8 == some (authorPk, seqALeaves) &&
+      -- Boundary split into two fragments (`redact = false`) and keyless reunification:
+      (let inFrag1 := fun (c : String) => c ∈ ["a0", "a1", "a2", "a3", "b0"]
+       match symScheme.slice compact8 inFrag1 false,
+             symScheme.slice compact8 (fun c => !inFrag1 c) false with
+       | some leftFrag, some rightFrag =>
+         match symScheme.reunite leftFrag rightFrag with
+         | some reunited =>
+           symScheme.isCompact reunited &&
+           symScheme.verify appDomain reunited == some (authorPk, seqALeaves)
+         | none => false
+       | _, _ => false) &&
+      -- Fork & redact (`forkProofs`) keeping only branch B's ancestry:
+      (let inForkB := fun (c : String) => c ∈ ["a0", "a1", "a2", "b0", "b1"]
+       match symScheme.forkProofs [compact8] inForkB with
+       | [forked] =>
+         symScheme.isRedacted forked &&
+         (symScheme.reunite forked forked).isNone &&
+         symScheme.verify appDomain forked == some (authorPk, ["a0", "a1", "a2", "b0", "b1"])
+       | _ => false)
+    | _ => false
   | none => false
 
 end TwinPeaks.Examples

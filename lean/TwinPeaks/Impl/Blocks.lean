@@ -548,4 +548,40 @@ theorem validTiling_decreasing_unique {pos rem : Nat} {bs₁ bs₂ : List Peak}
         | cons _ hr => exact hr
       rw [ih htail₂ hd₁' hd₂']
 
+theorem StrictlyDecreasingHeights.length_le {b : Peak} {bs : List Peak}
+    (hd : StrictlyDecreasingHeights (b :: bs)) :
+    (b :: bs).length ≤ b.h + 1 := by
+  induction bs generalizing b with
+  | nil => simp
+  | cons b₂ rest ih =>
+    cases hd with
+    | cons hlt hrest =>
+      have := ih hrest
+      simp only [List.length_cons] at this ⊢
+      omega
+
+theorem peaks_pow2 (h : Nat) : peaks (2 ^ h) = [⟨h, 0⟩] :=
+  cover_aligned_block ⟨h, 0⟩ (Nat.dvd_zero _)
+
+theorem peaks_pow2_length (h : Nat) : (peaks (2 ^ h)).length = 1 := by
+  rw [peaks_pow2]; rfl
+
+theorem peaks_length_le_log2 (n : Nat) (hn : n ≠ 0) :
+    (peaks n).length ≤ Nat.log2 n + 1 := by
+  have hvt := cover_validTiling 0 n
+  have hdec := peaks_decreasing n
+  dsimp [peaks] at hdec ⊢
+  cases hc : cover 0 n with
+  | nil =>
+    rw [hc] at hvt
+    cases hvt
+    exact absurd rfl hn
+  | cons b bs =>
+    rw [hc] at hvt hdec
+    cases hvt with
+    | cons _ _ _ hle _ =>
+      have hbh : b.h ≤ Nat.log2 n := (Nat.le_log2 hn).mpr hle
+      have hlen := hdec.length_le
+      omega
+
 end TwinPeaks
