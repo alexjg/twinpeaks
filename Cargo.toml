@@ -1,0 +1,8 @@
+[package]
+name = "twinpeaks"
+version = "0.1.0"
+edition = "2024"
+description = "Placeholder for Twinpeaks, a planned library for compact signatures over digest sequences with verifiable truncation."
+license = "MIT"
+
+[dependencies]
