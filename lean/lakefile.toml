@@ -1,0 +1,6 @@
+name = "TwinPeaks"
+version = "0.1.0"
+defaultTargets = ["TwinPeaks"]
+
+[[lean_lib]]
+name = "TwinPeaks"
