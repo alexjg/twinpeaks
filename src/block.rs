@@ -14,6 +14,7 @@ pub use verus_proofs::{
     pow2_64_eq, pow2_divides, pow2_mono, pow2_pos, pow2_strict_mono, pow2_u64_shift, spec_cover,
     spec_cover_valid_tiling, spec_peaks, spec_peaks_len_bound, spec_step_height,
     spec_step_height_lt_64, spec_step_height_maximal, spec_step_height_props, valid_tiling,
+    valid_tiling_bounds,
 };
 
 verus! {

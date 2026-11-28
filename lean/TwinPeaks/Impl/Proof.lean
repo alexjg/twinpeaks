@@ -1,18 +1,25 @@
 /-
-  \`PeakProof\`, domain-separated §5 stateless single-pass verification, completeness of
-  full/reunited peaks (§4.2, §8.2), and collision-resistant + EUF-CMA soundness (§9.1).
+  Log proofs for single root: per-peak openings, the bag of peaks (oldest
+  first, with an optional left fold), one signature over `(domain, root, n)`,
+  stateless verification, and collision-resistant + EUF-CMA soundness.
+
+  A log of `n` commits is an MMR whose peaks are `peaks n`. Each peak is
+  opened by explicit runs: a hidden run carries the hashes of its cover, a
+  revealed run carries the seeds of its cover plus its entries. Runs need not
+  alternate, so a revealed region spanning two writer sessions is just two
+  adjacent revealed runs, and no seed ever spans a session boundary.
 -/
 import TwinPeaks.Impl.GGM
 import TwinPeaks.Impl.Merkle
 
 namespace TwinPeaks
 
-/-- Abstract cryptographic operations (§2), including application \`Domain\` separation on \`hashSign\`. -/
-structure CryptoOps (Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type) where
+/-- Abstract cryptographic operations, with application `Domain` separation on `hashSign`. -/
+structure CryptoOps (Domain Digest Hash Seed PubKey PrivKey Sig : Type) where
   hashLeaf : Digest → Seed → Hash
   hashNode : Hash → Hash → Hash
-  hashSign : Domain → Hash → SeqId → Nat → Nat → Hash
-  hashSeq  : Seed → SeqId
+  hashBag  : Hash → Hash → Hash
+  hashSign : Domain → Hash → Nat → Hash
   ggmLeft  : Seed → Nat → Nat → Seed
   ggmRight : Seed → Nat → Nat → Seed
   pubOf    : PrivKey → PubKey
@@ -20,35 +27,17 @@ structure CryptoOps (Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type) wh
   sign     : PrivKey → Hash → Sig
   verify   : PubKey → Hash → Sig → Bool
 
-/-- Standard correctness of \`sign\` / \`verify\` for valid keypairs. -/
-structure LawfulCrypto {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) : Prop where
+/-- Standard correctness of `sign` / `verify` for valid keypairs. -/
+structure LawfulCrypto {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig) : Prop where
   valid_pubOf : ∀ sk, ops.validPub (ops.pubOf sk) = true
   verify_sign : ∀ sk msg, ops.verify (ops.pubOf sk) msg (ops.sign sk msg) = true
 
-/-- Logical \`PeakProof\` structure (§4.1). -/
-structure PeakProof (PubKey SeqId Seed Hash DigestRef Sig : Type) where
-  author      : PubKey
-  seqId       : SeqId
-  height      : Nat
-  start       : Nat
-  firstHidden : Bool
-  runLengths  : List Nat
-  wideSeeds   : Bool
-  seeds       : List Seed
-  hashes      : List Hash
-  entries     : List DigestRef
-  signature   : Sig
-  deriving Repr
+/-! ### Runs -/
 
-/-- Expand \`(firstHidden, runLengths)\` into alternating \`(isHidden, length)\` runs. -/
-def expandRuns : Bool → List Nat → List (Bool × Nat)
-  | _, [] => []
-  | isHid, c :: cs => (isHid, c) :: expandRuns (!isHid) cs
-
-def sumLengths : List Nat → Nat
-  | [] => 0
-  | c :: cs => c + sumLengths cs
+/-- Total length of `(isHidden, length)` runs. -/
+def runsLen (runs : List (Bool × Nat)) : Nat :=
+  runs.foldr (fun rc acc => rc.2 + acc) 0
 
 /-- Pair consecutive leaf indices \`pos, pos + 1, ...\` with values into height-0 peaks. -/
 def unitBlocks {α : Type} (pos : Nat) : List α → List (Peak × α)
@@ -154,411 +143,6 @@ theorem expandBlockSeeds_getElem {Seed : Type}
         simp only [hlenHead]
         exact hget'
 
-/-- Derive (\`wide_seeds = true\`) or consume (\`wide_seeds = false\`) block seeds for a revealed run. -/
-def obtainBlockSeeds {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
-    (height start : Nat) (wideRoot : Option Seed)
-    (bs : List Peak) (seeds : List Seed) : Option (List Seed × List Seed) :=
-  match wideRoot with
-  | some sRoot =>
-    some (bs.map (fun b => deriveSubseed ggmLeft ggmRight height start sRoot b.h b.p), seeds)
-  | none =>
-    if seeds.length < bs.length then none
-    else some (seeds.take bs.length, seeds.drop bs.length)
-
-theorem obtainBlockSeeds_length {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
-    (height start : Nat) (wideRoot : Option Seed)
-    (bs : List Peak) (seeds bSeeds remSeeds : List Seed)
-    (h : obtainBlockSeeds ggmLeft ggmRight height start wideRoot bs seeds =
-      some (bSeeds, remSeeds)) :
-    bSeeds.length = bs.length := by
-  unfold obtainBlockSeeds at h
-  cases wideRoot with
-  | some sRoot =>
-    simp only [Option.some.injEq, Prod.mk.injEq] at h
-    rw [← h.1, List.length_map]
-  | none =>
-    by_cases hlt : seeds.length < bs.length
-    · simp [hlt] at h
-    · simp only [hlt, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
-      rw [← h.1, List.length_take]
-      omega
-
-/-- Parse and hash all runs of a \`PeakProof\` left-to-right (§5 Step 5). -/
-def parseRuns {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (resolve : DigestRef → Digest)
-    (height start : Nat)
-    (wideRoot : Option Seed)
-    (pos : Nat) :
-    List (Bool × Nat) → List Seed → List Hash → List DigestRef →
-      Option (ParseResult Hash DigestRef Seed)
-  | [], seeds, hashes, entries =>
-    some ⟨[], [], seeds, hashes, entries⟩
-  | (true, c) :: rest, seeds, hashes, entries =>
-    let bs := cover pos c
-    if hashes.length < bs.length then none
-    else
-      let curHashes := hashes.take bs.length
-      let remHashes := hashes.drop bs.length
-      let curBlocks := bs.zip curHashes
-      match parseRuns ops resolve height start wideRoot (pos + c) rest seeds remHashes entries with
-      | none => none
-      | some tail =>
-        some { tail with blocks := curBlocks ++ tail.blocks }
-  | (false, c) :: rest, seeds, hashes, entries =>
-    let bs := cover pos c
-    match obtainBlockSeeds ops.ggmLeft ops.ggmRight height start wideRoot bs seeds with
-    | none => none
-    | some (bSeeds, remSeeds) =>
-      if entries.length < c then none
-      else
-        let curEntries := entries.take c
-        let remEntries := entries.drop c
-        let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight (bs.zip bSeeds)
-        let pairs := curEntries.zip salts
-        let leafHashes := pairs.map (fun rs => ops.hashLeaf (resolve rs.1) rs.2)
-        let curBlocks := unitBlocks pos leafHashes
-        let curRevealed := (unitBlocks pos pairs).map (fun x => (x.1.p, x.2.1, x.2.2))
-        match parseRuns ops resolve height start wideRoot (pos + c)
-            rest remSeeds hashes remEntries with
-        | none => none
-        | some tail =>
-          some {
-            tail with
-            blocks := curBlocks ++ tail.blocks
-            revealed := curRevealed ++ tail.revealed
-          }
-
-/-- Exclusive upper bound \`2^64\` (\`1 <<< 64\`) on unsigned 64-bit leaf indices (§1, §5 Step 2). -/
-def maxLeafBound : Nat := 1 <<< 64
-
-theorem maxLeafBound_eq : maxLeafBound = 2 ^ 64 := by
-  unfold maxLeafBound
-  exact Nat.one_shiftLeft 64
-
-/-- Steps 1–3 of §5 Stateless Verification (public key, peak alignment/bounds, and runs). -/
-def headerChecksOk {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig) : Bool :=
-  ops.validPub proof.author &&
-  decide (proof.height < 64) &&
-  (proof.start % (2 ^ proof.height) == 0) &&
-  decide (proof.start + 2 ^ proof.height < maxLeafBound) &&
-  !proof.runLengths.isEmpty &&
-  proof.runLengths.all (fun c => decide (1 ≤ c)) &&
-  (sumLengths proof.runLengths == 2 ^ proof.height) &&
-  !proof.entries.isEmpty
-
-theorem headerChecksOk_unpack {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (h : headerChecksOk ops proof = true) :
-    ops.validPub proof.author = true ∧
-    proof.height < 64 ∧
-    (2 ^ proof.height ∣ proof.start) ∧
-    proof.start + 2 ^ proof.height < 2 ^ 64 ∧
-    sumLengths proof.runLengths = 2 ^ proof.height := by
-  unfold headerChecksOk at h
-  simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, _⟩, _⟩, h7⟩, _⟩
-  rw [maxLeafBound_eq] at h4
-  exact ⟨h1, h2, Nat.dvd_of_mod_eq_zero h3, h4, h7⟩
-
-/-- Exact §5 Stateless Verification of a \`PeakProof\` under \`domain\` (returning the verified
-    Merkle root and revealed \`(index, ref, salt)\` triples when valid). -/
-def verifyProofDetail {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (domain : Domain)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (resolve : DigestRef → Digest) :
-    Option (Hash × List (Nat × DigestRef × Seed)) :=
-  if !headerChecksOk ops proof then none
-  else
-    let optWide : Option (Option Seed × List Seed) :=
-      if proof.wideSeeds then
-        match proof.seeds with
-        | [sRoot] => some (some sRoot, [])
-        | _ => none
-      else
-        some (none, proof.seeds)
-    match optWide with
-    | none => none
-    | some (wideRoot, initSeeds) =>
-      let runs := expandRuns proof.firstHidden proof.runLengths
-      match parseRuns ops resolve proof.height proof.start wideRoot
-          proof.start runs initSeeds proof.hashes proof.entries with
-      | none => none
-      | some parsed =>
-        if !parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty then
-          none
-        else
-          let finalStack := feedBlocks ops.hashNode []
-            (parsed.blocks.map fun bh => (bh.1.h, bh.2))
-          match finalStack with
-          | [(topH, root)] =>
-            if topH == proof.height &&
-               ops.verify proof.author
-                 (ops.hashSign domain root proof.seqId proof.height proof.start)
-                 proof.signature then
-              some (root, parsed.revealed)
-            else none
-          | _ => none
-
-/-- Boolean §5 stateless verifier under \`domain\`. -/
-def verifyProof {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (domain : Domain)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (resolve : DigestRef → Digest) : Bool :=
-  (verifyProofDetail ops domain proof resolve).isSome
-
-/-! ### Core Lemmas on \`parseRuns\` -/
-
-theorem sumLengths_expandRuns (isHid : Bool) (ls : List Nat) :
-    (expandRuns isHid ls).foldr (fun rc acc => rc.2 + acc) 0 = sumLengths ls := by
-  induction ls generalizing isHid with
-  | nil => rfl
-  | cons c cs ih =>
-    simp [expandRuns, sumLengths, ih (!isHid)]
-
-theorem parseRuns_validTiling {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (resolve : DigestRef → Digest)
-    (height start : Nat) (wideRoot : Option Seed)
-    (pos : Nat) (runs : List (Bool × Nat))
-    (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
-    (res : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve height start wideRoot pos runs seeds hashes entries = some res) :
-    ValidTiling pos (runs.foldr (fun rc acc => rc.2 + acc) 0) (res.blocks.map Prod.fst) ∧
-      ∀ idx r salt, (idx, r, salt) ∈ res.revealed →
-        (⟨0, idx⟩, ops.hashLeaf (resolve r) salt) ∈ res.blocks := by
-  induction runs generalizing pos seeds hashes entries res with
-  | nil =>
-    dsimp [parseRuns] at hp
-    injection hp with hres
-    subst hres
-    exact ⟨ValidTiling.nil pos, by intro _ _ _ hm; cases hm⟩
-  | cons head rest ih =>
-    rcases head with ⟨isHid, c⟩
-    cases isHid with
-    | true =>
-      dsimp [parseRuns] at hp
-      split at hp
-      · cases hp
-      · next hlen_ok =>
-        cases hrec : parseRuns ops resolve height start wideRoot (pos + c)
-            rest seeds (hashes.drop (cover pos c).length) entries with
-        | none => simp [hrec] at hp
-        | some tail =>
-          simp only [hrec] at hp
-          injection hp with hres
-          subst hres
-          rcases ih (pos + c) seeds (hashes.drop (cover pos c).length) entries tail hrec with
-            ⟨ht_tail, hrev_tail⟩
-          refine ⟨?_, ?_⟩
-          · simp only [List.map_append]
-            have hzip_fst : ((cover pos c).zip (hashes.take (cover pos c).length)).map Prod.fst =
-                cover pos c := by
-              rw [List.map_fst_zip]
-              simp [Nat.not_lt.mp hlen_ok]
-            rw [hzip_fst]
-            exact (cover_validTiling pos c).append ht_tail
-          · intro idx r salt hm
-            exact List.mem_append_right _ (hrev_tail idx r salt hm)
-    | false =>
-      dsimp [parseRuns] at hp
-      cases hopt : obtainBlockSeeds ops.ggmLeft ops.ggmRight height start wideRoot
-          (cover pos c) seeds with
-      | none => simp [hopt] at hp
-      | some seedPair =>
-        rcases seedPair with ⟨bSeeds, remSeeds⟩
-        simp only [hopt] at hp
-        have hbSeeds_len : bSeeds.length = (cover pos c).length :=
-          obtainBlockSeeds_length _ _ _ _ _ _ _ _ _ hopt
-        split at hp
-        · cases hp
-        · next hent_ok =>
-          cases hrec : parseRuns ops resolve height start wideRoot (pos + c)
-              rest remSeeds hashes (entries.drop c) with
-          | none => simp [hrec] at hp
-          | some tail =>
-            simp only [hrec] at hp
-            injection hp with hres
-            subst hres
-            rcases ih (pos + c) remSeeds hashes (entries.drop c) tail hrec with
-              ⟨ht_tail, hrev_tail⟩
-            let curEntries := entries.take c
-            let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)
-            have hcur_len : curEntries.length = c := by
-              dsimp [curEntries]; rw [List.length_take]; omega
-            have hsalts_len : salts.length = c :=
-              expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c
-                (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len
-            let pairs := curEntries.zip salts
-            have hpairs_len : pairs.length = c := by
-              dsimp [pairs]; simp [hcur_len, hsalts_len]
-            let leafHashes := pairs.map (fun rs => ops.hashLeaf (resolve rs.1) rs.2)
-            have hleaf_len : leafHashes.length = c := by
-              dsimp [leafHashes]; rw [List.length_map, hpairs_len]
-            refine ⟨?_, ?_⟩
-            · simp only [List.map_append]
-              have hvt_cur := unitBlocks_validTiling pos leafHashes
-              rw [hleaf_len] at hvt_cur
-              exact hvt_cur.append ht_tail
-            · intro idx r salt hm
-              simp only [List.mem_append] at hm
-              rcases hm with hm_cur | hm_tail
-              · rw [List.mem_map] at hm_cur
-                rcases hm_cur with ⟨⟨blk, ⟨r', salt'⟩⟩, hblk_mem, heq_tr⟩
-                simp only [Prod.mk.injEq] at heq_tr
-                rcases heq_tr with ⟨rfl, rfl, rfl⟩
-                rw [unitBlocks_mem_iff] at hblk_mem
-                rcases hblk_mem with ⟨i, hi, rfl, hp_i⟩
-                apply List.mem_append_left
-                rw [unitBlocks_mem_iff]
-                refine ⟨i, by rw [List.length_map]; exact hi, rfl, ?_⟩
-                rw [List.getElem_map, ← hp_i]
-              · exact List.mem_append_right _ (hrev_tail idx r salt hm_tail)
-
-/-! ### Cryptographic Soundness / Unforgeability Theorem (§9.1) -/
-
-/-- Record of an honest peak signed by \`author\` under \`(domain, seqId, height, start)\`. -/
-structure SignedPeak (Domain Digest Seed SeqId PubKey : Type) where
-  domain  : Domain
-  author  : PubKey
-  seqId   : SeqId
-  height  : Nat
-  start   : Nat
-  sRoot   : Seed
-  digests : Nat → Digest
-
-/-- Cryptographic collision-resistance + EUF-CMA assumptions (§9.1). -/
-structure SoundCrypto {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (signedPool : List (SignedPeak Domain Digest Seed SeqId PubKey)) : Prop where
-  leaf_inj : ∀ d₁ s₁ d₂ s₂, ops.hashLeaf d₁ s₁ = ops.hashLeaf d₂ s₂ → d₁ = d₂ ∧ s₁ = s₂
-  node_inj : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂
-  sign_inj : ∀ dom₁ r₁ id₁ h₁ p₁ dom₂ r₂ id₂ h₂ p₂,
-    ops.hashSign dom₁ r₁ id₁ h₁ p₁ = ops.hashSign dom₂ r₂ id₂ h₂ p₂ →
-      dom₁ = dom₂ ∧ r₁ = r₂ ∧ id₁ = id₂ ∧ h₁ = h₂ ∧ p₁ = p₂
-  euf_cma  : ∀ author msg sig,
-    ops.verify author msg sig = true →
-      ∃ sm ∈ signedPool,
-        sm.author = author ∧
-        let honestTree := buildTree
-          (fun idx => (sm.digests idx,
-            deriveSubseed ops.ggmLeft ops.ggmRight sm.height sm.start sm.sRoot 0 idx))
-          sm.height sm.start
-        let honestRoot := treeHash (fun ds => ops.hashLeaf ds.1 ds.2) ops.hashNode honestTree
-        msg = ops.hashSign sm.domain honestRoot sm.seqId sm.height sm.start
-
-/-- **Main Authenticity, Domain-Separation & Unforgeability Theorem (§9.1):**
-    If *any* untrusted \`PeakProof\` passes \`verifyProofDetail\` under \`domain\`, then
-    \`(domain, author, seqId, height, start)\` matches a genuinely signed peak \`sm ∈ signedPool\`
-    — ruling out cross-protocol replay, height confusion, position shift, and cross-sequence
-    replay — AND every revealed \`(idx, ref, salt)\` resolves to the exact honest digest
-    \`sm.digests idx\` and exact honest blinding salt at \`idx\`! -/
-theorem verifyProof_sound {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (signedPool : List (SignedPeak Domain Digest Seed SeqId PubKey))
-    (hsound : SoundCrypto ops signedPool)
-    (domain : Domain)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (resolve : DigestRef → Digest)
-    (root : Hash) (revealed : List (Nat × DigestRef × Seed))
-    (hv : verifyProofDetail ops domain proof resolve = some (root, revealed)) :
-    ∃ sm ∈ signedPool,
-      sm.domain = domain ∧
-      sm.author = proof.author ∧
-      sm.seqId = proof.seqId ∧
-      sm.height = proof.height ∧
-      sm.start = proof.start ∧
-      ∀ idx ref salt, (idx, ref, salt) ∈ revealed →
-        resolve ref = sm.digests idx ∧
-        salt = deriveSubseed ops.ggmLeft ops.ggmRight sm.height sm.start sm.sRoot 0 idx := by
-  unfold verifyProofDetail at hv
-  split at hv; · cases hv
-  next hnot_hdr =>
-    have hhdr : headerChecksOk ops proof = true := by
-      cases hb : headerChecksOk ops proof <;> simp [hb] at hnot_hdr <;> rfl
-    rcases headerChecksOk_unpack ops proof hhdr with ⟨_, _, hdvd, _, hsum⟩
-    cases hopt : (if proof.wideSeeds then
-          match proof.seeds with
-          | [sRoot] => some (some sRoot, ([] : List Seed))
-          | _ => none
-        else some (none, proof.seeds)) with
-      | none => simp [hopt] at hv
-      | some widePair =>
-        rcases widePair with ⟨wideRoot, initSeeds⟩
-        simp only [hopt] at hv
-        cases hp : parseRuns ops resolve proof.height proof.start wideRoot
-            proof.start (expandRuns proof.firstHidden proof.runLengths)
-            initSeeds proof.hashes proof.entries with
-        | none => simp [hp] at hv
-        | some parsed =>
-          simp only [hp] at hv
-          split at hv; · cases hv
-          rcases parseRuns_validTiling ops resolve proof.height proof.start wideRoot
-            proof.start (expandRuns proof.firstHidden proof.runLengths)
-            initSeeds proof.hashes proof.entries parsed hp with ⟨hvt, hrev_in_blocks⟩
-          rw [sumLengths_expandRuns, hsum] at hvt
-          rcases validTiling_exists_eval ops.hashNode proof.height proof.start hdvd
-            parsed.blocks hvt with ⟨evalRoot, hev, hfeed_eq⟩
-          simp only [hfeed_eq] at hv
-          split at hv
-          · next hcheck =>
-            injection hv with hpair
-            rcases Prod.mk.inj hpair with ⟨rfl, rfl⟩
-            simp only [Bool.and_eq_true, beq_iff_eq] at hcheck
-            rcases hcheck with ⟨_, hsig_ok⟩
-            rcases hsound.euf_cma proof.author _ proof.signature hsig_ok with
-              ⟨sm, hsm_mem, hsm_auth, hmsg_eq⟩
-            rcases hsound.sign_inj _ _ _ _ _ _ _ _ _ _ hmsg_eq with
-              ⟨hdom_eq, hroot_eq, hseq_eq, hh_eq, hp_eq⟩
-            refine ⟨sm, hsm_mem, hdom_eq.symm, hsm_auth, hseq_eq.symm, hh_eq.symm, hp_eq.symm, ?_⟩
-            intro idx ref salt hrev
-            have hblk := hrev_in_blocks idx ref salt hrev
-            rw [hh_eq, hp_eq] at hev hdvd
-            let honestTree := buildTree
-              (fun i => (sm.digests i,
-                deriveSubseed ops.ggmLeft ops.ggmRight sm.height sm.start sm.sRoot 0 i))
-              sm.height sm.start
-            rcases tilingEval_sound_against_tree
-              (fun ds => ops.hashLeaf ds.1 ds.2) ops.hashNode hsound.node_inj
-              honestTree hev hroot_eq idx (ops.hashLeaf (resolve ref) salt) hblk with
-              ⟨⟨dHon, sHon⟩, hmem_leaves, hleaf_eq⟩
-            have hmem_fst : (⟨0, idx⟩ : Peak) ∈ parsed.blocks.map Prod.fst :=
-              List.mem_map_of_mem (f := Prod.fst) hblk
-            have hbounds_blk := (hev.validTiling hdvd).mem_bounds hmem_fst
-            dsimp [Peak.endExcl, Peak.size] at hbounds_blk
-            have hcanon_mem := buildTree_leaf_mem
-              (fun i => (sm.digests i,
-                deriveSubseed ops.ggmLeft ops.ggmRight sm.height sm.start sm.sRoot 0 i))
-              sm.height sm.start idx hbounds_blk.2.1 (by omega)
-            have hpair_eq := treeLeaves_unique_idx honestTree hmem_leaves hcanon_mem
-            rcases Prod.mk.inj hpair_eq with ⟨rfl, rfl⟩
-            exact hsound.leaf_inj _ _ _ _ hleaf_eq
-          · cases hv
-
-/-! ### Full-Peak & Reunited-Peak Completeness (§4.2, §8.2) -/
-
-/-- Construct a canonical 80-octet Full-Peak proof (\`wide_seeds = true\`, \`hashes = []\`) (§4.2). -/
-def mkFullPeakProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
-    (author : PubKey) (seqId : SeqId) (height start : Nat)
-    (sRoot : Seed) (entries : List DigestRef) (signature : Sig) :
-    PeakProof PubKey SeqId Seed Hash DigestRef Sig where
-  author      := author
-  seqId       := seqId
-  height      := height
-  start       := start
-  firstHidden := false
-  runLengths  := [2 ^ height]
-  wideSeeds   := true
-  seeds       := [sRoot]
-  hashes      := []
-  entries     := entries
-  signature   := signature
-
 theorem unitBlocks_decomp_buildTree {Digest Hash Seed : Type}
     (hashLeaf : Digest → Seed → Hash) (hashNode : Hash → Hash → Hash)
     (f : Nat → Digest × Seed) (h p : Nat) :
@@ -597,265 +181,703 @@ theorem unitBlocks_decomp_buildTree {Digest Hash Seed : Type}
     rw [hr_eq]
     exact Decomp.split (ih p) (ih (p + 2 ^ c))
 
-/-- Keyless verification lemma: ANY \`mkFullPeakProof\` whose \`signature\` verifies over
-    \`hashSign domain root seqId height start\` passes \`verifyProof\`! -/
-theorem mkFullPeakProof_verifies_of_sig {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (domain : Domain)
-    (author : PubKey) (hpub_ok : ops.validPub author = true)
-    (seqId : SeqId) (height start : Nat)
-    (hh_lt : height < 64) (hdvd : 2 ^ height ∣ start)
-    (hub : start + 2 ^ height < 2 ^ 64)
-    (sRoot : Seed) (digests : List Digest) (hlen : digests.length = 2 ^ height)
-    (sig : Sig)
-    (hsig_ok :
-      let f : Nat → Digest × Seed := fun idx =>
-        if h : idx - start < digests.length then
-          (digests[idx - start],
-            deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot 0 idx)
-        else
-          (digests[0]'(by rw [hlen]; exact Nat.two_pow_pos height), sRoot)
-      let root := treeHash (fun ds => ops.hashLeaf ds.1 ds.2) ops.hashNode
-        (buildTree f height start)
-      ops.verify author (ops.hashSign domain root seqId height start) sig = true) :
-    let getDigest : Fin digests.length → Digest := fun i => digests[i]
-    let entries : List (Fin digests.length) := List.finRange digests.length
-    let proof := mkFullPeakProof (Hash := Hash) author seqId height start sRoot entries sig
-    verifyProof ops domain proof getDigest = true := by
-  intro getDigest entries proof
-  unfold verifyProof verifyProofDetail
-  have hpow_pos : 0 < 2 ^ height := Nat.two_pow_pos height
-  have hent_ne : proof.entries.isEmpty = false := by
-    dsimp [proof, mkFullPeakProof, entries]
-    cases hd : List.finRange digests.length with
-    | nil =>
-      have h0 := congrArg List.length hd
-      simp [hlen] at h0
-    | cons _ _ => rfl
-  have hhdr : headerChecksOk ops proof = true := by
-    unfold headerChecksOk
-    have hmod : proof.start % (2 ^ proof.height) = 0 :=
-      Nat.mod_eq_zero_of_dvd hdvd
-    have hub' : start + 2 ^ height < maxLeafBound := by
-      rw [maxLeafBound_eq]; exact hub
-    have h1le : decide (1 ≤ 2 ^ height) = true := decide_eq_true (by omega)
-    dsimp only [proof, mkFullPeakProof, sumLengths] at hent_ne hmod ⊢
-    simp only [hpub_ok, hh_lt, decide_true, hmod, beq_self_eq_true, hub', hent_ne,
-      List.isEmpty_cons, Bool.not_false, List.all_cons, List.all_nil, h1le, Nat.add_zero,
-      Bool.and_self]
-  rw [hhdr]
-  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-  dsimp only [proof, mkFullPeakProof]
-  simp only [↓reduceIte]
-  dsimp [expandRuns, parseRuns, obtainBlockSeeds]
-  have hcov : cover start (2 ^ height) = [⟨height, start⟩] :=
-    cover_aligned_block ⟨height, start⟩ hdvd
-  rw [hcov]
-  have hent_len : entries.length = 2 ^ height := by
-    dsimp [entries]; rw [List.length_finRange, hlen]
-  have hnot_lt : ¬ (entries.length < 2 ^ height) := by omega
-  simp only [hnot_lt, ↓reduceIte, List.map_cons, List.map_nil]
-  have hself_seed :
-      deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot height start = sRoot := by
-    rw [deriveSubseed.eq_def]; simp
-  rw [hself_seed]
-  have hzip_one : ([⟨height, start⟩] : List Peak).zip [sRoot] = [(⟨height, start⟩, sRoot)] := rfl
-  rw [hzip_one]
-  dsimp [expandBlockSeeds]
-  simp only [List.append_nil]
-  have htake_ent : entries.take (2 ^ height) = entries :=
-    List.take_of_length_le (by omega)
-  have hdrop_ent : entries.drop (2 ^ height) = [] :=
-    List.drop_eq_nil_of_le (by omega)
-  rw [htake_ent, hdrop_ent]
-  simp only [List.isEmpty_nil, Bool.not_true, Bool.or_self, Bool.false_eq_true,
-    ↓reduceIte]
-  let f : Nat → Digest × Seed := fun idx =>
-    if h : idx - start < digests.length then
-      (digests[idx - start],
-        deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot 0 idx)
+/-- Parse and hash runs left to right, starting at leaf position `pos`. A hidden
+    run consumes one hash per block of its cover; a revealed run consumes one
+    seed per block of its cover and one entry per leaf. -/
+def parseRuns {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (resolve : DigestRef → Digest) (pos : Nat) :
+    List (Bool × Nat) → List Seed → List Hash → List DigestRef →
+      Option (ParseResult Hash DigestRef Seed)
+  | [], seeds, hashes, entries =>
+    some ⟨[], [], seeds, hashes, entries⟩
+  | (true, c) :: rest, seeds, hashes, entries =>
+    let bs := cover pos c
+    if hashes.length < bs.length then none
     else
-      (digests[0]'(by rw [hlen]; exact hpow_pos), sRoot)
-  have hleaves_eq :
-      (entries.zip (streamBlockSalts ops.ggmLeft ops.ggmRight height start sRoot)).map
-          (fun rs => ops.hashLeaf (getDigest rs.1) rs.2) =
-        (List.range (2 ^ height)).map (fun i =>
-          let ds := f (start + i); ops.hashLeaf ds.1 ds.2) := by
-    apply List.ext_getElem
-    · simp [entries, streamBlockSalts_length, hlen]
-    · intro i hi₁ hi₂
-      simp only [List.getElem_map, List.getElem_zip, List.getElem_range]
-      have hi_lt : i < 2 ^ height := by simp at hi₂; exact hi₂
-      have hi_dig : i < digests.length := by rw [hlen]; exact hi_lt
-      have hent_i : entries[i]'(by rw [hent_len]; exact hi_lt) = ⟨i, hi_dig⟩ := by
-        dsimp [entries]; simp
-      have hsalt_i := streamBlockSalts_getElem ops.ggmLeft ops.ggmRight height start sRoot i hi_lt
-      rw [hent_i, hsalt_i]
-      dsimp [getDigest, f]
-      have hsub : start + i - start = i := by omega
-      simp [hsub, hi_dig]
-  rw [hleaves_eq]
-  have hdecomp := unitBlocks_decomp_buildTree ops.hashLeaf ops.hashNode f height start
-  have hfeed := feedBlocks_decomp_nil (fun (ds : Digest × Seed) => ops.hashLeaf ds.1 ds.2) ops.hashNode hdecomp
-  rw [hfeed]
-  simp only [beq_self_eq_true, Bool.true_and]
-  have hsig_ok' : ops.verify author
-      (ops.hashSign domain (treeHash (fun ds => ops.hashLeaf ds.1 ds.2) ops.hashNode
-        (buildTree f height start)) seqId height start) sig = true := hsig_ok
-  rw [hsig_ok']
-  rfl
+      match parseRuns ops resolve (pos + c) rest seeds (hashes.drop bs.length) entries with
+      | none => none
+      | some tail =>
+        some { tail with blocks := bs.zip (hashes.take bs.length) ++ tail.blocks }
+  | (false, c) :: rest, seeds, hashes, entries =>
+    let bs := cover pos c
+    if seeds.length < bs.length then none
+    else if entries.length < c then none
+    else
+      let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight (bs.zip (seeds.take bs.length))
+      let pairs := (entries.take c).zip salts
+      let leafHashes := pairs.map (fun rs => ops.hashLeaf (resolve rs.1) rs.2)
+      match parseRuns ops resolve (pos + c) rest (seeds.drop bs.length) hashes
+          (entries.drop c) with
+      | none => none
+      | some tail =>
+        some {
+          tail with
+          blocks := unitBlocks pos leafHashes ++ tail.blocks
+          revealed := (unitBlocks pos pairs).map (fun x => (x.1.p, x.2.1, x.2.2)) ++ tail.revealed
+        }
 
-/-- **Full-Peak Completeness Theorem (§4.2):** An honestly signed full peak always verifies. -/
-theorem fullPeakProof_verifies {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (hlawful : LawfulCrypto ops)
-    (domain : Domain)
-    (sk : PrivKey) (seqId : SeqId) (height start : Nat)
-    (hh_lt : height < 64) (hdvd : 2 ^ height ∣ start)
-    (hub : start + 2 ^ height < 2 ^ 64)
-    (sRoot : Seed) (digests : List Digest) (hlen : digests.length = 2 ^ height) :
-    let getDigest : Fin digests.length → Digest := fun i => digests[i]
-    let entries : List (Fin digests.length) := List.finRange digests.length
-    let f : Nat → Digest × Seed := fun idx =>
-      if h : idx - start < digests.length then
-        (digests[idx - start],
-          deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot 0 idx)
+theorem parseRuns_validTiling {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (resolve : DigestRef → Digest)
+    (pos : Nat) (runs : List (Bool × Nat))
+    (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
+    (res : ParseResult Hash DigestRef Seed)
+    (hp : parseRuns ops resolve pos runs seeds hashes entries = some res) :
+    ValidTiling pos (runsLen runs) (res.blocks.map Prod.fst) ∧
+      ∀ idx r salt, (idx, r, salt) ∈ res.revealed →
+        (⟨0, idx⟩, ops.hashLeaf (resolve r) salt) ∈ res.blocks := by
+  induction runs generalizing pos seeds hashes entries res with
+  | nil =>
+    simp only [parseRuns, Option.some.injEq] at hp
+    subst hp
+    exact ⟨ValidTiling.nil pos, by intro _ _ _ hm; cases hm⟩
+  | cons head rest ih =>
+    rcases head with ⟨isHid, c⟩
+    cases isHid with
+    | true =>
+      dsimp only [parseRuns] at hp
+      split at hp
+      · cases hp
+      next hlen_ok =>
+      cases hrec : parseRuns ops resolve (pos + c) rest seeds
+          (hashes.drop (cover pos c).length) entries with
+      | none => simp [hrec] at hp
+      | some tail =>
+        simp only [hrec, Option.some.injEq] at hp
+        subst hp
+        rcases ih (pos + c) seeds _ entries tail hrec with ⟨ht_tail, hrev_tail⟩
+        refine ⟨?_, fun idx r salt hm => List.mem_append_right _ (hrev_tail idx r salt hm)⟩
+        simp only [List.map_append]
+        have hzip_fst : ((cover pos c).zip (hashes.take (cover pos c).length)).map Prod.fst =
+            cover pos c := by
+          rw [List.map_fst_zip]
+          simp [Nat.not_lt.mp hlen_ok]
+        rw [hzip_fst]
+        exact (cover_validTiling pos c).append ht_tail
+    | false =>
+      dsimp only [parseRuns] at hp
+      split at hp
+      · cases hp
+      next hseeds_ok =>
+      split at hp
+      · cases hp
+      next hent_ok =>
+      cases hrec : parseRuns ops resolve (pos + c) rest (seeds.drop (cover pos c).length) hashes
+          (entries.drop c) with
+      | none => simp [hrec] at hp
+      | some tail =>
+        simp only [hrec, Option.some.injEq] at hp
+        subst hp
+        rcases ih (pos + c) _ hashes _ tail hrec with ⟨ht_tail, hrev_tail⟩
+        have hbSeeds_len : (seeds.take (cover pos c).length).length = (cover pos c).length := by
+          rw [List.length_take]; omega
+        have hsalts_len := expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c
+          (cover pos c) _ (cover_validTiling pos c) hbSeeds_len
+        refine ⟨?_, ?_⟩
+        · simp only [List.map_append]
+          have hvt_cur := unitBlocks_validTiling pos
+            (((entries.take c).zip (expandBlockSeeds ops.ggmLeft ops.ggmRight
+              ((cover pos c).zip (seeds.take (cover pos c).length)))).map
+              (fun rs => ops.hashLeaf (resolve rs.1) rs.2))
+          have hlen_cur : (((entries.take c).zip (expandBlockSeeds ops.ggmLeft ops.ggmRight
+              ((cover pos c).zip (seeds.take (cover pos c).length)))).map
+              (fun rs => ops.hashLeaf (resolve rs.1) rs.2)).length = c := by
+            simp only [List.length_map, List.length_zip, List.length_take, hsalts_len]
+            omega
+          rw [hlen_cur] at hvt_cur
+          exact hvt_cur.append ht_tail
+        · intro idx r salt hm
+          simp only [List.mem_append] at hm
+          rcases hm with hm_cur | hm_tail
+          · rw [List.mem_map] at hm_cur
+            rcases hm_cur with ⟨⟨blk, ⟨r', salt'⟩⟩, hblk_mem, heq_tr⟩
+            simp only [Prod.mk.injEq] at heq_tr
+            rcases heq_tr with ⟨rfl, rfl, rfl⟩
+            rw [unitBlocks_mem_iff] at hblk_mem
+            rcases hblk_mem with ⟨i, hi, rfl, hp_i⟩
+            apply List.mem_append_left
+            rw [unitBlocks_mem_iff]
+            refine ⟨i, by rw [List.length_map]; exact hi, rfl, ?_⟩
+            rw [List.getElem_map, ← hp_i]
+          · exact List.mem_append_right _ (hrev_tail idx r salt hm_tail)
+
+/-! ### Peak openings -/
+
+/-- Opening of one peak: explicit runs tiling the peak, the seeds of revealed
+    runs' covers, the hashes of hidden runs' covers, and revealed entries. -/
+structure PeakOpening (Seed Hash DigestRef : Type) where
+  runs    : List (Bool × Nat)
+  seeds   : List Seed
+  hashes  : List Hash
+  entries : List DigestRef
+  deriving Repr
+
+/-- Verify one opening against peak `pk`, returning the peak root and the
+    revealed `(index, ref, salt)` triples. No signature is involved. -/
+def verifyOpening {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (resolve : DigestRef → Digest) (pk : Peak) (o : PeakOpening Seed Hash DigestRef) :
+    Option (Hash × List (Nat × DigestRef × Seed)) :=
+  if runsLen o.runs != 2 ^ pk.h then none
+  else
+    match parseRuns ops resolve pk.p o.runs o.seeds o.hashes o.entries with
+    | none => none
+    | some parsed =>
+      if !parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty ||
+          !parsed.remEntries.isEmpty then none
       else
-        (digests[0]'(by rw [hlen]; exact Nat.two_pow_pos height), sRoot)
-    let root := treeHash (fun ds => ops.hashLeaf ds.1 ds.2) ops.hashNode
-      (buildTree f height start)
-    let sig := ops.sign sk (ops.hashSign domain root seqId height start)
-    let proof := mkFullPeakProof (Hash := Hash) (ops.pubOf sk) seqId height start
-      sRoot entries sig
-    verifyProof ops domain proof getDigest = true := by
-  exact mkFullPeakProof_verifies_of_sig ops domain (ops.pubOf sk) (hlawful.valid_pubOf sk)
-    seqId height start hh_lt hdvd hub sRoot digests hlen _ (hlawful.verify_sign sk _)
+        match feedBlocks ops.hashNode [] (parsed.blocks.map fun bh => (bh.1.h, bh.2)) with
+        | [(topH, root)] => if topH == pk.h then some (root, parsed.revealed) else none
+        | _ => none
 
-theorem buildTree_congr_range {L : Type} (f₁ f₂ : Nat → L) (h p : Nat)
-    (heq : ∀ idx, p ≤ idx → idx < p + 2 ^ h → f₁ idx = f₂ idx) :
-    buildTree f₁ h p = buildTree f₂ h p := by
-  induction h generalizing p with
-  | zero =>
-    dsimp [buildTree]
-    rw [heq p (Nat.le_refl _) (by simp)]
-  | succ c ih =>
-    dsimp [buildTree]
-    have hl := ih p (fun idx hlo hhi => heq idx hlo (by rw [Nat.pow_succ]; omega))
-    have hr := ih (p + 2 ^ c) (fun idx hlo hhi =>
-      heq idx (by omega) (by rw [Nat.pow_succ]; omega))
-    rw [hl, hr]
+/-- Verify openings against peaks pairwise, collecting peak roots and revealed triples. -/
+def verifyOpenings {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (resolve : DigestRef → Digest) :
+    List Peak → List (PeakOpening Seed Hash DigestRef) →
+      Option (List Hash × List (Nat × DigestRef × Seed))
+  | [], [] => some ([], [])
+  | pk :: pks, o :: os =>
+    match verifyOpening ops resolve pk o, verifyOpenings ops resolve pks os with
+    | some (r, rev), some (rs, revs) => some (r :: rs, rev ++ revs)
+    | _, _ => none
+  | _, _ => none
 
-/-- **Keyless Boundary-Slice Reunification Theorem (§8.2 Step 1):**
-    Given *any* verified boundary-sliced proof (\`wideSeeds = true\`) for peak \`(height, start)\`
-    whose root seed is \`sRoot\` and whose full \`2^height\` leaf digests have been gathered across
-    constituent fragments, a third-party compactor **without any private key** can reunite them
-    into a single 80-octet \`mkFullPeakProof\` that is guaranteed to pass \`verifyProof\`! -/
-theorem reunitePeak_verifies {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (signedPool : List (SignedPeak Domain Digest Seed SeqId PubKey))
+/-! ### Bagging the peaks -/
+
+/-- Bag peak roots oldest first. `left` is an already-bagged prefix (the left
+    fold); without one, the first root starts the bag. -/
+def bagFrom {Hash : Type} (hashBag : Hash → Hash → Hash) : Option Hash → List Hash → Option Hash
+  | none, [] => none
+  | none, x :: xs => some (xs.foldl hashBag x)
+  | some l, xs => some (xs.foldl hashBag l)
+
+/-! ### Log proofs -/
+
+/-- A proof for some commits of `author`'s log, against the one signature over
+    the first `n` leaves. `left` bags the peaks before the first opening;
+    `openings` open the remaining peaks in order. `redacted` marks a proof that
+    may never be reunited. -/
+structure LogProof (PubKey Seed Hash DigestRef Sig : Type) where
+  author    : PubKey
+  n         : Nat
+  left      : Option Hash
+  openings  : List (PeakOpening Seed Hash DigestRef)
+  redacted  : Bool
+  signature : Sig
+  deriving Repr
+
+/-- Exclusive upper bound `2^64` on unsigned 64-bit leaf counts. -/
+def maxLeafBound : Nat := 1 <<< 64
+
+theorem maxLeafBound_eq : maxLeafBound = 2 ^ 64 := by
+  unfold maxLeafBound
+  exact Nat.one_shiftLeft 64
+
+/-- Stateless verification under `domain`: returns the bagged root and the
+    revealed `(index, ref, salt)` triples. -/
+def verifyLogDetail {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (domain : Domain)
+    (proof : LogProof PubKey Seed Hash DigestRef Sig)
+    (resolve : DigestRef → Digest) :
+    Option (Hash × List (Nat × DigestRef × Seed)) :=
+  if !ops.validPub proof.author || !decide (proof.n < maxLeafBound) then none
+  else
+    let pks := peaks proof.n
+    let j := pks.length - proof.openings.length
+    if pks.length < proof.openings.length then none
+    else if proof.left.isSome != decide (0 < j) then none
+    else
+      match verifyOpenings ops resolve (pks.drop j) proof.openings with
+      | none => none
+      | some (roots, revealed) =>
+        if revealed.isEmpty then none
+        else
+          match bagFrom ops.hashBag proof.left roots with
+          | none => none
+          | some root =>
+            if ops.verify proof.author (ops.hashSign domain root proof.n) proof.signature then
+              some (root, revealed)
+            else none
+
+/-! ### Honest logs and soundness -/
+
+/-- Honest root of the peak `pk` over leaves `(digest, salt) = leaf i`. -/
+def peakRoot {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (leaf : Nat → Digest × Seed) (pk : Peak) : Hash :=
+  treeHash (fun ds => ops.hashLeaf ds.1 ds.2) ops.hashNode (buildTree leaf pk.h pk.p)
+
+/-- Honest bagged root of the first `n` leaves. -/
+def logRoot {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (leaf : Nat → Digest × Seed) (n : Nat) : Option Hash :=
+  bagFrom ops.hashBag none ((peaks n).map (peakRoot ops leaf))
+
+/-- Record of one honest signature: `author` signed the first `n` leaves of its
+    log in `domain`, where leaf `i` blinds digest `(leaf i).1` with salt `(leaf i).2`. -/
+structure SignedLog (Domain Digest Seed PubKey : Type) where
+  domain : Domain
+  author : PubKey
+  n      : Nat
+  leaf   : Nat → Digest × Seed
+
+/-- Collision resistance of every hash role, plus EUF-CMA: every verifying
+    signature is one an honest author produced over its log's root. -/
+structure SoundCrypto {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (signedPool : List (SignedLog Domain Digest Seed PubKey)) : Prop where
+  leaf_inj : ∀ d₁ s₁ d₂ s₂, ops.hashLeaf d₁ s₁ = ops.hashLeaf d₂ s₂ → d₁ = d₂ ∧ s₁ = s₂
+  node_inj : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂
+  bag_inj  : ∀ a₁ b₁ a₂ b₂, ops.hashBag a₁ b₁ = ops.hashBag a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂
+  sign_inj : ∀ dom₁ r₁ n₁ dom₂ r₂ n₂,
+    ops.hashSign dom₁ r₁ n₁ = ops.hashSign dom₂ r₂ n₂ → dom₁ = dom₂ ∧ r₁ = r₂ ∧ n₁ = n₂
+  euf_cma  : ∀ author msg sig,
+    ops.verify author msg sig = true →
+      ∃ sl ∈ signedPool, sl.author = author ∧
+        ∃ root, logRoot ops sl.leaf sl.n = some root ∧ msg = ops.hashSign sl.domain root sl.n
+
+/-- An opening that verifies to a peak's honest root reveals only that peak's
+    honest leaves, at indices inside the peak. -/
+theorem verifyOpening_sound {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (hleaf : ∀ d₁ s₁ d₂ s₂, ops.hashLeaf d₁ s₁ = ops.hashLeaf d₂ s₂ → d₁ = d₂ ∧ s₁ = s₂)
+    (hnode : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂)
+    (resolve : DigestRef → Digest) (leaf : Nat → Digest × Seed)
+    (pk : Peak) (hal : 2 ^ pk.h ∣ pk.p) (o : PeakOpening Seed Hash DigestRef)
+    (root : Hash) (revealed : List (Nat × DigestRef × Seed))
+    (hv : verifyOpening ops resolve pk o = some (root, revealed))
+    (hroot : root = peakRoot ops leaf pk) :
+    ∀ idx ref salt, (idx, ref, salt) ∈ revealed →
+      (resolve ref, salt) = leaf idx ∧ pk.ContainsIndex idx := by
+  unfold verifyOpening at hv
+  split at hv
+  · cases hv
+  next hlen =>
+  have hlen' : runsLen o.runs = 2 ^ pk.h := by simpa [bne_iff_ne] using hlen
+  cases hp : parseRuns ops resolve pk.p o.runs o.seeds o.hashes o.entries with
+  | none => simp [hp] at hv
+  | some parsed =>
+    simp only [hp] at hv
+    split at hv
+    · cases hv
+    rcases parseRuns_validTiling ops resolve pk.p o.runs o.seeds o.hashes o.entries parsed hp with
+      ⟨hvt, hrev_in⟩
+    rw [hlen'] at hvt
+    rcases validTiling_exists_eval ops.hashNode pk.h pk.p hal parsed.blocks hvt with
+      ⟨evalRoot, hev, hfeed⟩
+    simp only [hfeed, beq_self_eq_true, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hv
+    rcases hv with ⟨rfl, rfl⟩
+    intro idx ref salt hrev
+    have hblk := hrev_in idx ref salt hrev
+    rcases tilingEval_sound_against_tree (fun ds : Digest × Seed => ops.hashLeaf ds.1 ds.2)
+      ops.hashNode hnode (buildTree leaf pk.h pk.p) hev hroot idx _ hblk with ⟨v, hv_mem, hv_eq⟩
+    have hbounds := (hev.validTiling hal).mem_bounds
+      (List.mem_map_of_mem (f := Prod.fst) hblk)
+    dsimp [Peak.endExcl, Peak.size] at hbounds
+    have hcanon := buildTree_leaf_mem leaf pk.h pk.p idx hbounds.2.1 (by omega)
+    have hv_leaf := treeLeaves_unique_idx _ hv_mem hcanon
+    subst hv_leaf
+    rcases hleaf _ _ _ _ hv_eq with ⟨hd, hs⟩
+    refine ⟨Prod.ext hd hs, ?_⟩
+    dsimp [Peak.ContainsIndex, Peak.endExcl, Peak.size]
+    omega
+
+theorem verifyOpenings_length {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (resolve : DigestRef → Digest) (pks : List Peak) (os : List (PeakOpening Seed Hash DigestRef))
+    (roots : List Hash) (revealed : List (Nat × DigestRef × Seed))
+    (hv : verifyOpenings ops resolve pks os = some (roots, revealed)) :
+    roots.length = pks.length ∧ os.length = pks.length := by
+  induction pks generalizing os roots revealed with
+  | nil =>
+    cases os with
+    | nil =>
+      simp only [verifyOpenings, Option.some.injEq, Prod.mk.injEq] at hv
+      rcases hv with ⟨rfl, rfl⟩
+      simp
+    | cons _ _ => simp [verifyOpenings] at hv
+  | cons pk pks ih =>
+    cases os with
+    | nil => simp [verifyOpenings] at hv
+    | cons o os =>
+      simp only [verifyOpenings] at hv
+      cases h₁ : verifyOpening ops resolve pk o with
+      | none => simp [h₁] at hv
+      | some x =>
+        cases h₂ : verifyOpenings ops resolve pks os with
+        | none => simp [h₁, h₂] at hv
+        | some y =>
+          rcases x with ⟨r, rev⟩
+          rcases y with ⟨rs, revs⟩
+          simp only [h₁, h₂, Option.some.injEq, Prod.mk.injEq] at hv
+          rcases hv with ⟨rfl, rfl⟩
+          rcases ih os rs revs h₂ with ⟨h₃, h₄⟩
+          simp [h₃, h₄]
+
+/-- Openings verified against peaks whose honest roots they reproduce reveal
+    only honest leaves, at indices inside those peaks. -/
+theorem verifyOpenings_sound {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (hleaf : ∀ d₁ s₁ d₂ s₂, ops.hashLeaf d₁ s₁ = ops.hashLeaf d₂ s₂ → d₁ = d₂ ∧ s₁ = s₂)
+    (hnode : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂)
+    (resolve : DigestRef → Digest) (leaf : Nat → Digest × Seed)
+    (pks : List Peak) (hal : ∀ pk ∈ pks, 2 ^ pk.h ∣ pk.p)
+    (os : List (PeakOpening Seed Hash DigestRef))
+    (roots : List Hash) (revealed : List (Nat × DigestRef × Seed))
+    (hv : verifyOpenings ops resolve pks os = some (roots, revealed))
+    (hroots : roots = pks.map (peakRoot ops leaf)) :
+    ∀ idx ref salt, (idx, ref, salt) ∈ revealed →
+      (resolve ref, salt) = leaf idx ∧ ∃ pk ∈ pks, pk.ContainsIndex idx := by
+  induction pks generalizing os roots revealed with
+  | nil =>
+    cases os with
+    | nil =>
+      simp only [verifyOpenings, Option.some.injEq, Prod.mk.injEq] at hv
+      rcases hv with ⟨rfl, rfl⟩
+      intro _ _ _ hm; cases hm
+    | cons _ _ => simp [verifyOpenings] at hv
+  | cons pk pks ih =>
+    cases os with
+    | nil => simp [verifyOpenings] at hv
+    | cons o os =>
+      simp only [verifyOpenings] at hv
+      cases h₁ : verifyOpening ops resolve pk o with
+      | none => simp [h₁] at hv
+      | some x =>
+        cases h₂ : verifyOpenings ops resolve pks os with
+        | none => simp [h₁, h₂] at hv
+        | some y =>
+          rcases x with ⟨r, rev⟩
+          rcases y with ⟨rs, revs⟩
+          simp only [h₁, h₂, Option.some.injEq, Prod.mk.injEq] at hv
+          rcases hv with ⟨rfl, rfl⟩
+          simp only [List.map_cons, List.cons.injEq] at hroots
+          intro idx ref salt hm
+          rcases List.mem_append.mp hm with hm | hm
+          · rcases verifyOpening_sound ops hleaf hnode resolve leaf pk
+              (hal pk (List.mem_cons_self ..)) o r rev h₁ hroots.1 idx ref salt hm with ⟨h₃, h₄⟩
+            exact ⟨h₃, pk, List.mem_cons_self .., h₄⟩
+          · rcases ih (fun q hq => hal q (List.mem_cons_of_mem _ hq)) os rs revs h₂ hroots.2
+              idx ref salt hm with ⟨h₃, q, hq, h₄⟩
+            exact ⟨h₃, q, List.mem_cons_of_mem _ hq, h₄⟩
+
+/-- Folding an injective binary operation from the right is injective in
+    both the seed and the (equal-length) list. -/
+theorem foldr_inj {α β : Type} (g : α → β → β)
+    (hinj : ∀ x₁ y₁ x₂ y₂, g x₁ y₁ = g x₂ y₂ → x₁ = x₂ ∧ y₁ = y₂) :
+    ∀ (xs ys : List α) (a b : β), xs.length = ys.length →
+      xs.foldr g a = ys.foldr g b → a = b ∧ xs = ys := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro ys a b hlen h
+    cases ys with
+    | nil => exact ⟨h, rfl⟩
+    | cons _ _ => simp at hlen
+  | cons x xs ih =>
+    intro ys a b hlen h
+    cases ys with
+    | nil => simp at hlen
+    | cons y ys =>
+      simp only [List.foldr_cons] at h
+      rcases hinj _ _ _ _ h with ⟨rfl, h'⟩
+      rcases ih ys a b (by simpa using hlen) h' with ⟨rfl, rfl⟩
+      exact ⟨rfl, rfl⟩
+
+/-- Folding an injective binary operation from the left is injective in both
+    the seed and the (equal-length) list. -/
+theorem foldl_inj {α β : Type} (f : β → α → β)
+    (hinj : ∀ a₁ x₁ a₂ x₂, f a₁ x₁ = f a₂ x₂ → a₁ = a₂ ∧ x₁ = x₂) :
+    ∀ (xs ys : List α) (a b : β), xs.length = ys.length →
+      xs.foldl f a = ys.foldl f b → a = b ∧ xs = ys := by
+  intro xs ys a b hlen h
+  rw [List.foldl_eq_foldr_reverse, List.foldl_eq_foldr_reverse] at h
+  rcases foldr_inj (fun x y => f y x) (fun x₁ y₁ x₂ y₂ hxy => (hinj _ _ _ _ hxy).symm)
+    xs.reverse ys.reverse a b (by simpa using hlen) h with ⟨h₁, h₂⟩
+  exact ⟨h₁, List.reverse_inj.mp h₂⟩
+
+/-- With an injective `hashBag`, a bag that starts from a left fold of the
+    first `j` roots and continues with `roots` matches the full bag `hs` only
+    when `roots` are exactly the last roots of `hs`. -/
+theorem bagFrom_suffix {Hash : Type} (hashBag : Hash → Hash → Hash)
+    (hinj : ∀ a₁ b₁ a₂ b₂, hashBag a₁ b₁ = hashBag a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂)
+    (left : Option Hash) (roots hs : List Hash) (j : Nat)
+    (hlen : j + roots.length = hs.length) (hleft : left.isSome = decide (0 < j))
+    (root : Hash) (h₁ : bagFrom hashBag left roots = some root)
+    (h₂ : bagFrom hashBag none hs = some root) :
+    roots = hs.drop j := by
+  cases left with
+  | none =>
+    have hj : j = 0 := by simp at hleft; omega
+    subst hj
+    cases roots with
+    | nil => simp [bagFrom] at h₁
+    | cons x xs =>
+      cases hs with
+      | nil => simp at hlen
+      | cons y ys =>
+        simp only [bagFrom, Option.some.injEq] at h₁ h₂
+        rcases foldl_inj hashBag hinj xs ys x y (by simpa using hlen) (h₁.trans h₂.symm) with
+          ⟨rfl, rfl⟩
+        rfl
+  | some l =>
+    have hj : 0 < j := by simpa using hleft
+    cases hs with
+    | nil => simp at hlen; omega
+    | cons y ys =>
+      simp only [bagFrom, Option.some.injEq] at h₁ h₂
+      rw [← List.take_append_drop (j - 1) ys, List.foldl_append] at h₂
+      have hlen' : roots.length = (ys.drop (j - 1)).length := by
+        simp only [List.length_drop]; simp at hlen; omega
+      rcases foldl_inj hashBag hinj _ _ _ _ hlen' (h₁.trans h₂.symm) with ⟨_, hr⟩
+      rw [hr]
+      obtain ⟨k, rfl⟩ : ∃ k, j = k + 1 := ⟨j - 1, by omega⟩
+      simp
+
+/-- **Authenticity, Domain Separation & Unforgeability:**
+    If any untrusted `LogProof` verifies under `domain`, an honest signature
+    `sl ∈ signedPool` by the same author, in the same domain, over the same
+    leaf count exists, and every revealed `(index, ref, salt)` is exactly that
+    log's honest digest and salt at an index below `n`. -/
+theorem verifyLog_sound {Domain Digest Hash Seed PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (signedPool : List (SignedLog Domain Digest Seed PubKey))
     (hsound : SoundCrypto ops signedPool)
     (domain : Domain)
-    (sliceProof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (resolveSlice : DigestRef → Digest)
-    (sliceRoot : Hash) (sliceRev : List (Nat × DigestRef × Seed))
-    (hv : verifyProofDetail ops domain sliceProof resolveSlice = some (sliceRoot, sliceRev))
-    (sRoot : Seed) (digests : List Digest) (hlen : digests.length = 2 ^ sliceProof.height)
-    (hmatch_pool : ∀ sm ∈ signedPool,
-      sm.domain = domain →
-      sm.author = sliceProof.author →
-      sm.seqId = sliceProof.seqId →
-      sm.height = sliceProof.height →
-      sm.start = sliceProof.start →
-      sm.sRoot = sRoot ∧
-        ∀ i : Nat, (hi : i < digests.length) → digests[i] = sm.digests (sliceProof.start + i)) :
-    let getDigest : Fin digests.length → Digest := fun i => digests[i]
-    let entries : List (Fin digests.length) := List.finRange digests.length
-    let reunited := mkFullPeakProof (Hash := Hash)
-      sliceProof.author sliceProof.seqId sliceProof.height sliceProof.start
-      sRoot entries sliceProof.signature
-    verifyProof ops domain reunited getDigest = true := by
-  have hv_copy := hv
-  unfold verifyProofDetail at hv_copy
-  split at hv_copy; · cases hv_copy
-  next hnot_hdr =>
-  have hhdr : headerChecksOk ops sliceProof = true := by
-    cases hb : headerChecksOk ops sliceProof <;> simp [hb] at hnot_hdr <;> rfl
-  rcases headerChecksOk_unpack ops sliceProof hhdr with ⟨hpub_ok, hh_lt, hdvd, hub, _⟩
-  cases hopt : (if sliceProof.wideSeeds then
-      match sliceProof.seeds with
-      | [sr] => some (some sr, ([] : List Seed))
-      | _ => none
-    else some (none, sliceProof.seeds)) with
-  | none => simp [hopt] at hv_copy
-  | some wp =>
-    simp only [hopt] at hv_copy
-    cases hp_run : parseRuns ops resolveSlice sliceProof.height sliceProof.start wp.1
-        sliceProof.start (expandRuns sliceProof.firstHidden sliceProof.runLengths)
-        wp.2 sliceProof.hashes sliceProof.entries with
-    | none => simp [hp_run] at hv_copy
-    | some parsed =>
-      simp only [hp_run] at hv_copy
-      split at hv_copy; · cases hv_copy
-      cases hstack : feedBlocks ops.hashNode [] (parsed.blocks.map fun bh => (bh.1.h, bh.2)) with
-      | nil => simp [hstack] at hv_copy
-      | cons top rest =>
-        cases rest with
-        | cons _ _ => simp [hstack] at hv_copy
-        | nil =>
-          simp only [hstack] at hv_copy
-          split at hv_copy
-          · next hsig_both =>
-            injection hv_copy with hpair
-            rcases Prod.mk.inj hpair with ⟨htop_r, _⟩
-            subst htop_r
-            simp only [Bool.and_eq_true, beq_iff_eq] at hsig_both
-            rcases hsig_both with ⟨_, hsig_ok⟩
-            rcases hsound.euf_cma sliceProof.author _ sliceProof.signature hsig_ok with
-              ⟨sm, hsm_mem, hauth, hmsg⟩
-            rcases hsound.sign_inj _ _ _ _ _ _ _ _ _ _ hmsg with
-              ⟨hdom_eq, hroot_eq, hseq_eq, hh_eq, hp_eq⟩
-            rcases hmatch_pool sm hsm_mem hdom_eq.symm hauth hseq_eq.symm hh_eq.symm hp_eq.symm with
-              ⟨hsRoot_eq, hdig_eq⟩
-            apply mkFullPeakProof_verifies_of_sig ops domain sliceProof.author hpub_ok
-              sliceProof.seqId sliceProof.height sliceProof.start hh_lt hdvd hub
-              sRoot digests hlen sliceProof.signature
-            dsimp
-            have htree_eq :
-                buildTree
-                  (fun idx =>
-                    if h : idx - sliceProof.start < digests.length then
-                      (digests[idx - sliceProof.start],
-                        deriveSubseed ops.ggmLeft ops.ggmRight
-                          sliceProof.height sliceProof.start sRoot 0 idx)
-                    else
-                      (digests[0]'(by rw [hlen]; exact Nat.two_pow_pos sliceProof.height), sRoot))
-                  sliceProof.height sliceProof.start =
-                buildTree
-                  (fun idx => (sm.digests idx,
-                    deriveSubseed ops.ggmLeft ops.ggmRight
-                      sliceProof.height sliceProof.start sm.sRoot 0 idx))
-                  sliceProof.height sliceProof.start := by
-              apply buildTree_congr_range
-              intro idx hlo hhi
-              have hlt_len : idx - sliceProof.start < digests.length := by omega
-              simp only [hlt_len, ↓reduceDIte]
-              have hdig_i := hdig_eq (idx - sliceProof.start) hlt_len
-              have hadd : sliceProof.start + (idx - sliceProof.start) = idx := by omega
-              rw [hdig_i, hadd, hsRoot_eq]
-            rw [htree_eq]
-            have hroot_eq' : top.2 =
-                treeHash (fun (ds : Digest × Seed) => ops.hashLeaf ds.1 ds.2) ops.hashNode
-                  (buildTree
-                    (fun idx => (sm.digests idx,
-                      deriveSubseed ops.ggmLeft ops.ggmRight
-                        sliceProof.height sliceProof.start sm.sRoot 0 idx))
-                    sliceProof.height sliceProof.start) := by
-              cases sm
-              dsimp at hh_eq hp_eq hroot_eq ⊢
-              subst hh_eq hp_eq
-              exact hroot_eq
-            rw [← hroot_eq']
-            exact hsig_ok
-          · cases hv_copy
+    (proof : LogProof PubKey Seed Hash DigestRef Sig)
+    (resolve : DigestRef → Digest)
+    (root : Hash) (revealed : List (Nat × DigestRef × Seed))
+    (hv : verifyLogDetail ops domain proof resolve = some (root, revealed)) :
+    ∃ sl ∈ signedPool,
+      sl.domain = domain ∧ sl.author = proof.author ∧ sl.n = proof.n ∧
+      ∀ idx ref salt, (idx, ref, salt) ∈ revealed →
+        (resolve ref, salt) = sl.leaf idx ∧ idx < sl.n := by
+  unfold verifyLogDetail at hv
+  split at hv
+  · cases hv
+  next hhdr =>
+  dsimp only at hv
+  split at hv
+  · cases hv
+  next hk =>
+  split at hv
+  · cases hv
+  next hleft =>
+  cases hops : verifyOpenings ops resolve ((peaks proof.n).drop
+      ((peaks proof.n).length - proof.openings.length)) proof.openings with
+  | none => simp [hops] at hv
+  | some pair =>
+    rcases pair with ⟨roots, rev⟩
+    simp only [hops] at hv
+    split at hv
+    · cases hv
+    cases hbag : bagFrom ops.hashBag proof.left roots with
+    | none => simp [hbag] at hv
+    | some bagRoot =>
+      simp only [hbag] at hv
+      split at hv
+      · next hsig =>
+        injection hv with hpair
+        rcases Prod.mk.inj hpair with ⟨rfl, rfl⟩
+        rcases hsound.euf_cma _ _ _ hsig with ⟨sl, hmem, hauth, hr, hlogroot, hmsg⟩
+        rcases hsound.sign_inj _ _ _ _ _ _ hmsg with ⟨hdom, hroot_eq, hn⟩
+        refine ⟨sl, hmem, hdom.symm, hauth, hn.symm, ?_⟩
+        subst hroot_eq
+        let j := (peaks proof.n).length - proof.openings.length
+        have hlen := verifyOpenings_length ops resolve _ _ _ _ hops
+        have hleft' : proof.left.isSome = decide (0 < j) := by
+          simpa [bne_iff_ne] using hleft
+        have hroots : roots = ((peaks proof.n).map (peakRoot ops sl.leaf)).drop j := by
+          refine bagFrom_suffix ops.hashBag hsound.bag_inj proof.left roots _ j ?_ hleft'
+            bagRoot hbag ?_
+          · rw [hlen.1, List.length_drop, List.length_map]; omega
+          · rw [← hn] at hlogroot; exact hlogroot
+        rw [← List.map_drop] at hroots
+        have hal : ∀ pk ∈ (peaks proof.n).drop j, 2 ^ pk.h ∣ pk.p := fun pk hpk =>
+          ((cover_validTiling 0 proof.n).mem_bounds (List.mem_of_mem_drop hpk)).1
+        intro idx ref salt hrev
+        rcases verifyOpenings_sound ops hsound.leaf_inj hsound.node_inj resolve sl.leaf _ hal
+          _ _ _ hops hroots idx ref salt hrev with ⟨hleaf_eq, pk, hpk, hcont⟩
+        refine ⟨hleaf_eq, ?_⟩
+        have hb := (cover_validTiling 0 proof.n).mem_bounds (List.mem_of_mem_drop hpk)
+        dsimp [Peak.ContainsIndex] at hcont
+        rw [← hn]
+        omega
+      · cases hv
+
+/-! ### Completeness of leaf-by-leaf openings -/
+
+theorem cover_one (pos : Nat) : cover pos 1 = [⟨0, pos⟩] := by
+  unfold cover
+  simp only [Nat.one_ne_zero, ↓reduceIte, stepHeight, Nat.one_lt_two, Nat.pow_zero,
+    Nat.sub_self, List.cons.injEq, true_and]
+  unfold cover
+  simp
+
+/-- Leaf positions `q, q + 1, …, q + k - 1`. -/
+def span (q k : Nat) : List Nat := (List.range k).map (q + ·)
+
+theorem span_succ (q k : Nat) : span q (k + 1) = q :: span (q + 1) k := by
+  simp only [span, List.range_succ_eq_map, List.map_cons, Nat.add_zero, List.map_map,
+    List.cons.injEq, true_and]
+  apply List.map_congr_left
+  intro i _
+  simp only [Function.comp, Nat.succ_eq_add_one]
+  omega
+
+theorem span_length (q k : Nat) : (span q k).length = k := by simp [span]
+
+/-- Open peak `pk` leaf by leaf: every position is its own run, revealed (with
+    its salt as a one-leaf seed) when `reveal` holds and hidden (with its leaf
+    hash) otherwise. Entries are the digests themselves. -/
+def unitOpening {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (leaf : Nat → Digest × Seed) (reveal : Nat → Bool) (pk : Peak) :
+    PeakOpening Seed Hash Digest where
+  runs    := (span pk.p (2 ^ pk.h)).map (fun i => (!reveal i, 1))
+  seeds   := ((span pk.p (2 ^ pk.h)).filter reveal).map (fun i => (leaf i).2)
+  hashes  := ((span pk.p (2 ^ pk.h)).filter (fun i => !reveal i)).map
+    (fun i => ops.hashLeaf (leaf i).1 (leaf i).2)
+  entries := ((span pk.p (2 ^ pk.h)).filter reveal).map (fun i => (leaf i).1)
+
+theorem parseRuns_units {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (leaf : Nat → Digest × Seed) (reveal : Nat → Bool) (q k : Nat)
+    (S : List Seed) (H : List Hash) (E : List Digest) :
+    parseRuns ops id q ((span q k).map (fun i => (!reveal i, 1)))
+      ((((span q k).filter reveal).map (fun i => (leaf i).2)) ++ S)
+      ((((span q k).filter (fun i => !reveal i)).map
+        (fun i => ops.hashLeaf (leaf i).1 (leaf i).2)) ++ H)
+      ((((span q k).filter reveal).map (fun i => (leaf i).1)) ++ E) =
+    some { blocks := unitBlocks q ((span q k).map (fun i => ops.hashLeaf (leaf i).1 (leaf i).2))
+           revealed := ((span q k).filter reveal).map (fun i => (i, (leaf i).1, (leaf i).2))
+           remSeeds := S, remHashes := H, remEntries := E } := by
+  induction k generalizing q with
+  | zero => simp [span, parseRuns, unitBlocks]
+  | succ k ih =>
+    rw [span_succ]
+    cases hr : reveal q <;>
+      simp [hr, parseRuns, cover_one, expandBlockSeeds, streamBlockSalts,
+        unitBlocks, ih]
+
+theorem runsLen_units (xs : List Nat) (b : Nat → Bool) :
+    runsLen (xs.map (fun i => (b i, 1))) = xs.length := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih =>
+    simp only [runsLen, List.map_cons, List.foldr_cons, List.length_cons] at ih ⊢
+    omega
+
+/-- A leaf-by-leaf opening of an aligned peak verifies to the peak's honest
+    root and reveals exactly the selected positions, in order. -/
+theorem verifyOpening_unit {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (leaf : Nat → Digest × Seed) (reveal : Nat → Bool) (pk : Peak) :
+    verifyOpening ops id pk (unitOpening ops leaf reveal pk) =
+      some (peakRoot ops leaf pk,
+        ((span pk.p (2 ^ pk.h)).filter reveal).map (fun i => (i, (leaf i).1, (leaf i).2))) := by
+  have hparse := parseRuns_units ops leaf reveal pk.p (2 ^ pk.h) [] [] []
+  simp only [List.append_nil] at hparse
+  have hdecomp := feedBlocks_decomp_nil (fun ds : Digest × Seed => ops.hashLeaf ds.1 ds.2)
+    ops.hashNode (unitBlocks_decomp_buildTree ops.hashLeaf ops.hashNode leaf pk.h pk.p)
+  have hspan : (span pk.p (2 ^ pk.h)).map (fun i => ops.hashLeaf (leaf i).1 (leaf i).2) =
+      (List.range (2 ^ pk.h)).map (fun i =>
+        let ds := leaf (pk.p + i)
+        ops.hashLeaf ds.1 ds.2) := by
+    simp [span, List.map_map, Function.comp]
+  unfold verifyOpening unitOpening
+  simp only [runsLen_units, span_length, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  rw [hparse]
+  simp only [List.isEmpty_nil, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
+  rw [hspan, hdecomp]
+  simp [peakRoot]
+
+/-- A log proof for the first `n` leaves that opens every peak leaf by leaf,
+    revealing the positions selected by `reveal`. -/
+def unitLogProof {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (author : PubKey) (leaf : Nat → Digest × Seed) (n : Nat) (reveal : Nat → Bool)
+    (redacted : Bool) (sig : Sig) : LogProof PubKey Seed Hash Digest Sig where
+  author    := author
+  n         := n
+  left      := none
+  openings  := (peaks n).map (unitOpening ops leaf reveal)
+  redacted  := redacted
+  signature := sig
+
+theorem span_add (q a b : Nat) : span q (a + b) = span q a ++ span (q + a) b := by
+  simp only [span, List.range_add, List.map_append, List.map_map]
+  congr 1
+  apply List.map_congr_left
+  intro i _
+  simp only [Function.comp]
+  omega
+
+theorem validTiling_span {pos rem : Nat} {bs : List Peak} (ht : ValidTiling pos rem bs) :
+    bs.flatMap (fun pk => span pk.p (2 ^ pk.h)) = span pos rem := by
+  induction ht with
+  | nil _ => simp [span]
+  | @cons p r b rest hp _ hle _ ih =>
+    rw [List.flatMap_cons, ih, hp]
+    have hsplit : r = b.size + (r - b.size) := by omega
+    conv => rhs; rw [hsplit]
+    rw [span_add]
+    rfl
+
+theorem flatMap_filter_map {α β γ : Type} (xs : List α) (f : α → List β) (p : β → Bool)
+    (g : β → γ) :
+    xs.flatMap (fun x => ((f x).filter p).map g) = ((xs.flatMap f).filter p).map g := by
+  induction xs with
+  | nil => rfl
+  | cons x xs ih => simp [List.flatMap_cons, List.filter_append, ih]
+
+theorem verifyOpenings_unit {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (leaf : Nat → Digest × Seed) (reveal : Nat → Bool) (pks : List Peak) :
+    verifyOpenings ops id pks (pks.map (unitOpening ops leaf reveal)) =
+      some (pks.map (peakRoot ops leaf),
+        pks.flatMap (fun pk =>
+          ((span pk.p (2 ^ pk.h)).filter reveal).map (fun i => (i, (leaf i).1, (leaf i).2)))) := by
+  induction pks with
+  | nil => rfl
+  | cons pk pks ih => simp [verifyOpenings, verifyOpening_unit, ih]
+
+/-- **Completeness:** a leaf-by-leaf log proof revealing at least one leaf
+    verifies whenever its signature is valid over the honest root, and it
+    reveals exactly the selected leaves in order. -/
+theorem verifyLog_unit {Domain Digest Hash Seed PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed PubKey PrivKey Sig)
+    (domain : Domain) (author : PubKey) (hpub : ops.validPub author = true)
+    (leaf : Nat → Digest × Seed) (n : Nat) (hn : n < 2 ^ 64)
+    (reveal : Nat → Bool) (hsel : ∃ i < n, reveal i = true)
+    (redacted : Bool) (sig : Sig) (root : Hash)
+    (hroot : logRoot ops leaf n = some root)
+    (hsig : ops.verify author (ops.hashSign domain root n) sig = true) :
+    verifyLogDetail ops domain (unitLogProof ops author leaf n reveal redacted sig) id =
+      some (root, ((span 0 n).filter reveal).map (fun i => (i, (leaf i).1, (leaf i).2))) := by
+  have hall := verifyOpenings_unit ops leaf reveal (peaks n)
+  rw [flatMap_filter_map, show peaks n = cover 0 n from rfl,
+    validTiling_span (cover_validTiling 0 n)] at hall
+  rw [show cover 0 n = peaks n from rfl] at hall
+  have hne : (((span 0 n).filter reveal).map (fun i => (i, (leaf i).1, (leaf i).2))).isEmpty =
+      false := by
+    rcases hsel with ⟨i, hi, hri⟩
+    have hmem : i ∈ (span 0 n).filter reveal := by
+      simp [span, List.mem_filter, hi, hri]
+    cases hl : (span 0 n).filter reveal with
+    | nil => rw [hl] at hmem; cases hmem
+    | cons _ _ => rfl
+  unfold verifyLogDetail unitLogProof
+  simp only [hpub, maxLeafBound_eq, hn, decide_true, Bool.not_true, Bool.or_self,
+    Bool.false_eq_true, ↓reduceIte, List.length_map, Nat.sub_self, Nat.lt_irrefl,
+    List.drop_zero, Option.isSome_none, decide_false, bne_self_eq_false]
+  rw [hall]
+  simp only [hne, Bool.false_eq_true, ↓reduceIte]
+  unfold logRoot at hroot
+  rw [hroot]
+  simp [hsig]
 
 end TwinPeaks

@@ -17,10 +17,11 @@
   scheme must do, using **only basic Lean 4 and the commit-graph problem**:
 
     1. **Commit Graphs & Forks** (`CommitGraph`, `IsFork`, `CausalChain`).
-    2. **The Scheme Interface** (`Scheme`: signing, stateless verification,
-       receiver ingestion & logarithmic compaction, keyless slicing/redaction,
-       and keyless reunification of split fragments).
-    3. **Security & Correctness Laws** (`SatisfiesSpec`).
+    2. **The Scheme Interface** (`Scheme`: one log per author and domain,
+       written by successive sessions; stateless verification; receiver
+       ingestion & compaction to a single proof; keyless slicing/redaction;
+       keyless reunification of split fragments).
+    3. **Security & Correctness Laws** (`SecretsUnique`, `SatisfiesSpec`).
     4. **End-to-End Commit-Graph Forking** (`AuthenticatesGraph`, `ForkRedactionSafe`).
 
   There are **zero proofs** and **zero cryptographic or tree internals** in this
@@ -75,13 +76,15 @@ end CommitGraph
 
 /-- Outcome of a receiver ingesting an incoming single-commit proof:
     - `compacted next`: the commit arrived in order and folded into `next`.
-    - `standalone fallback`: the commit arrived out of order (or from another
-      session); `fallback` is a standalone redacted proof so sync never blocks. -/
+    - `standalone fallback`: the commit arrived out of order (or on another
+      branch of the author's log); `fallback` is a standalone redacted proof so
+      sync never blocks. -/
 inductive IngestResult (Tracker Proof : Type) where
   | compacted (next : Tracker)
   | standalone (fallback : Proof)
 
-/-- Record of a batch of commits honestly signed by `author` in `domain`.
+/-- Record of a batch of commits honestly signed by `author` in `domain`: the
+    commits one signature covers.
 
     Why is each commit paired with a `Secret`? If commits were hashed without
     random per-commit blinding secrets, anyone holding a redacted proof could
@@ -119,23 +122,10 @@ structure Scheme (Domain Author SigningKey Commit : Type) where
       erased and reunification is permanently disabled). -/
   isRedacted : Proof → Bool
 
-  -- Incremental Signing (Concurrent Writer Sessions) --
-
-  /-- Fresh random seed for an independent writer session (no cross-tab state). -/
-  SessionSeed : Type
-  /-- Ephemeral local state of one writer session. -/
-  Writer : Type
-  /-- Start a fresh writer session from `seed`. -/
-  newWriter : SessionSeed → Writer
-  /-- Commits signed so far in this writer session, in order. -/
-  writerCommits : Writer → List Commit
-  /-- Incrementally sign one new commit, returning the updated `Writer` and a `Proof`. -/
-  sign : Domain → SigningKey → Writer → Commit → Writer × Proof
-
   -- Receiver Ingestion & Compaction --
 
-  /-- Receiver state for `(domain, author)` that folds sequential proofs from a
-      writer session into `O(log N)` compact proofs. -/
+  /-- Receiver state for `(domain, author)`: the author's log as far as it has
+      been folded in. Any holder keeps one, the author's own devices included. -/
   Tracker : Domain → Author → Type
   /-- Start an empty receiver tracker for `author` in `domain`. -/
   newTracker : (domain : Domain) → (author : Author) → Tracker domain author
@@ -144,16 +134,34 @@ structure Scheme (Domain Author SigningKey Commit : Type) where
   /-- Ingest a verified single-commit proof without blocking. -/
   ingest : {domain : Domain} → {author : Author} →
     Tracker domain author → Proof → IngestResult (Tracker domain author) Proof
-  /-- Emit compacted proofs covering all `trackedCommits` (requires no private key). -/
+  /-- Emit one compact proof covering all `trackedCommits`, or none when there
+      are no commits (requires no private key). -/
   compact : {domain : Domain} → {author : Author} → Tracker domain author → List Proof
+
+  -- Incremental Signing (One Log per Author and Domain, Many Sessions) --
+
+  /-- Fresh randomness for one writer session. Sessions take turns extending
+      the same log; a session's seed blinds only the commits it signs, so a
+      restarted, restored or second writer starts a new session and never
+      reuses a blinding secret. The seed is never persisted. -/
+  SessionSeed : Type
+  /-- Ephemeral local state of one writer session. -/
+  Writer : Type
+  /-- Start a writer session that continues the log held in `tracker`
+      (`newTracker` for a new log). The writer needs no other persisted state. -/
+  resume : {domain : Domain} → {author : Author} → Tracker domain author → SessionSeed → Writer
+  /-- The log this writer extends: the resumed commits, then those it signed. -/
+  writerCommits : Writer → List Commit
+  /-- Incrementally sign one new commit, returning the updated `Writer` and a `Proof`. -/
+  sign : Domain → SigningKey → Writer → Commit → Writer × Proof
 
   -- Keyless Slicing, Fork Redaction, and Fragment Reunification --
 
   /-- Without any `SigningKey`, restrict `proof` to commits satisfying `keep`:
       - `redact = true` (forking / pruning history): erases secrets for excluded
         commits and permanently marks the resulting proof redacted.
-      - `redact = false` (splitting across storage fragments): retains the batch
-        seed so split fragments can later be reunited into one compact proof. -/
+      - `redact = false` (splitting across storage fragments): keeps the slice
+        reunitable with the proof's other slices into one compact proof. -/
   slice : Proof → (keep : Commit → Bool) → (redact : Bool) → Option Proof
   /-- Without any `SigningKey`, reunite two non-redacted boundary slices of the
       same batch back into a single `isCompact` proof. -/
@@ -190,11 +198,12 @@ inductive AuthenticatesAll (domain : Domain) (author : Author) :
            AuthenticatesAll domain author ps rest →
            AuthenticatesAll domain author (p :: ps) (cs ++ rest)
 
-/-- Sign `commits` one by one in a fresh writer session and feed each emitted
-    proof in order into a fresh receiver `Tracker`. -/
-def streamSession (domain : Domain) (sk : SigningKey) (seed : S.SessionSeed)
+/-- Resume the log held in `tracker` in a new session, sign `commits` one by
+    one, and feed each emitted proof in order back into `tracker`. -/
+def streamFrom (domain : Domain) (sk : SigningKey)
+    (tracker : S.Tracker domain (S.authorOfKey sk)) (seed : S.SessionSeed)
     (commits : List Commit) : Option (S.Tracker domain (S.authorOfKey sk)) :=
-  go (S.newWriter seed) (S.newTracker domain (S.authorOfKey sk)) commits
+  go (S.resume tracker seed) tracker commits
 where
   go (w : S.Writer) (t : S.Tracker domain (S.authorOfKey sk)) :
       List Commit → Option (S.Tracker domain (S.authorOfKey sk))
@@ -214,6 +223,19 @@ end Scheme
 
 
 /-! ## 3. Security and Correctness Specification -/
+
+/-- Every blinding secret blinds at most one commit, across everything honest
+    authors signed. This is the assumption behind cross-fork confidentiality:
+    if the author's log forks (a second writer, a clone, a restore), a secret
+    reused at the same position on both branches would let anyone shown one
+    branch test guesses about the other. Fresh session seeds satisfy it;
+    secrets derived deterministically from the signing key do not. Only a
+    running session cloned mid-flight can break it, and the conflicting
+    signatures then expose the clone. -/
+def SecretsUnique {Domain Author Commit Secret : Type}
+    (signedLog : List (SignedBatch Domain Author Commit Secret)) : Prop :=
+  ∀ b₁ ∈ signedLog, ∀ b₂ ∈ signedLog, ∀ c₁ c₂ secret,
+    (c₁, secret) ∈ b₁.entries → (c₂, secret) ∈ b₂.entries → c₁ = c₂
 
 /-- Complete specification of a valid `Scheme` relative to `signedLog` (the log
     of batches genuinely signed by honest authors). -/
@@ -235,10 +257,12 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
         commits.Sublist batch.commits
 
   /-- **2. Incremental Signing:**
-      A fresh writer starts empty, and signing a commit `c` (up to `2^64 - 1`
-      commits per 64-bit session) appends `c` and emits a proof for `[c]`. -/
-  newWriter_empty :
-    ∀ seed, S.writerCommits (S.newWriter seed) = []
+      A resumed writer continues exactly the tracked log, and signing a commit
+      `c` (up to `2^64 - 1` commits per log) appends `c` and emits a proof for
+      `[c]`. -/
+  resume_commits :
+    ∀ {domain author} (tracker : S.Tracker domain author) seed,
+      S.writerCommits (S.resume tracker seed) = S.trackedCommits tracker
 
   sign_complete :
     ∀ domain sk writer c,
@@ -249,20 +273,21 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
 
   /-- **3. Receiver Ingestion (In-Order Streaming & Out-of-Order Safety):**
       - A fresh tracker starts empty.
-      - Proofs arriving in order from a writer session always fold into the
-        tracker (`streamSession` succeeds).
+      - A session resumed from a tracker extends that tracker's log: its proofs,
+        arriving in order, always fold in (`streamFrom` succeeds). Sessions
+        therefore never split the log.
       - Any verified single-commit proof — even out of order or from another
-        session — never blocks: `ingest` either folds `c` into the tracker or
+        branch — never blocks: `ingest` either folds `c` into the tracker or
         emits a standalone redacted proof for `[c]`. -/
   newTracker_empty :
     ∀ domain author, S.trackedCommits (S.newTracker domain author) = []
 
   in_order_compacts :
-    ∀ domain sk seed commits,
-      commits.length < 2 ^ 64 →
-      ∃ tracker,
-        S.streamSession domain sk seed commits = some tracker ∧
-        S.trackedCommits tracker = commits
+    ∀ domain sk (tracker : S.Tracker domain (S.authorOfKey sk)) seed commits,
+      (S.trackedCommits tracker).length + commits.length < 2 ^ 64 →
+      ∃ tracker',
+        S.streamFrom domain sk tracker seed commits = some tracker' ∧
+        S.trackedCommits tracker' = S.trackedCommits tracker ++ commits
 
   ingest_nonblocking :
     ∀ {domain author} (tracker : S.Tracker domain author) proof c,
@@ -274,18 +299,18 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
           S.isRedacted fallback = true ∧
           S.Authenticates domain fallback author [c]
 
-  /-- **4. Keyless Logarithmic Compaction:**
-      At any point, `compact tracker` replaces `N` tracked commits with at most
-      `log₂(N) + 1` constant-overhead (`isCompact`) proofs — and just **1** proof
-      whenever `N = 2^h` — authenticating the exact tracked commits in order. -/
-  compact_logarithmic :
+  /-- **4. Keyless Compaction to One Proof:**
+      At any point, `compact tracker` replaces all tracked commits — across
+      every session that wrote them — with a **single** constant-overhead
+      (`isCompact`) proof authenticating the exact tracked commits in order. -/
+  compact_single :
     ∀ {domain author} (tracker : S.Tracker domain author),
       let commits := S.trackedCommits tracker
       let proofs  := S.compact tracker
       S.AuthenticatesAll domain author proofs commits ∧
       (∀ p ∈ proofs, S.isCompact p = true ∧ S.isRedacted p = false) ∧
-      (commits ≠ [] → proofs.length ≤ Nat.log2 commits.length + 1) ∧
-      (∀ h, commits.length = 2 ^ h → proofs.length = 1)
+      (commits = [] → proofs = []) ∧
+      (commits ≠ [] → proofs.length = 1)
 
   /-- **5. Keyless Slicing:**
       Without any private key, slicing a valid proof by `keep` returns `none`
@@ -308,9 +333,13 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
   /-- **6. Redaction Irreversibility & Confidentiality:**
       - Slicing with `redact = true` marks the output redacted, re-slicing never
         clears redaction, and redacted proofs can never be reunited.
-      - Any exposed secret is derivable (`canDerive_mem`), yet for a redacted
-        proof, the blinding `secret` of every excluded commit (`c ∉ revealed`)
-        cannot be derived from `exposedSecrets proof`. -/
+      - Derivation behaves like a tree of secrets: anything known is derivable
+        (`canDerive_mem`), knowing more never derives less (`canDerive_mono`),
+        and each derived secret follows from a single known item
+        (`canDerive_single`), so combining proofs reveals nothing new.
+      - When secrets are unique, a redacted proof reveals no blinding secret of
+        any commit it excludes (`c ∉ revealed`) — in any signed batch, on any
+        branch of any author's log. -/
   slice_redact_marks_redacted :
     ∀ proof keep out,
       S.slice proof keep true = some out → S.isRedacted out = true
@@ -326,15 +355,21 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
   canDerive_mem :
     ∀ known s, s ∈ known → S.CanDerive known s
 
+  canDerive_mono :
+    ∀ known known' s, (∀ k ∈ known, k ∈ known') →
+      S.CanDerive known s → S.CanDerive known' s
+
+  canDerive_single :
+    ∀ known s, S.CanDerive known s → ∃ k ∈ known, S.CanDerive [k] s
+
   redaction_confidential :
+    SecretsUnique signedLog →
     ∀ domain proof author revealed,
       S.Authenticates domain proof author revealed →
       S.isRedacted proof = true →
-      ∃ batch ∈ signedLog,
-        batch.domain = domain ∧
-        batch.author = author ∧
-        ∀ c secret, (c, secret) ∈ batch.entries → c ∉ revealed →
-          ¬ S.CanDerive (S.exposedSecrets proof) secret
+      ∀ batch ∈ signedLog, ∀ c secret,
+        (c, secret) ∈ batch.entries → c ∉ revealed →
+        ¬ S.CanDerive (S.exposedSecrets proof) secret
 
   /-- **7. Keyless Fragment Splitting & Reunification:**
       If a compact, non-redacted proof is split across storage fragments using
@@ -374,14 +409,17 @@ structure AuthenticatesGraph {Domain Author SigningKey Commit : Type}
                   S.Authenticates domain p a cs → ∀ c ∈ cs, c ∈ history
 
 /-- End-to-end guarantee when forking an authenticated commit graph `G` at any
-    fork `inFork` (`G.IsFork inFork`):
+    fork `inFork` (`G.IsFork inFork`), provided blinding secrets are unique:
     Calling `S.forkProofs proofs inFork` (with **no signing keys**):
     1. Authenticates the exact forked subgraph `history.filter inFork`.
     2. Marks every surviving proof redacted and permanently un-reunitable.
-    3. Leaks zero blinding secrets for any discarded commit (`inFork c = false`). -/
+    3. Leaks zero blinding secrets for any discarded commit (`inFork c = false`),
+       even to a recipient holding **all** the forked proofs at once, and even
+       for commits on other branches of an author's log. -/
 def ForkRedactionSafe {Domain Author SigningKey Commit : Type}
     (S : Scheme Domain Author SigningKey Commit)
     (signedLog : List (SignedBatch Domain Author Commit S.Secret)) : Prop :=
+  SecretsUnique signedLog →
   ∀ (G : CommitGraph Author Commit) (domain : Domain)
     (proofs : List S.Proof) (history : List Commit) (inFork : Commit → Bool),
     G.IsFork inFork →
@@ -390,9 +428,7 @@ def ForkRedactionSafe {Domain Author SigningKey Commit : Type}
     AuthenticatesGraph S G domain forked (history.filter inFork) ∧
     (∀ p ∈ forked, S.isRedacted p = true) ∧
     (∀ p₁ ∈ forked, ∀ p₂, S.reunite p₁ p₂ = none) ∧
-    (∀ p ∈ forked, ∃ batch ∈ signedLog,
-      batch.domain = domain ∧
-      ∀ c secret, (c, secret) ∈ batch.entries → inFork c = false →
-        ¬ S.CanDerive (S.exposedSecrets p) secret)
+    (∀ batch ∈ signedLog, ∀ c secret, (c, secret) ∈ batch.entries →
+      inFork c = false → ¬ S.CanDerive (forked.flatMap S.exposedSecrets) secret)
 
 end TwinPeaks.Spec
