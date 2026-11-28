@@ -303,4 +303,24 @@ pub proof fn pow2_divides(a: nat, b: nat)
     }
 }
 
+/// Every block of `valid_tiling(pos, rem, bs)` lies inside `[pos, pos + rem)`.
+pub proof fn valid_tiling_bounds(pos: nat, rem: nat, bs: Seq<Peak>, i: int)
+    requires
+        valid_tiling(pos, rem, bs),
+        0 <= i < bs.len(),
+    ensures
+        peak_valid(bs[i]),
+        pos <= bs[i].start as nat,
+        (bs[i].start as nat) + peak_size(bs[i]) <= pos + rem,
+    decreases bs.len(),
+{
+    if i == 0 {
+    } else {
+        let b0 = bs[0];
+        let sz0 = peak_size(b0);
+        valid_tiling_bounds(pos + sz0, (rem - sz0) as nat, bs.skip(1), i - 1);
+        assert(bs.skip(1)[i - 1] == bs[i]);
+    }
+}
+
 } // verus!

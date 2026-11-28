@@ -2,7 +2,7 @@
 use crate::trusted::blake3_boundary;
 #[cfg(verus_keep_ghost)]
 use crate::trusted::blake3_boundary::keyed_digest;
-use crate::types::{Digest, NodeHash, Seed, SequenceId};
+use crate::types::{Digest, NodeHash, Seed};
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -22,12 +22,6 @@ pub const K_NODE: [u8; 32] = [
     90, 188, 113, 155, 145, 136, 129, 19, 184, 68,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 seq", b"")`
-pub const K_SEQ: [u8; 32] = [
-    166, 138, 76, 29, 209, 134, 142, 2, 212, 222, 199, 121, 58, 113, 25, 138, 98, 171, 185, 19,
-    56, 64, 126, 191, 101, 144, 7, 40, 99, 174, 134, 121,
-];
-
 /// `blake3::derive_key("twinpeaks-v1 ggm-left", b"")`
 pub const K_GGM_L: [u8; 32] = [
     9, 178, 174, 33, 67, 31, 183, 33, 196, 193, 199, 0, 200, 223, 21, 80, 229, 105, 50, 170, 29,
@@ -38,6 +32,12 @@ pub const K_GGM_L: [u8; 32] = [
 pub const K_GGM_R: [u8; 32] = [
     56, 66, 165, 26, 56, 114, 147, 106, 130, 84, 91, 187, 214, 99, 201, 12, 177, 35, 127, 50, 171,
     73, 50, 212, 93, 159, 173, 171, 147, 201, 206, 43,
+];
+
+/// `blake3::derive_key("twinpeaks-v1 bag", b"")`
+pub const K_BAG: [u8; 32] = [
+    238, 85, 229, 76, 175, 30, 200, 186, 18, 219, 43, 167, 20, 177, 21, 26, 27, 115, 26, 9, 246,
+    56, 102, 127, 189, 255, 149, 11, 54, 216, 2, 182,
 ];
 
 /// `blake3::derive_key("twinpeaks-v1 peak", b"")`
@@ -92,18 +92,12 @@ pub open spec fn spec_hash_node(left: NodeHash, right: NodeHash) -> NodeHash {
     NodeHash(keyed_digest(K_NODE, left.0@ + right.0@))
 }
 
-pub open spec fn spec_hash_sign(
-    domain: Domain,
-    root: NodeHash,
-    seq_id: SequenceId,
-    height: u8,
-    start: u64,
-) -> [u8; 32] {
-    keyed_digest(domain.0, root.0@ + seq_id.0@ + seq![height] + spec_be8(start))
+pub open spec fn spec_hash_bag(left: NodeHash, right: NodeHash) -> NodeHash {
+    NodeHash(keyed_digest(K_BAG, left.0@ + right.0@))
 }
 
-pub open spec fn spec_hash_seq(k_root: [u8; 16]) -> SequenceId {
-    SequenceId(spec_first16(keyed_digest(K_SEQ, k_root@)))
+pub open spec fn spec_hash_sign(domain: Domain, root: NodeHash, n: u64) -> [u8; 32] {
+    keyed_digest(domain.0, root.0@ + spec_be8(n))
 }
 
 pub open spec fn spec_ggm_left(seed: Seed, child_h: u8, child_p: u64) -> Seed {
@@ -201,17 +195,50 @@ pub fn hash_node(left: &NodeHash, right: &NodeHash) -> (out: NodeHash)
     NodeHash(blake3_boundary::keyed_hash(&K_NODE, &buf))
 }
 
-/// `M(D, seq_id, h, p) = BLAKE3_KEYED(K_SIGN(D), root || seq_id || BE1(h) || BE8(p))` (§3.4).
-pub fn hash_sign(
-    domain: &Domain,
-    root: &NodeHash,
-    seq_id: &SequenceId,
-    height: u8,
-    start: u64,
-) -> (out: [u8; 32])
-    ensures out == spec_hash_sign(*domain, *root, *seq_id, height, start),
+/// Concatenate two 32-octet values.
+fn concat32(a: &[u8; 32], b: &[u8; 32]) -> (out: [u8; 64])
+    ensures out@ == a@ + b@,
 {
-    let mut buf: [u8; 57] = [0u8; 57];
+    let mut buf: [u8; 64] = [0u8; 64];
+    let mut i: usize = 0;
+    while i < 32
+        invariant
+            i <= 32,
+            forall|j: int| 0 <= j < i ==> buf[j] == a[j],
+        decreases 32 - i,
+    {
+        buf[i] = a[i];
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < 32
+        invariant
+            k <= 32,
+            forall|j: int| 0 <= j < 32 ==> buf[j] == a[j],
+            forall|j: int| 0 <= j < k ==> buf[32 + j] == b[j],
+        decreases 32 - k,
+    {
+        buf[32 + k] = b[k];
+        k += 1;
+    }
+    assert(buf@ =~= a@ + b@);
+    buf
+}
+
+/// Bag two peak roots oldest first: `BLAKE3_KEYED(K_BAG, left || right)`.
+pub fn hash_bag(left: &NodeHash, right: &NodeHash) -> (out: NodeHash)
+    ensures out == spec_hash_bag(*left, *right),
+{
+    let buf = concat32(&left.0, &right.0);
+    NodeHash(blake3_boundary::keyed_hash(&K_BAG, &buf))
+}
+
+/// The signed message for a log of `n` leaves with bagged root `root`:
+/// `BLAKE3_KEYED(K_SIGN(D), root || BE8(n))`.
+pub fn hash_sign(domain: &Domain, root: &NodeHash, n: u64) -> (out: [u8; 32])
+    ensures out == spec_hash_sign(*domain, *root, n),
+{
+    let mut buf: [u8; 40] = [0u8; 40];
     let mut i: usize = 0;
     while i < 32
         invariant
@@ -222,42 +249,20 @@ pub fn hash_sign(
         buf[i] = root.0[i];
         i += 1;
     }
-    let mut k: usize = 0;
-    while k < 16
-        invariant
-            k <= 16,
-            forall|j: int| 0 <= j < 32 ==> buf[j] == root.0[j],
-            forall|j: int| 0 <= j < k ==> buf[32 + j] == seq_id.0[j],
-        decreases 16 - k,
-    {
-        buf[32 + k] = seq_id.0[k];
-        k += 1;
-    }
-    buf[48] = height;
-    let be = be8_bytes(start);
+    let be = be8_bytes(n);
     let mut m: usize = 0;
     while m < 8
         invariant
             m <= 8,
             forall|j: int| 0 <= j < 32 ==> buf[j] == root.0[j],
-            forall|j: int| 0 <= j < 16 ==> buf[32 + j] == seq_id.0[j],
-            buf[48] == height,
-            forall|j: int| 0 <= j < m ==> buf[49 + j] == be[j],
+            forall|j: int| 0 <= j < m ==> buf[32 + j] == be[j],
         decreases 8 - m,
     {
-        buf[49 + m] = be[m];
+        buf[32 + m] = be[m];
         m += 1;
     }
-    assert(buf@ =~= root.0@ + seq_id.0@ + seq![height] + spec_be8(start));
+    assert(buf@ =~= root.0@ + spec_be8(n));
     blake3_boundary::keyed_hash(&domain.0, &buf)
-}
-
-/// `seq_id = BLAKE3_KEYED(K_SEQ, k_root)[0..16]` (§3.1).
-pub fn hash_seq(k_root: &[u8; 16]) -> (out: SequenceId)
-    ensures out == spec_hash_seq(*k_root),
-{
-    let digest = blake3_boundary::keyed_hash(&K_SEQ, k_root);
-    SequenceId(first16(&digest))
 }
 
 fn ggm_step(key: &[u8; 32], seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
@@ -326,7 +331,7 @@ mod tests {
     fn precomputed_domain_keys_match_blake3_derive_key() {
         assert_eq!(K_LEAF, blake3::derive_key("twinpeaks-v1 leaf", b""));
         assert_eq!(K_NODE, blake3::derive_key("twinpeaks-v1 node", b""));
-        assert_eq!(K_SEQ, blake3::derive_key("twinpeaks-v1 seq", b""));
+        assert_eq!(K_BAG, blake3::derive_key("twinpeaks-v1 bag", b""));
         assert_eq!(K_GGM_L, blake3::derive_key("twinpeaks-v1 ggm-left", b""));
         assert_eq!(K_GGM_R, blake3::derive_key("twinpeaks-v1 ggm-right", b""));
         assert_eq!(K_SIGN_DEFAULT, blake3::derive_key("twinpeaks-v1 peak", b""));
