@@ -2,3 +2,9 @@
 /lean/.lake
 /verification/deps/target
 /verification/build
+
+# nix
+.direnv/
+.envrc
+/result
+/result-*
