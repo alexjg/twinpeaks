@@ -1,9 +1,10 @@
 use ed25519_dalek::{Signer, SigningKey};
 use twinpeaks::{
     CoverCandidate, CoverIter, Digest, Domain, Error, IdentityResolver, MerkleStack, NodeHash,
-    Peak, PeakProof, ProofVerifier, PublicKey, RootSeed, Seed, SequenceId, SequenceTracker,
+    PeakProof, ProofVerifier, PublicKey, RootSeed, Seed, SeedMode, SequenceId, SequenceTracker,
     Signature, SliceResolver, StepOutcome, VerifyProgress, Writer, derive_subseed, hash_leaf,
-    hash_sign, peaks, reunite_peak, select_greedy_cover, slice_proof_with, verify_proof,
+    hash_sign, peaks, reunite_peak, select_greedy_cover, slice_proof_with, tree_height,
+    verify_proof,
 };
 
 fn digest(label: &str) -> Digest {
@@ -39,10 +40,12 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
     let mut writer = Writer::new(domain, author, RootSeed::from_bytes([1u8; 16]));
     let mut tracker = SequenceTracker::new(domain, author, writer.sequence_id());
 
-    let leaves: Vec<Digest> = ["a0", "a1", "a2", "a3", "b0", "b1", "a4", "a5"]
-        .into_iter()
-        .map(digest)
-        .collect();
+    let leaves: Vec<Digest> = [
+        "a0", "a1", "a2", "a3", "b0", "b1", "a4", "a5", "a6", "a7", "a8",
+    ]
+    .into_iter()
+    .map(digest)
+    .collect();
 
     // Steps 0..3: Tab A commits a0..a3 (m = 0)
     for (idx, &d) in leaves[0..4].iter().enumerate() {
@@ -50,6 +53,10 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
         assert!(out.adoption.is_none());
         assert!(out.own_proof.is_loose_form());
         assert_eq!(out.own_proof.loose_leaf_index(), Some(idx as u64));
+        assert_eq!(
+            out.own_proof.hashes.len(),
+            (idx as u64).count_ones() as usize
+        );
 
         // Stateless verification (one-shot + budgeted with budget=1)
         let vp = verify_proof(&domain, &out.own_proof, &IdentityResolver).unwrap();
@@ -63,120 +70,124 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
             Err(Error::InvalidSignature)
         );
 
-        match tracker.admit_step(d, &[], &out.extra, &out.own_proof, out.own_root, true) {
-            StepOutcome::Advanced { new_count, .. } => assert_eq!(new_count, (idx + 1) as u64),
+        match tracker.admit_step(d, &[], &out.extra_seeds, &out.own_proof, out.own_root, true) {
+            StepOutcome::Advanced { new_count } => assert_eq!(new_count, (idx + 1) as u64),
             StepOutcome::Fallback(_) => panic!("expected contiguous advance at step {idx}"),
         }
     }
     assert_eq!(tracker.count(), 4);
-    assert_eq!(tracker.active_peak_count(), 1);
-    assert_eq!(
-        tracker.active_peak(0).peak,
-        Peak {
-            height: 2,
-            start: 0
-        }
-    );
+    assert_eq!(tracker.frontier_len(), 1);
 
-    // Step 4: Tab A adopts [b0, b1] while committing a4 (n: 4 -> 7, k = 6)
+    // Step 4: Tab A adopts [b0, b1] while committing a4 (n: 4 -> 7, k = 6) with ONLY ONE signature!
+    let mut sign_calls = 0usize;
     let out_a4 = writer
-        .step(&leaves[4..6], leaves[6], sign_with(&sk))
+        .step(&leaves[4..6], leaves[6], |msg| {
+            sign_calls += 1;
+            Signature(sk.sign(msg).to_bytes())
+        })
         .unwrap();
+    assert_eq!(sign_calls, 1, "adoption requires only 1 signature");
     assert!(out_a4.adoption.is_some());
-    assert_eq!(out_a4.extra.len(), 1);
+    assert_eq!(out_a4.extra_seeds.len(), 1);
     let vp_a4 = verify_proof(&domain, &out_a4.own_proof, &IdentityResolver).unwrap();
     assert_eq!(vp_a4.root, out_a4.own_root);
+    assert_eq!(
+        verify_budgeted(&domain, &out_a4.own_proof, &IdentityResolver, 1).unwrap(),
+        vp_a4
+    );
+
     match tracker.admit_step(
         leaves[6],
         &leaves[4..6],
-        &out_a4.extra,
+        &out_a4.extra_seeds,
         &out_a4.own_proof,
         out_a4.own_root,
         true,
     ) {
-        StepOutcome::Advanced {
-            new_count,
-            new_peaks,
-        } => {
-            assert_eq!(new_count, 7);
-            assert_eq!(new_peaks.len(), 2);
-            assert_eq!(
-                new_peaks[0].peak,
-                Peak {
-                    height: 1,
-                    start: 4
-                }
-            );
-            assert_eq!(
-                new_peaks[1].peak,
-                Peak {
-                    height: 0,
-                    start: 6
-                }
-            );
-        }
+        StepOutcome::Advanced { new_count } => assert_eq!(new_count, 7),
         StepOutcome::Fallback(_) => panic!("expected advance on adoption step"),
     }
-    assert_eq!(tracker.active_peak_count(), 3);
+    assert_eq!(tracker.frontier_len(), 3); // cover(0, 7) = [4, 2, 1]
 
-    // Step 5: Tab A commits a5 at leaf 7 (m = 0), collapsing all 3 peaks into (3, 0)!
+    // Non-power-of-two (n = 7) single-signature 0-hash proof!
+    let snap7 = tracker.snapshot().unwrap();
+    assert_eq!(snap7.count, 7);
+    assert_eq!(snap7.height, 3);
+    assert_eq!(snap7.unwritten, 1);
+    assert_eq!(snap7.seeds.len(), 3);
+    let full7 = PeakProof::full_peak(
+        author,
+        writer.sequence_id(),
+        7,
+        snap7.seeds.clone(),
+        leaves[0..7].to_vec(),
+        snap7.signature,
+    );
+    assert!(full7.hashes.is_empty());
+    let vp_full7 = verify_proof(&domain, &full7, &IdentityResolver).unwrap();
+    assert_eq!(vp_full7.root, snap7.root);
+    assert_eq!(
+        verify_budgeted(&domain, &full7, &IdentityResolver, 2).unwrap(),
+        vp_full7
+    );
+
+    // Forking non-power-of-two tree (n = 7, H = 3) keeping prefix {0..=4}:
+    // excised {5, 6} + unwritten {7} coalesce into ONE hidden run [5, 8) with unwritten == 0!
+    let fork7_prefix = slice_proof_with(&full7, |d| *d, |i| i <= 4, true).unwrap();
+    assert_eq!(fork7_prefix.seed_mode, SeedMode::Revealed);
+    assert_eq!(fork7_prefix.unwritten, 0);
+    assert_eq!(fork7_prefix.run_lengths, vec![5, 3]);
+    assert_eq!(fork7_prefix.seeds.len(), 2); // cover(0, 5) = [(2,0), (0,4)]
+    assert_eq!(fork7_prefix.hashes.len(), 2); // cover(5, 3) = [(0,5), (1,6)]
+    assert_eq!(
+        verify_proof(&domain, &fork7_prefix, &IdentityResolver)
+            .unwrap()
+            .root,
+        snap7.root
+    );
+
+    // Step 5: Tab A commits a5 at leaf 7 (n = 8, exact power of two)
     let out_a5 = writer.step(&[], leaves[7], sign_with(&sk)).unwrap();
-    assert_eq!(out_a5.own_proof.hashes.len(), 3);
+    assert_eq!(out_a5.own_proof.hashes.len(), 3); // popcount(7) = 3
     let vp_a5 = verify_proof(&domain, &out_a5.own_proof, &IdentityResolver).unwrap();
     match tracker.admit_step(
         leaves[7],
         &[],
-        &out_a5.extra,
+        &out_a5.extra_seeds,
         &out_a5.own_proof,
         vp_a5.root,
         true,
     ) {
-        StepOutcome::Advanced {
-            new_count,
-            new_peaks,
-        } => {
-            assert_eq!(new_count, 8);
-            assert_eq!(new_peaks.len(), 1);
-            assert_eq!(
-                new_peaks[0].peak,
-                Peak {
-                    height: 3,
-                    start: 0
-                }
-            );
-        }
-        StepOutcome::Fallback(_) => panic!("expected collapse advance"),
+        StepOutcome::Advanced { new_count } => assert_eq!(new_count, 8),
+        StepOutcome::Fallback(_) => panic!("expected advance at n = 8"),
     }
-    assert_eq!(tracker.active_peak_count(), 1);
-    let peak3 = tracker.active_peak(0);
+    assert_eq!(tracker.frontier_len(), 1);
+    let snap8 = tracker.snapshot().unwrap();
+    assert_eq!(snap8.seeds.len(), 1);
 
-    // Construct full 8-leaf peak proof (80 octets + header, 0 hashes)
-    let full = PeakProof::full_peak(
+    let full8 = PeakProof::full_peak(
         author,
         writer.sequence_id(),
-        peak3.peak,
-        peak3.seed,
-        leaves.clone(),
-        peak3.signature,
+        8,
+        snap8.seeds.clone(),
+        leaves[0..8].to_vec(),
+        snap8.signature,
     );
-    assert!(full.hashes.is_empty());
-    let vp_full = verify_proof(&domain, &full, &IdentityResolver).unwrap();
-    assert_eq!(vp_full.root, peak3.root);
-    assert_eq!(
-        verify_budgeted(&domain, &full, &IdentityResolver, 2).unwrap(),
-        vp_full
-    );
+    let vp_full8 = verify_proof(&domain, &full8, &IdentityResolver).unwrap();
+    assert_eq!(vp_full8.root, snap8.root);
 
-    // Fork keeping Branch B {0, 1, 2, 4, 5}: wide_seeds=false, runs=[3,1,2,2], 3 seeds, 2 hashes
-    let fork_b = slice_proof_with(&full, |d| *d, |i| matches!(i, 0 | 1 | 2 | 4 | 5), true).unwrap();
-    assert!(!fork_b.wide_seeds);
+    // Fork keeping Branch B {0, 1, 2, 4, 5}: Revealed, runs=[3,1,2,2], 3 seeds, 2 hashes
+    let fork_b =
+        slice_proof_with(&full8, |d| *d, |i| matches!(i, 0 | 1 | 2 | 4 | 5), true).unwrap();
+    assert_eq!(fork_b.seed_mode, SeedMode::Revealed);
+    assert_eq!(fork_b.unwritten, 0);
     assert!(!fork_b.first_hidden);
     assert_eq!(fork_b.run_lengths, vec![3, 1, 2, 2]);
     assert_eq!(fork_b.seeds.len(), 3);
     assert_eq!(fork_b.hashes.len(), 2);
     assert_eq!(fork_b.entries.len(), 5);
     let vp_fork_b = verify_proof(&domain, &fork_b, &IdentityResolver).unwrap();
-    assert_eq!(vp_fork_b.root, peak3.root);
+    assert_eq!(vp_fork_b.root, snap8.root);
 
     // Attempting redact=false on already-redacted proof is rejected
     assert_eq!(
@@ -186,55 +197,66 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
 
     // Nested fork: slicing already-sliced fork_b down to {0, 5}
     let nested = slice_proof_with(&fork_b, |d| *d, |i| i == 0 || i == 5, true).unwrap();
-    assert!(!nested.wide_seeds);
+    assert_eq!(nested.seed_mode, SeedMode::Revealed);
     assert_eq!(nested.entries, vec![leaves[0], leaves[5]]);
     assert_eq!(
         verify_proof(&domain, &nested, &IdentityResolver)
             .unwrap()
             .root,
-        peak3.root
+        snap8.root
     );
 
-    // Prefix fork {0..=4}: 2 seeds, 2 hashes
-    let prefix = slice_proof_with(&full, |d| *d, |i| i <= 4, true).unwrap();
-    assert!(!prefix.wide_seeds);
-    assert_eq!(prefix.run_lengths, vec![5, 3]);
-    assert_eq!(prefix.seeds.len(), 2);
-    assert_eq!(prefix.hashes.len(), 2);
+    // Non-redacting boundary slice [5..=10] of n = 11 (non-power-of-two!) preserves SeedMode::Prefix
+    for &d in &leaves[8..11] {
+        let out = writer.step(&[], d, sign_with(&sk)).unwrap();
+        let vp = verify_proof(&domain, &out.own_proof, &IdentityResolver).unwrap();
+        match tracker.admit_step(d, &[], &out.extra_seeds, &out.own_proof, vp.root, true) {
+            StepOutcome::Advanced { .. } => {}
+            StepOutcome::Fallback(_) => panic!("expected advance"),
+        }
+    }
+    assert_eq!(tracker.count(), 11);
+    let snap11 = tracker.snapshot().unwrap();
+    assert_eq!(snap11.height, 4);
+    assert_eq!(snap11.unwritten, 5);
+    let full11 = PeakProof::full_peak(
+        author,
+        writer.sequence_id(),
+        11,
+        snap11.seeds.clone(),
+        leaves[0..11].to_vec(),
+        snap11.signature,
+    );
+    let bnd11 = slice_proof_with(&full11, |d| *d, |i| i >= 5, false).unwrap();
+    assert_eq!(bnd11.seed_mode, SeedMode::Prefix);
+    assert_eq!(bnd11.unwritten, 5);
+    assert_eq!(bnd11.seeds.len(), 3); // cover(0, 11) = [8, 2, 1]
     assert_eq!(
-        verify_proof(&domain, &prefix, &IdentityResolver)
+        verify_proof(&domain, &bnd11, &IdentityResolver)
             .unwrap()
             .root,
-        peak3.root
+        snap11.root
     );
 
-    // Non-redacting boundary slice [5..=7] preserves wide_seeds=true (1 seed)
-    let bnd = slice_proof_with(&full, |d| *d, |i| i >= 5, false).unwrap();
-    assert!(bnd.wide_seeds);
-    assert_eq!(bnd.seeds.len(), 1);
-    assert_eq!(
-        verify_proof(&domain, &bnd, &IdentityResolver).unwrap().root,
-        peak3.root
-    );
-
-    // Keyless §8.2 reunification of boundary slice back into 80-octet full peak using SliceResolver!
-    let idx_entries: Vec<u32> = (0..8u32).collect();
-    let bnd_u32 = bnd
+    // Keyless §8.2 reunification of non-power-of-two boundary slice back into single 0-hash proof!
+    let idx_entries: Vec<u32> = (0..11u32).collect();
+    let bnd_u32 = bnd11
         .clone()
         .map_entries(|d| leaves.iter().position(|x| *x == d).unwrap() as u32);
     let resolver = SliceResolver::new(&leaves);
     let (reunited, vp_reunited) = reunite_peak(&domain, &bnd_u32, idx_entries, &resolver).unwrap();
-    assert!(reunited.wide_seeds);
+    assert_eq!(reunited.seed_mode, SeedMode::Prefix);
     assert!(reunited.hashes.is_empty());
-    assert_eq!(vp_reunited.root, peak3.root);
+    assert_eq!(reunited.unwritten, 5);
+    assert_eq!(vp_reunited.root, snap11.root);
 
     // §7.2 Gap fallback: tracker at n=0 receiving loose commit k=7 never blocks, keeps n=0,
-    // and yields valid wide_seeds=false 1-leaf proof!
+    // and yields valid SeedMode::Revealed 1-leaf proof!
     let mut gapped = SequenceTracker::new(domain, author, writer.sequence_id());
     match gapped.admit_step(leaves[7], &[], &[], &out_a5.own_proof, vp_a5.root, true) {
         StepOutcome::Fallback(fb) => {
             assert_eq!(gapped.count(), 0);
-            assert!(!fb.wide_seeds);
+            assert_eq!(fb.seed_mode, SeedMode::Revealed);
             assert_eq!(fb.seeds.len(), 1);
             assert_eq!(
                 verify_proof(&domain, &fb, &IdentityResolver).unwrap().root,
@@ -244,21 +266,40 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
         StepOutcome::Advanced { .. } => panic!("expected fallback on sequence gap"),
     }
 
-    // §7.3 Fragment advancement: sync peer at n=0 advances to n=8 directly from full peak,
-    // then seamlessly admits commit #8 (leaf index 8) without hitting fallback!
+    // §7.3 Fragment advancement across arbitrary non-power-of-two counts:
+    // sync peer advances 0 -> 7 (from full7), then 7 -> 11 (from full11), then loose commit #11!
     let mut synced = SequenceTracker::new(domain, author, writer.sequence_id());
-    assert!(synced.advance_from_verified_peak(&vp_full, full.signature, &leaves));
-    assert_eq!(synced.count(), 8);
-    assert_eq!(synced.active_peak_count(), 1);
+    assert!(synced.advance_from_verified_peak(
+        &vp_full7,
+        &full7.seeds,
+        full7.signature,
+        &leaves[0..7]
+    ));
+    assert_eq!(synced.count(), 7);
+    let vp_full11 = verify_proof(&domain, &full11, &IdentityResolver).unwrap();
+    assert!(synced.advance_from_verified_peak(
+        &vp_full11,
+        &full11.seeds,
+        full11.signature,
+        &leaves[7..11]
+    ));
+    assert_eq!(synced.count(), 11);
 
-    let d8 = digest("a6");
-    let out_a6 = writer.step(&[], d8, sign_with(&sk)).unwrap();
-    let vp_a6 = verify_proof(&domain, &out_a6.own_proof, &IdentityResolver).unwrap();
-    match synced.admit_step(d8, &[], &out_a6.extra, &out_a6.own_proof, vp_a6.root, true) {
-        StepOutcome::Advanced { new_count, .. } => assert_eq!(new_count, 9),
+    let d11 = digest("a9");
+    let out_a9 = writer.step(&[], d11, sign_with(&sk)).unwrap();
+    let vp_a9 = verify_proof(&domain, &out_a9.own_proof, &IdentityResolver).unwrap();
+    match synced.admit_step(
+        d11,
+        &[],
+        &out_a9.extra_seeds,
+        &out_a9.own_proof,
+        vp_a9.root,
+        true,
+    ) {
+        StepOutcome::Advanced { new_count } => assert_eq!(new_count, 12),
         StepOutcome::Fallback(_) => panic!("expected seamless advance after §7.3 fragment sync"),
     }
-    assert_eq!(synced.active_peak_count(), 2);
+    assert_eq!(synced.frontier_len(), 2); // cover(0, 12) = [8, 4]
 }
 
 #[test]
@@ -290,17 +331,17 @@ fn height_62_sparse_proof_verifies_and_slices_in_microseconds() {
     stack.push_and_merge(0, hash_leaf(&d1, &s1)).unwrap();
 
     let root = stack.finish(h).unwrap();
-    let msg = hash_sign(&domain, &root, &seq_id, h, 0);
+    let msg = hash_sign(&domain, &root, &seq_id, h);
     let sig = Signature(sk.sign(&msg).to_bytes());
 
     let sparse = PeakProof {
         author,
         seq_id,
         height: h,
-        start: 0,
+        unwritten: 0,
         first_hidden: true,
         run_lengths: vec![hidden_len, 2],
-        wide_seeds: true,
+        seed_mode: SeedMode::Prefix,
         seeds: vec![s_peak],
         hashes: hidden_hashes,
         entries: vec![d0, d1],
@@ -313,7 +354,8 @@ fn height_62_sparse_proof_verifies_and_slices_in_microseconds() {
     // Slice down to the single last leaf (index 2^62 - 1) in O(|entries| + |hashes| + h)!
     let target_idx = (1u64 << h) - 1;
     let sliced = slice_proof_with(&sparse, |d| *d, |idx| idx == target_idx, true).unwrap();
-    assert!(!sliced.wide_seeds);
+    assert_eq!(sliced.seed_mode, SeedMode::Revealed);
+    assert_eq!(sliced.unwritten, 0);
     assert_eq!(sliced.run_lengths, vec![(1u64 << h) - 1, 1]);
     assert_eq!(sliced.hashes.len(), 62);
     assert_eq!(sliced.seeds.len(), 1);
@@ -335,8 +377,10 @@ fn tamper_and_greedy_cover_checks() {
 
     let d0 = digest("m0");
     let d1 = digest("m1");
+    let d2 = digest("m2");
     let _ = writer.step(&[], d0, sign_with(&sk)).unwrap();
     let out1 = writer.step(&[], d1, sign_with(&sk)).unwrap();
+    let out2 = writer.step(&[], d2, sign_with(&sk)).unwrap();
 
     // Tampered entry digest fails signature check
     let mut bad_digest = out1.own_proof.clone();
@@ -346,17 +390,30 @@ fn tamper_and_greedy_cover_checks() {
         Err(Error::InvalidSignature)
     );
 
+    // Tampered unwritten count on n = 3 (H = 2, unwritten = 1 -> 0) fails run sum check
+    let mut bad_uw = out2.own_proof.clone();
+    bad_uw.unwritten = 0;
+    assert_eq!(
+        verify_proof(&domain, &bad_uw, &IdentityResolver),
+        Err(Error::InvalidRuns)
+    );
+
     // Empty slice rejected
     assert_eq!(
         slice_proof_with(&out1.own_proof, |d| *d, |_| false, true),
         Err(Error::EmptySlice)
     );
 
-    // Peaks helper matches popcount across powers
+    // tree_height & peaks helpers
+    assert_eq!(tree_height(1), 0);
+    assert_eq!(tree_height(2), 1);
+    assert_eq!(tree_height(3), 2);
+    assert_eq!(tree_height(4), 2);
+    assert_eq!(tree_height(5), 3);
     assert_eq!(peaks(15).len(), 4);
     assert_eq!(peaks(16).len(), 1);
 
-    // Greedy cover prefers full peak over two partial slices
+    // Greedy cover prefers full tree over two partial slices
     let candidates = vec![
         CoverCandidate {
             is_full_peak: false,

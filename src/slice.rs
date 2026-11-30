@@ -1,18 +1,22 @@
 //! Run-interval §8.1 third-party slicing & redaction (`slice_proof`) in `O(|entries| + |hashes| + height)`.
-use crate::block::{CoverIter, Peak};
+use crate::block::{CoverIter, Peak, Peaks, peaks, step_block};
 #[cfg(verus_keep_ghost)]
 use crate::block::{
-    peak_end_excl, peak_subset, peak_valid, pow2, pow2_64_eq, pow2_strict_mono,
+    peak_end_excl, peak_subset, peak_valid, pow2, pow2_64_eq, pow2_u64_shift,
     spec_cover_valid_tiling, valid_tiling,
 };
-use crate::domain::hash_leaf;
-use crate::ggm::{BlockSaltCursor, SpineCache, derive_subseed};
+#[cfg(verus_keep_ghost)]
+use crate::domain::spec_unwritten_hash;
+use crate::domain::{advance_unwritten_hash, hash_leaf, hash_unwritten_leaf, unwritten_hash};
+use crate::ggm::{BlockSaltCursor, derive_subseed};
 use crate::merkle::TrackedMerkleStack;
-use crate::proof::PeakProof;
+use crate::proof::{PeakProof, SeedMode, tree_written_count};
+#[cfg(verus_keep_ghost)]
+use crate::proof::{spec_tree_bounds, spec_written_count};
 #[cfg(verus_keep_ghost)]
 use crate::spec::spec_sum_runs;
 use crate::types::{Error, NodeHash, Seed};
-use crate::verify::DigestResolver;
+use crate::verify::{DigestResolver, WideCoverCursor};
 use alloc::vec::Vec;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -188,14 +192,18 @@ fn zeroize_cover_seeds(cover_seeds: &mut Vec<(Peak, Seed)>)
 /// Run-interval §8.1 slicing of a `PeakProof` to the non-empty subset of its revealed leaves
 /// matching `keep`, with redaction mode `redact`.
 ///
-/// - Complexity is strictly `O(entries.len() + hashes.len() + height)` — hidden runs are
-///   forwarded in `O(1)` without ever iterating `2^height` leaves.
-/// - When `redact == true`, the output proof ALWAYS has `wide_seeds == false`, and all input
-///   and intermediate seeds not present in the output `seeds` are zeroized before returning.
-/// - When `redact == false` on an already-redacted input (`proof.wide_seeds == false`),
-///   returns `Err(Error::CannotPreserveWideSeeds)` (or callers can pass `redact = !proof.wide_seeds`).
+/// - Complexity is strictly `O(entries.len() + hashes.len() + height)` — hidden runs and
+///   unwritten padding are forwarded without ever iterating `2^height` leaves.
+/// - When `redact == true`:
+///   - Output ALWAYS has `seed_mode == SeedMode::Revealed` and `unwritten == 0` (coalescing
+///     excised commits and unwritten padding into one hidden suffix so exact `n` is hidden).
+///   - All input and intermediate seeds not present in the output `seeds` are zeroized before
+///     returning.
+/// - When `redact == false`:
+///   - Preserves `SeedMode::Prefix` and `unwritten` (permitted only on `SeedMode::Prefix`, or
+///     `SeedMode::LooseStep` at `n == 1` where the two are identical).
 #[verifier::spinoff_prover]
-#[verifier::rlimit(80)]
+#[verifier::rlimit(90)]
 pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
     proof: &PeakProof<R>,
     resolver: &Res,
@@ -208,88 +216,129 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
             &&& p.author == proof.author
             &&& p.seq_id == proof.seq_id
             &&& p.height == proof.height
-            &&& p.start == proof.start
             &&& p.signature == proof.signature
-            &&& (redact ==> !p.wide_seeds)
-            &&& (!proof.wide_seeds ==> !p.wide_seeds)
+            &&& (redact ==> (p.seed_mode == SeedMode::Revealed && p.unwritten == 0))
+            &&& (!redact ==> (p.seed_mode == SeedMode::Prefix && p.unwritten == proof.unwritten))
             &&& p.entries@.len() >= 1
             &&& p.run_lengths@.len() >= 1
-            &&& spec_sum_runs(p.run_lengths@) == pow2(proof.height as nat)
+            &&& spec_tree_bounds(p.height, p.unwritten)
+            &&& spec_sum_runs(p.run_lengths@) == spec_written_count(p.height, p.unwritten)
             &&& forall|i: int| 0 <= i < p.run_lengths@.len() ==> p.run_lengths@[i] >= 1
         }),
 {
-    if !redact && !proof.wide_seeds {
-        return Err(Error::CannotPreserveWideSeeds);
-    }
-    let pk = match Peak::new(proof.height, proof.start) {
-        Some(pk) => pk,
+    let n = match tree_written_count(proof.height, proof.unwritten) {
+        Some(n) => n,
         None => return Err(Error::InvalidPeak),
     };
+    if !redact {
+        let can_preserve = match proof.seed_mode {
+            SeedMode::Prefix => true,
+            SeedMode::LooseStep => n == 1,
+            SeedMode::Revealed => false,
+        };
+        if !can_preserve {
+            return Err(Error::CannotPreserveWideSeeds);
+        }
+    }
     if proof.run_lengths.is_empty() {
         return Err(Error::InvalidRuns);
     }
-    if proof.wide_seeds && proof.seeds.len() != 1 {
-        return Err(Error::InvalidSeeds);
+
+    proof {
+        pow2_u64_shift(proof.height);
+        pow2_64_eq();
     }
+    let tree_cap: u64 = 1u64 << proof.height;
+    let out_cap: u64 = if redact { tree_cap } else { n };
 
-    let pk_size = pk.size();
-    let ghost pk_end = peak_end_excl(pk);
-    proof { pow2_64_eq(); }
-
-    // Step 1 + Step 2 combined in one left-to-right pass over input runs:
-    //   - Replay blocks into `TrackedMerkleStack` (recording every pushed & merged subtree hash)
-    //   - Collect input covering `(Peak, Seed)` pairs when `wide_seeds == false`
-    //   - Build coalesced output `(first_hidden', run_lengths')` and filtered `entries'` in O(|entries| + |runs|)
-    let mut spine = if proof.wide_seeds {
-        Some(SpineCache::new(pk, proof.seeds[0]))
-    } else {
-        None
-    };
     let mut cover_seeds: Vec<(Peak, Seed)> = Vec::new();
-    if proof.wide_seeds {
-        cover_seeds.push((pk, proof.seeds[0]));
-    }
+    let mut wide_cursor: Option<WideCoverCursor> = match proof.seed_mode {
+        SeedMode::Revealed => None,
+        SeedMode::Prefix => {
+            let pks = peaks(n);
+            if proof.seeds.len() != pks.len() {
+                return Err(Error::InvalidSeeds);
+            }
+            let p_len = pks.len();
+            let mut pi: usize = 0;
+            while pi < p_len
+                invariant
+                    pi <= p_len,
+                    pks.valid(),
+                    p_len as nat == pks.view().len(),
+                    pks.view().len() == proof.seeds@.len(),
+                    valid_tiling(0, n as nat, pks.view()),
+                    forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
+                decreases p_len - pi,
+            {
+                let b = pks.get(pi);
+                proof {
+                    crate::verify::verus_proofs::valid_tiling_bounds(0, n as nat, pks.view(), pi as int);
+                }
+                cover_seeds.push((b, proof.seeds[pi]));
+                pi += 1;
+            }
+            proof {
+                assert forall|j: int| 0 <= j < pks.view().len() implies peak_valid(pks.view()[j]) by {
+                    crate::verify::verus_proofs::valid_tiling_bounds(0, n as nat, pks.view(), j);
+                };
+            }
+            Some(WideCoverCursor::new(pks, &proof.seeds))
+        }
+        SeedMode::LooseStep => {
+            if proof.seeds.len() != 1 {
+                return Err(Error::InvalidSeeds);
+            }
+            let sb = step_block(n);
+            cover_seeds.push((sb, proof.seeds[0]));
+            let pks = Peaks::singleton(sb);
+            Some(WideCoverCursor::new(pks, &proof.seeds))
+        }
+    };
+
     let mut tracked = TrackedMerkleStack::new();
-    let mut out_first_hidden: bool = false;
-    let mut out_last_hidden: bool = false;
+    let mut out_first_hidden = false;
+    let mut out_last_hidden = false;
     let mut out_run_lengths: Vec<u64> = Vec::new();
     let mut out_total: u64 = 0;
     let mut out_entries: Vec<R> = Vec::new();
 
-    let mut pos: u64 = proof.start;
+    let mut pos: u64 = 0;
+    let mut in_sum: u64 = 0;
     let mut is_hidden = proof.first_hidden;
     let mut run_idx: usize = 0;
     let mut seed_idx: usize = 0;
     let mut hash_idx: usize = 0;
     let mut entry_idx: usize = 0;
-    let mut in_sum: u64 = 0;
 
     while run_idx < proof.run_lengths.len()
         invariant
             tracked.valid(),
-            peak_valid(pk),
-            pk == (Peak { height: proof.height, start: proof.start }),
-            pk_size as nat == pow2(proof.height as nat),
-            pk_end == peak_end_excl(pk),
-            pk_end < pow2(64),
-            in_sum <= pk_size,
-            pos as nat == proof.start as nat + in_sum as nat,
+            run_idx <= proof.run_lengths.len(),
+            spec_tree_bounds(proof.height, proof.unwritten),
+            n as nat == spec_written_count(proof.height, proof.unwritten),
+            tree_cap as nat == pow2(proof.height as nat),
+            (tree_cap as nat) < pow2(64),
+            (n as nat) < pow2(64),
+            out_cap == if redact { tree_cap } else { n },
+            n <= out_cap,
+            in_sum <= n,
+            pos == in_sum,
             out_total == in_sum,
+            out_total <= out_cap,
             out_total as nat == spec_sum_runs(out_run_lengths@),
             forall|j: int| 0 <= j < out_run_lengths@.len() ==> out_run_lengths@[j] >= 1,
             forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
-            match spine {
-                Some(sc) => proof.wide_seeds && sc.inv() && sc.root_peak() == pk,
-                None => !proof.wide_seeds,
+            match wide_cursor {
+                Some(wc) => wc.inv(proof.seeds@, pos as nat),
+                None => matches!(proof.seed_mode, SeedMode::Revealed) && seed_idx <= proof.seeds.len(),
             },
-            run_idx <= proof.run_lengths.len(),
-            seed_idx <= proof.seeds.len(),
             hash_idx <= proof.hashes.len(),
             entry_idx <= proof.entries.len(),
         decreases proof.run_lengths.len() - run_idx,
     {
         let c = proof.run_lengths[run_idx];
-        if c == 0 || c > pk_size - in_sum {
+        if c == 0 || c > n - in_sum {
             zeroize_cover_seeds(&mut cover_seeds);
             return Err(Error::InvalidRuns);
         }
@@ -300,8 +349,8 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                 invariant
                     tracked.valid(),
                     (cover.pos as nat) + (cover.rem as nat) == (pos as nat) + (c as nat),
-                    (pos as nat) + (c as nat) <= pk_end,
-                    pk_end < pow2(64),
+                    (pos as nat) + (c as nat) <= n as nat,
+                    (n as nat) < pow2(64),
                     hash_idx <= proof.hashes.len(),
                     forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
                 decreases cover.rem,
@@ -331,7 +380,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                 true,
                 c,
                 &mut out_total,
-                pk_size,
+                out_cap,
             ).is_err() {
                 zeroize_cover_seeds(&mut cover_seeds);
                 return Err(Error::InvalidRuns);
@@ -341,27 +390,26 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
             while cover.rem > 0
                 invariant
                     tracked.valid(),
-                    peak_valid(pk),
-                    pk == (Peak { height: proof.height, start: proof.start }),
-                    pk_size as nat == pow2(proof.height as nat),
-                    pk_end == peak_end_excl(pk),
-                    pk_end < pow2(64),
-                    pk.start <= pos,
+                    spec_tree_bounds(proof.height, proof.unwritten),
+                    n as nat == spec_written_count(proof.height, proof.unwritten),
+                    tree_cap as nat == pow2(proof.height as nat),
+                    out_cap == if redact { tree_cap } else { n },
+                    n <= out_cap,
                     pos <= cover.pos,
                     leaf_pos == cover.pos,
                     (cover.pos as nat) + (cover.rem as nat) == (pos as nat) + (c as nat),
-                    (pos as nat) + (c as nat) <= pk_end,
+                    (pos as nat) + (c as nat) <= n as nat,
+                    (n as nat) < pow2(64),
                     out_total as nat == (in_sum as nat) + (leaf_pos - pos) as nat,
-                    out_total <= pk_size,
+                    out_total <= out_cap,
                     out_total as nat == spec_sum_runs(out_run_lengths@),
                     forall|j: int| 0 <= j < out_run_lengths@.len() ==> out_run_lengths@[j] >= 1,
                     forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
                     valid_tiling(cover.pos as nat, cover.rem as nat, cover.spec_remaining()),
-                    match spine {
-                        Some(sc) => proof.wide_seeds && sc.inv() && sc.root_peak() == pk,
-                        None => !proof.wide_seeds,
+                    match wide_cursor {
+                        Some(wc) => wc.inv(proof.seeds@, cover.pos as nat),
+                        None => matches!(proof.seed_mode, SeedMode::Revealed) && seed_idx <= proof.seeds.len(),
                     },
-                    seed_idx <= proof.seeds.len(),
                     entry_idx <= proof.entries.len(),
                 decreases cover.rem,
             {
@@ -379,15 +427,18 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     crate::verify::verus_proofs::valid_tiling_bounds(
                         prev_pos as nat, prev_rem as nat, prev_bs, 0,
                     );
-                    assert(peak_subset(b, pk));
-                    if b.height > pk.height {
-                        pow2_strict_mono(pk.height as nat, b.height as nat);
-                        assert(false);
-                    }
                     spec_cover_valid_tiling(cover.pos, cover.rem);
+                    assert(b.start == prev_pos);
+                    assert(peak_end_excl(b) == cover.pos as nat);
                 }
-                let s_b = match &mut spine {
-                    Some(sc) => sc.derive(b),
+                let s_b = match &mut wide_cursor {
+                    Some(wc) => match wc.derive(b, &proof.seeds) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            zeroize_cover_seeds(&mut cover_seeds);
+                            return Err(e);
+                        }
+                    },
                     None => {
                         if seed_idx >= proof.seeds.len() {
                             zeroize_cover_seeds(&mut cover_seeds);
@@ -395,7 +446,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                         }
                         let s = proof.seeds[seed_idx];
                         seed_idx += 1;
-                        assert(peak_valid(b));
                         cover_seeds.push((b, s));
                         s
                     }
@@ -408,16 +458,16 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     invariant
                         tracked.valid(),
                         cursor.inv(),
-                        peak_valid(pk),
-                        pk_size as nat == pow2(proof.height as nat),
-                        pk_end == peak_end_excl(pk),
-                        pk_end < pow2(64),
+                        n as nat == spec_written_count(proof.height, proof.unwritten),
+                        out_cap == if redact { tree_cap } else { n },
+                        n <= out_cap,
                         pos <= leaf_pos,
                         (leaf_pos as nat) + cursor.remaining_salts().len() == cover.pos as nat,
                         (cover.pos as nat) + (cover.rem as nat) == (pos as nat) + (c as nat),
-                        (pos as nat) + (c as nat) <= pk_end,
+                        (pos as nat) + (c as nat) <= n as nat,
+                        (n as nat) < pow2(64),
                         out_total as nat == (in_sum as nat) + (leaf_pos - pos) as nat,
-                        out_total <= pk_size,
+                        out_total <= out_cap,
                         out_total as nat == spec_sum_runs(out_run_lengths@),
                         forall|j: int| 0 <= j < out_run_lengths@.len() ==> out_run_lengths@[j] >= 1,
                         forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
@@ -454,12 +504,19 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                         !kept,
                         1,
                         &mut out_total,
-                        pk_size,
+                        out_cap,
                     ).is_err() {
                         zeroize_cover_seeds(&mut cover_seeds);
                         return Err(Error::InvalidRuns);
                     }
                     leaf_pos += 1;
+                }
+            }
+        }
+        proof {
+            if is_hidden {
+                if let Some(ref wc) = wide_cursor {
+                    wc.weaken_pos(proof.seeds@, pos as nat, (pos as nat) + (c as nat));
                 }
             }
         }
@@ -469,7 +526,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         run_idx += 1;
     }
 
-    if in_sum != pk_size || out_run_lengths.is_empty() {
+    if in_sum != n || out_run_lengths.is_empty() {
         zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidRuns);
     }
@@ -477,7 +534,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidHashes);
     }
-    if !proof.wide_seeds && seed_idx != proof.seeds.len() {
+    if matches!(proof.seed_mode, SeedMode::Revealed) && seed_idx != proof.seeds.len() {
         zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidSeeds);
     }
@@ -485,6 +542,60 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidEntries);
     }
+
+    // Replay the unwritten tail `[n, 2^height)` into `TrackedMerkleStack` so any merged
+    // hidden block spanning excised commits + unwritten leaves is recorded!
+    if proof.unwritten > 0 {
+        let mut uw_cover = CoverIter::new(n, proof.unwritten);
+        let mut uw_h: u8 = 0;
+        let mut uw_val = hash_unwritten_leaf();
+        while uw_cover.rem > 0
+            invariant
+                tracked.valid(),
+                (uw_cover.pos as nat) + (uw_cover.rem as nat) == (n as nat) + (proof.unwritten as nat),
+                (n as nat) + (proof.unwritten as nat) == tree_cap as nat,
+                (tree_cap as nat) < pow2(64),
+                uw_h < 64,
+                uw_val == spec_unwritten_hash(uw_h as nat),
+                forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
+            decreases uw_cover.rem,
+        {
+            let b = match uw_cover.next_peak() {
+                Some(b) => b,
+                None => {
+                    assert(false);
+                    Peak { height: 0, start: 0 }
+                }
+            };
+            let h_val = if b.height >= uw_h {
+                let next_val = advance_unwritten_hash(uw_h, uw_val, b.height);
+                uw_h = b.height;
+                uw_val = next_val;
+                next_val
+            } else {
+                unwritten_hash(b.height)
+            };
+            if tracked.push_and_merge(b, h_val).is_err() {
+                zeroize_cover_seeds(&mut cover_seeds);
+                return Err(Error::InvalidPeak);
+            }
+        }
+        if redact
+            && push_segment(
+                &mut out_first_hidden,
+                &mut out_last_hidden,
+                &mut out_run_lengths,
+                true,
+                proof.unwritten,
+                &mut out_total,
+                out_cap,
+            ).is_err()
+        {
+            zeroize_cover_seeds(&mut cover_seeds);
+            return Err(Error::InvalidRuns);
+        }
+    }
+
     if tracked.finish(proof.height).is_none() {
         zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidPeak);
@@ -494,15 +605,25 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         return Err(Error::EmptySlice);
     }
 
-    // Steps 3 & 4: Emit hidden hashes from Step 1 table and (when `!wide_seeds'`) derived revealed seeds.
-    let out_wide_seeds = !redact && proof.wide_seeds;
+    // Steps 3 & 4: Emit hidden hashes from Step 1 table and output seeds.
+    let out_seed_mode = if !redact { SeedMode::Prefix } else { SeedMode::Revealed };
+    let out_unwritten = if !redact { proof.unwritten } else { 0u64 };
     let mut out_hashes: Vec<NodeHash> = Vec::new();
     let mut out_seeds: Vec<Seed> = Vec::new();
-    if out_wide_seeds {
-        out_seeds.push(proof.seeds[0]);
+    if !redact {
+        let mut si: usize = 0;
+        while si < proof.seeds.len()
+            invariant
+                si <= proof.seeds.len(),
+                forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
+            decreases proof.seeds.len() - si,
+        {
+            out_seeds.push(proof.seeds[si]);
+            si += 1;
+        }
     }
 
-    let mut out_pos: u64 = proof.start;
+    let mut out_pos: u64 = 0;
     let mut out_is_hidden = out_first_hidden;
     let mut oi: usize = 0;
     let ghost mut out_done: nat = 0;
@@ -510,15 +631,12 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
     while oi < out_run_lengths.len()
         invariant
             oi <= out_run_lengths.len(),
-            peak_valid(pk),
-            pk == (Peak { height: proof.height, start: proof.start }),
-            pk_size as nat == pow2(proof.height as nat),
-            pk_end == peak_end_excl(pk),
-            pk_end <= u64::MAX as nat,
-            pk_end < pow2(64),
-            out_done <= pk_size as nat,
-            out_pos as nat == proof.start as nat + out_done,
-            out_done + spec_sum_runs(out_run_lengths@.skip(oi as int)) == pk_size as nat,
+            out_cap as nat == spec_written_count(proof.height, out_unwritten),
+            spec_tree_bounds(proof.height, out_unwritten),
+            (out_cap as nat) < pow2(64),
+            out_done <= out_cap as nat,
+            out_pos as nat == out_done,
+            out_done + spec_sum_runs(out_run_lengths@.skip(oi as int)) == out_cap as nat,
             forall|j: int| 0 <= j < out_run_lengths@.len() ==> out_run_lengths@[j] >= 1,
             forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
         decreases out_run_lengths.len() - oi,
@@ -528,16 +646,16 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         proof {
             assert(rem_out[0] == c);
             assert(rem_out.skip(1) =~= out_run_lengths@.skip((oi + 1) as int));
-            assert(out_done + (c as nat) <= pk_size as nat);
-            assert((out_pos as nat) + (c as nat) <= pk_end);
+            assert(out_done + (c as nat) <= out_cap as nat);
+            assert((out_pos as nat) + (c as nat) <= out_cap as nat);
         }
         let mut cover = CoverIter::new(out_pos, c);
         if out_is_hidden {
             while cover.rem > 0
                 invariant
                     (cover.pos as nat) + (cover.rem as nat) == (out_pos as nat) + (c as nat),
-                    (out_pos as nat) + (c as nat) <= pk_end,
-                    pk_end < pow2(64),
+                    (out_pos as nat) + (c as nat) <= out_cap as nat,
+                    (out_cap as nat) < pow2(64),
                     forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
                 decreases cover.rem,
             {
@@ -556,12 +674,12 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     }
                 }
             }
-        } else if !out_wide_seeds {
+        } else if redact {
             while cover.rem > 0
                 invariant
                     (cover.pos as nat) + (cover.rem as nat) == (out_pos as nat) + (c as nat),
-                    (out_pos as nat) + (c as nat) <= pk_end,
-                    pk_end < pow2(64),
+                    (out_pos as nat) + (c as nat) <= out_cap as nat,
+                    (out_cap as nat) < pow2(64),
                     forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
                 decreases cover.rem,
             {
@@ -594,10 +712,10 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         author: proof.author,
         seq_id: proof.seq_id,
         height: proof.height,
-        start: proof.start,
+        unwritten: out_unwritten,
         first_hidden: out_first_hidden,
         run_lengths: out_run_lengths,
-        wide_seeds: out_wide_seeds,
+        seed_mode: out_seed_mode,
         seeds: out_seeds,
         hashes: out_hashes,
         entries: out_entries,

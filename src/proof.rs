@@ -1,7 +1,11 @@
-//! Logical `PeakProof`, `AdoptionRecord`, `VerifiedPeak`, and canonical proof constructors (§4, §7.2).
-use crate::block::Peak;
+//! Logical `PeakProof`, `SeedMode`, `AdoptionRecord`, `VerifiedPeak`, and canonical proof
+//! constructors (§4, §7.2).
 #[cfg(verus_keep_ghost)]
-use crate::block::{peak_valid, pow2, pow2_64_eq, pow2_pos, pow2_u64_shift};
+use crate::block::{
+    MAX_LEAVES, peak_valid, pow2, pow2_64_eq, pow2_mono, pow2_pos, pow2_u64_shift, spec_step_block,
+    spec_step_block_valid, spec_tree_height,
+};
+use crate::block::{step_block, tree_height};
 use crate::ggm::derive_subseed;
 #[cfg(verus_keep_ghost)]
 use crate::ggm::spec_derive_subseed;
@@ -14,17 +18,35 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Logical Twin Peaks proof authenticating a non-empty subset of the leaves of one signed peak (§4.1).
+/// How GGM blinding seeds are carried in a [`PeakProof`] (§4.1).
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+pub enum SeedMode {
+    /// Redacted / per-revealed-block: one seed per aligned block in `cover(pos, c)` for each
+    /// revealed run. Zero seeds cover any hidden or unwritten leaf.
+    Revealed,
+    /// Unredacted prefix-wide: `cover(0, n)` seeds (`popcount(n)` seeds, where
+    /// `n = 2^height - unwritten`), covering all written leaves `[0, n)` and zero unwritten
+    /// leaves `[n, 2^height)`. Enables keyless reunification of split fragments.
+    Prefix,
+    /// Unredacted canonical loose step: one 16-octet seed covering the single newly completed
+    /// dyadic block `step_block(n) = (ctz(n), n - 2^ctz(n))` for single-entry leaf `k = n - 1`.
+    LooseStep,
+}
+
+/// Logical Twin Peaks Merkle-tree proof authenticating a non-empty subset of the leaves of one
+/// signed sequence tree of height `height` (`[0, 2^height)`) with `unwritten` trailing
+/// unwritten leaves (`n = 2^height - unwritten`) (§4.1).
 #[derive(PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub struct PeakProof<R = Digest> {
     pub author: PublicKey,
     pub seq_id: SequenceId,
     pub height: u8,
-    pub start: u64,
+    pub unwritten: u64,
     pub first_hidden: bool,
     pub run_lengths: Vec<u64>,
-    pub wide_seeds: bool,
+    pub seed_mode: SeedMode,
     pub seeds: Vec<Seed>,
     pub hashes: Vec<NodeHash>,
     pub entries: Vec<R>,
@@ -37,9 +59,25 @@ pub struct PeakProof<R = Digest> {
 pub struct VerifiedPeak {
     pub author: PublicKey,
     pub seq_id: SequenceId,
-    pub peak: Peak,
+    pub height: u8,
+    pub unwritten: u64,
     pub root: NodeHash,
-    pub wide_seed: Option<Seed>,
+    pub seed_mode: SeedMode,
+}
+
+impl VerifiedPeak {
+    /// Number of written leaves `n = 2^height - unwritten` covered by the signed tree.
+    pub fn written_count(&self) -> (out: Option<u64>)
+        ensures
+            match out {
+                Some(n) => spec_tree_bounds(self.height, self.unwritten)
+                    && n as nat == spec_written_count(self.height, self.unwritten)
+                    && n >= 1 && n <= MAX_LEAVES,
+                None => !spec_tree_bounds(self.height, self.unwritten),
+            },
+    {
+        tree_written_count(self.height, self.unwritten)
+    }
 }
 
 /// One run of adopted digests in an `AdoptionRecord` (§4.3).
@@ -57,127 +95,197 @@ pub enum AdoptedRun {
 }
 
 /// Adoption metadata attached when a writer adopts `m >= 1` same-author digests (§4.3).
+/// Because a plain Merkle tree requires only one signature per step, `extra_seeds` carries only
+/// 16-octet GGM seeds for newly completed frontier blocks other than the own block.
 #[derive(PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub struct AdoptionRecord {
     pub adopted: Vec<AdoptedRun>,
-    pub extra: Vec<(Seed, Signature)>,
+    pub extra_seeds: Vec<Seed>,
+}
+
+/// Pure predicate checking valid tree bounds: `height < 64` and `unwritten < 2^height`.
+pub open spec fn spec_tree_bounds(height: u8, unwritten: u64) -> bool {
+    height < 64 && (unwritten as nat) < pow2(height as nat)
+}
+
+/// Written leaf count `n = 2^height - unwritten` (meaningful when `spec_tree_bounds`).
+pub open spec fn spec_written_count(height: u8, unwritten: u64) -> nat {
+    (pow2(height as nat) - (unwritten as nat)) as nat
+}
+
+/// Validate `(height, unwritten)` and return `n = 2^height - unwritten` (`1 <= n <= MAX_LEAVES`).
+pub fn tree_written_count(height: u8, unwritten: u64) -> (out: Option<u64>)
+    ensures
+        match out {
+            Some(n) => spec_tree_bounds(height, unwritten)
+                && n as nat == spec_written_count(height, unwritten)
+                && n >= 1 && n <= MAX_LEAVES,
+            None => !spec_tree_bounds(height, unwritten),
+        },
+{
+    if height >= 64 {
+        return None;
+    }
+    proof {
+        pow2_u64_shift(height);
+        pow2_u64_shift(63);
+        pow2_mono(height as nat, 63);
+    }
+    let cap: u64 = 1u64 << height;
+    if unwritten >= cap {
+        return None;
+    }
+    Some(cap - unwritten)
 }
 
 /// Pure predicate matching canonical loose-form proof shape (§4.2).
 pub open spec fn spec_is_loose_form<R>(proof: &PeakProof<R>) -> bool {
-    &&& peak_valid(Peak { height: proof.height, start: proof.start })
-    &&& proof.wide_seeds
-    &&& proof.seeds@.len() == 1
-    &&& proof.entries@.len() == 1
-    &&& if proof.height == 0 {
-        !proof.first_hidden
-            && proof.run_lengths@.len() == 1
-            && proof.run_lengths@[0] == 1u64
-            && proof.hashes@.len() == 0
-    } else {
-        proof.first_hidden
-            && proof.run_lengths@.len() == 2
-            && proof.run_lengths@[0] as nat == pow2(proof.height as nat) - 1
-            && proof.run_lengths@[1] == 1u64
-    }
+    &&& spec_tree_bounds(proof.height, proof.unwritten)
+    &&& ({
+        let n = spec_written_count(proof.height, proof.unwritten);
+        &&& proof.height as nat == spec_tree_height(n)
+        &&& proof.seed_mode == SeedMode::LooseStep
+        &&& proof.seeds@.len() == 1
+        &&& proof.entries@.len() == 1
+        &&& if n == 1 {
+            !proof.first_hidden
+                && proof.run_lengths@.len() == 1
+                && proof.run_lengths@[0] == 1u64
+                && proof.hashes@.len() == 0
+        } else {
+            proof.first_hidden
+                && proof.run_lengths@.len() == 2
+                && proof.run_lengths@[0] as nat == n - 1
+                && proof.run_lengths@[1] == 1u64
+        }
+    })
 }
 
 impl<R> PeakProof<R> {
-    /// The peak `(height, start)` claimed by this proof.
-    pub fn peak(&self) -> (out: Peak)
-        ensures out == (Peak { height: self.height, start: self.start }),
+    /// Written leaf count `n = 2^height - unwritten` if `(height, unwritten)` is valid.
+    pub fn written_count(&self) -> (out: Option<u64>)
+        ensures
+            match out {
+                Some(n) => spec_tree_bounds(self.height, self.unwritten)
+                    && n as nat == spec_written_count(self.height, self.unwritten)
+                    && n >= 1 && n <= MAX_LEAVES,
+                None => !spec_tree_bounds(self.height, self.unwritten),
+            },
     {
-        Peak { height: self.height, start: self.start }
+        tree_written_count(self.height, self.unwritten)
     }
 
-    /// Construct a canonical 80-octet Full-Peak proof (`wide_seeds = true`, `hashes = []`) (§4.2).
+    /// Construct a canonical zero-hash full-tree proof (`SeedMode::Prefix`, `hashes = []`)
+    /// covering all `n` leaves (`1 <= n <= MAX_LEAVES`) with `prefix_seeds = cover(0, n)` (§4.2).
     #[allow(clippy::vec_init_then_push)]
     pub fn full_peak(
         author: PublicKey,
         seq_id: SequenceId,
-        peak: Peak,
-        peak_seed: Seed,
+        n: u64,
+        prefix_seeds: Vec<Seed>,
         entries: Vec<R>,
         signature: Signature,
     ) -> (out: Self)
-        requires peak_valid(peak),
+        requires
+            n >= 1,
+            n <= MAX_LEAVES,
         ensures
             out.author == author,
             out.seq_id == seq_id,
-            out.height == peak.height,
-            out.start == peak.start,
+            spec_tree_bounds(out.height, out.unwritten),
+            out.height as nat == spec_tree_height(n as nat),
+            spec_written_count(out.height, out.unwritten) == n as nat,
             !out.first_hidden,
-            out.run_lengths@ == seq![(1u64 << peak.height)],
-            out.wide_seeds,
-            out.seeds@ == seq![peak_seed],
+            out.run_lengths@ == seq![n],
+            out.seed_mode == SeedMode::Prefix,
+            out.seeds@ == prefix_seeds@,
             out.hashes@.len() == 0,
             out.entries@ == entries@,
             out.signature == signature,
     {
-        let size = peak.size();
-        proof { pow2_u64_shift(peak.height); }
+        let h = tree_height(n);
+        proof { pow2_u64_shift(h); }
+        let cap: u64 = 1u64 << h;
+        let unwritten = cap - n;
         let mut run_lengths = Vec::with_capacity(1);
-        run_lengths.push(size);
-        let mut seeds = Vec::with_capacity(1);
-        seeds.push(peak_seed);
+        run_lengths.push(n);
         Self {
             author,
             seq_id,
-            height: peak.height,
-            start: peak.start,
+            height: h,
+            unwritten,
             first_hidden: false,
             run_lengths,
-            wide_seeds: true,
-            seeds,
+            seed_mode: SeedMode::Prefix,
+            seeds: prefix_seeds,
             hashes: Vec::new(),
             entries,
             signature,
         }
     }
 
+    /// Whether this proof carries unredacted prefix-wide seeds (`SeedMode::Prefix`).
+    pub fn is_prefix_seeds(&self) -> (out: bool)
+        ensures out == (self.seed_mode == SeedMode::Prefix),
+    {
+        matches!(self.seed_mode, SeedMode::Prefix)
+    }
+
     /// Whether this proof is in canonical loose form (§4.2).
     pub fn is_loose_form(&self) -> (out: bool)
         ensures out == spec_is_loose_form(self),
     {
-        let pk = self.peak();
-        if !pk.is_valid() || !self.wide_seeds || self.seeds.len() != 1 || self.entries.len() != 1 {
+        let n = match self.written_count() {
+            Some(n) => n,
+            None => return false,
+        };
+        if self.height != tree_height(n)
+            || !matches!(self.seed_mode, SeedMode::LooseStep)
+            || self.seeds.len() != 1
+            || self.entries.len() != 1
+        {
             return false;
         }
-        if self.height == 0 {
+        if n == 1 {
             !self.first_hidden
                 && self.run_lengths.len() == 1
                 && self.run_lengths[0] == 1
                 && self.hashes.is_empty()
         } else {
-            let size = pk.size();
-            proof { pow2_pos(self.height as nat); }
             self.first_hidden
                 && self.run_lengths.len() == 2
-                && self.run_lengths[0] == size - 1
+                && self.run_lengths[0] == n - 1
                 && self.run_lengths[1] == 1
         }
     }
 
-    /// If this proof is in canonical loose form, return its leaf index `k = start + 2^height - 1`.
+    /// If this proof is in canonical loose form, return its leaf index `k = n - 1`.
+    #[allow(clippy::manual_map)]
     pub fn loose_leaf_index(&self) -> (out: Option<u64>)
         ensures
             match out {
                 Some(k) => spec_is_loose_form(self)
-                    && k as nat == self.start as nat + pow2(self.height as nat) - 1,
+                    && k as nat == spec_written_count(self.height, self.unwritten) - 1,
                 None => !spec_is_loose_form(self),
             },
     {
         if !self.is_loose_form() {
             return None;
         }
-        Some(self.peak().end_incl())
+        match self.written_count() {
+            Some(n) => Some(n - 1),
+            None => None,
+        }
     }
 }
 
 impl<R: Copy> PeakProof<R> {
-    /// Convert a canonical loose-form proof from `wide_seeds = true` (`seeds = [s_root]`)
-    /// into its §7.2 self-contained 1-leaf fallback proof (`wide_seeds = false`, `seeds = [salt[k]]`).
+    /// Convert a canonical loose-form proof (`SeedMode::LooseStep`, `seeds = [step_seed]`)
+    /// into its §7.2 self-contained 1-leaf fallback proof (`SeedMode::Revealed`, `seeds = [salt[k]]`).
+    ///
+    /// Keeps `hashes` and `unwritten` unchanged so fallback costs at most `ctz(n)` GGM hashes
+    /// and exposes zero salts for `[0, k)` or `[n, 2^height)`.
     #[allow(clippy::vec_init_then_push)]
     pub fn convert_loose_to_fallback(&self) -> (out: Self)
         requires spec_is_loose_form(self),
@@ -185,28 +293,39 @@ impl<R: Copy> PeakProof<R> {
             out.author == self.author,
             out.seq_id == self.seq_id,
             out.height == self.height,
-            out.start == self.start,
+            out.unwritten == self.unwritten,
             out.first_hidden == self.first_hidden,
             out.run_lengths@ == self.run_lengths@,
-            !out.wide_seeds,
-            out.seeds@ == seq![spec_derive_subseed(
-                self.height as nat,
-                self.start as nat,
-                self.seeds@[0],
-                0,
-                (self.start as nat + pow2(self.height as nat) - 1) as nat,
-            )],
+            out.seed_mode == SeedMode::Revealed,
+            out.seeds@ == seq![({
+                let n = spec_written_count(self.height, self.unwritten);
+                let sb = spec_step_block(n);
+                spec_derive_subseed(
+                    sb.height as nat,
+                    sb.start as nat,
+                    self.seeds@[0],
+                    0,
+                    (n - 1) as nat,
+                )
+            })],
             out.hashes@ == self.hashes@,
             out.entries@ == self.entries@,
             out.signature == self.signature,
     {
-        let pk = self.peak();
-        let k = pk.end_incl();
+        let n = match self.written_count() {
+            Some(n) => n,
+            None => {
+                assert(false);
+                1u64
+            }
+        };
+        let k = n - 1;
+        let sb = step_block(n);
         proof {
             pow2_64_eq();
-            pow2_u64_shift(self.height);
+            spec_step_block_valid(n);
         }
-        let salt_k = derive_subseed(self.height, self.start, self.seeds[0], 0, k);
+        let salt_k = derive_subseed(sb.height, sb.start, self.seeds[0], 0, k);
         let mut seeds = Vec::with_capacity(1);
         seeds.push(salt_k);
         let mut run_lengths = Vec::with_capacity(self.run_lengths.len());
@@ -252,10 +371,10 @@ impl<R: Copy> PeakProof<R> {
             author: self.author,
             seq_id: self.seq_id,
             height: self.height,
-            start: self.start,
+            unwritten: self.unwritten,
             first_hidden: self.first_hidden,
             run_lengths,
-            wide_seeds: false,
+            seed_mode: SeedMode::Revealed,
             seeds,
             hashes,
             entries,
@@ -274,10 +393,10 @@ impl<R> PeakProof<R> {
             author: self.author,
             seq_id: self.seq_id,
             height: self.height,
-            start: self.start,
+            unwritten: self.unwritten,
             first_hidden: self.first_hidden,
             run_lengths: self.run_lengths,
-            wide_seeds: self.wide_seeds,
+            seed_mode: self.seed_mode,
             seeds: self.seeds,
             hashes: self.hashes,
             entries: self.entries.into_iter().map(f).collect(),

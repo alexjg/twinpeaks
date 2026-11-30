@@ -1,12 +1,14 @@
-//! Ephemeral in-memory Twin Peaks `Writer` with keyless two-phase signing (§6).
-use crate::block::Peak;
+//! Ephemeral in-memory Twin Peaks `Writer` with keyless two-phase single-signature signing (§6).
+use crate::block::{MAX_LEAVES, Peak, tree_height};
 #[cfg(verus_keep_ghost)]
 use crate::block::{peak_end_excl, peak_valid, pow2, pow2_64_eq, pow2_pos, pow2_u64_shift};
 use crate::domain::{Domain, hash_leaf, hash_node, hash_seq, hash_sign};
 use crate::ggm::derive_subseed;
-use crate::proof::{AdoptedRun, AdoptionRecord, PeakProof};
+use crate::merkle::MerkleStack;
+use crate::proof::{AdoptedRun, AdoptionRecord, PeakProof, SeedMode};
 use crate::trusted::ed25519_boundary::EdKey;
 use crate::types::{Digest, Error, NodeHash, PublicKey, RootSeed, Seed, SequenceId, Signature};
+use crate::verify::fold_unwritten_tail;
 use alloc::vec::Vec;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -15,41 +17,38 @@ use vstd::prelude::*;
 
 verus! {
 
-/// One new peak computed by [`Writer::prepare_step`] awaiting an Ed25519 signature (§6.2).
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
-pub struct PreparedPeak {
-    pub peak: Peak,
-    pub root: NodeHash,
-    pub seed: Seed,
-    /// Exact 32-octet peak signing message `M(D, seq_id, height, start)` to sign with Ed25519.
-    pub message: [u8; 32],
-}
-
-/// Keyless prepared step awaiting Ed25519 signatures for its `1 ..= floor_log2(m) + 2` new peaks.
+/// Keyless prepared step awaiting a single Ed25519 signature over `message` (§6.2).
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct PreparedStep {
     expected_n: u64,
     next_n: u64,
+    height: u8,
+    unwritten: u64,
+    root: NodeHash,
+    message: [u8; 32],
     next_peaks: [Peak; 64],
     next_roots: [NodeHash; 64],
     next_len: usize,
     own_digest: Digest,
     adopted: Vec<Digest>,
-    own_siblings: Vec<NodeHash>,
-    new_peaks: Vec<PreparedPeak>,
+    own_left_hashes: Vec<NodeHash>,
+    own_seed: Seed,
+    extra_seeds: Vec<Seed>,
 }
 
 impl PreparedStep {
     pub closed spec fn valid(&self) -> bool {
         &&& self.next_len <= 64
-        &&& self.new_peaks@.len() >= 1
+        &&& self.next_n >= 1
+        &&& self.next_n <= MAX_LEAVES
+        &&& self.height < 64
+        &&& (self.unwritten as nat) < pow2(self.height as nat)
+        &&& (self.next_n as nat) + (self.unwritten as nat) == pow2(self.height as nat)
         &&& forall|i: int| 0 <= i < self.next_len ==> peak_valid(self.next_peaks[i])
-        &&& forall|i: int| 0 <= i < self.new_peaks@.len() ==> peak_valid(self.new_peaks@[i].peak)
     }
 
-    pub closed spec fn peaks_spec(&self) -> Seq<PreparedPeak> {
-        self.new_peaks@
+    pub closed spec fn message_spec(&self) -> [u8; 32] {
+        self.message
     }
 
     pub closed spec fn expected_len_spec(&self) -> u64 {
@@ -60,18 +59,21 @@ impl PreparedStep {
         self.next_n
     }
 
-    /// New peaks to sign, left-to-right (the last entry is always the own peak).
-    pub fn peaks(&self) -> (out: &[PreparedPeak])
-        ensures out@ == self.peaks_spec(),
+    /// The single 32-octet root signing message `M(D, seq_id, height)` to sign with Ed25519.
+    pub fn message(&self) -> (out: &[u8; 32])
+        ensures *out == self.message_spec(),
     {
-        &self.new_peaks
+        &self.message
     }
 
-    /// Number of signatures required by [`Writer::complete_step`].
-    pub fn signature_count(&self) -> (out: usize)
-        ensures out == self.peaks_spec().len(),
-    {
-        self.new_peaks.len()
+    /// Tree height `H = ceil_log2(next_n)` of the prepared step.
+    pub fn height(&self) -> (out: u8) {
+        self.height
+    }
+
+    /// Merkle root `R_{next_n}` of the prepared step.
+    pub fn root(&self) -> (out: NodeHash) {
+        self.root
     }
 }
 
@@ -80,18 +82,19 @@ impl PreparedStep {
 pub struct StepOutput {
     /// Canonical loose-form `PeakProof` for the writer's own digest at leaf `k`.
     pub own_proof: PeakProof<Digest>,
-    /// Merkle root of the own peak.
+    /// Merkle root `R_{k+1}` of the sequence tree after this step.
     pub own_root: NodeHash,
-    /// Extra `(seed, signature)` pairs for new peaks other than the own peak (left-to-right).
-    pub extra: Vec<(Seed, Signature)>,
+    /// Extra 16-octet GGM seeds for newly completed frontier blocks other than the own block
+    /// (empty when `m == 0`).
+    pub extra_seeds: Vec<Seed>,
     /// Optional `AdoptionRecord` using direct `AdoptedRun::Digests` (present iff `m >= 1`).
     pub adoption: Option<AdoptionRecord>,
 }
 
 /// Ephemeral in-memory writer state for one author sequence (§6.1).
 ///
-/// Holds `<= 64` active peak roots and a non-Copy, zeroized-on-drop `RootSeed`.
-/// NEVER persist or share a `Writer` across processes (§6.4).
+/// Holds `<= 64` active frontier roots (`cover(0, n)`) and a non-Copy, zeroized-on-drop
+/// `RootSeed`. NEVER persist or share a `Writer` across processes (§6.4).
 pub struct Writer {
     domain: Domain,
     author: PublicKey,
@@ -103,9 +106,8 @@ pub struct Writer {
     len: usize,
 }
 
-/// Push one leaf `(Peak { height: 0, start: idx }, leaf_hash)` onto a writer peak stack,
-/// merging equal-height twin peaks and optionally recording the merged left-sibling hashes
-/// (tallest-first).
+/// Push one leaf `(Peak { height: 0, start: idx }, leaf_hash)` onto a writer frontier stack,
+/// merging equal-height twin blocks.
 #[verifier::spinoff_prover]
 fn writer_push_leaf(
     peaks: &mut [Peak; 64],
@@ -113,11 +115,10 @@ fn writer_push_leaf(
     len: &mut usize,
     idx: u64,
     leaf_hash: NodeHash,
-    record_siblings: bool,
-) -> (out: Result<Vec<NodeHash>, Error>)
+) -> (out: Result<(), Error>)
     requires
         *old(len) <= 64,
-        idx < u64::MAX,
+        idx < MAX_LEAVES,
         forall|i: int| 0 <= i < *old(len) ==> peak_valid(old(peaks)[i]),
     ensures
         *final(len) <= 64,
@@ -126,10 +127,12 @@ fn writer_push_leaf(
             &&& forall|i: int| 0 <= i < *final(len) ==> peak_valid(final(peaks)[i])
         }),
 {
-    proof { pow2_64_eq(); }
+    proof {
+        pow2_u64_shift(63);
+        pow2_64_eq();
+    }
     let mut cur_pk = Peak { height: 0, start: idx };
     let mut cur_root = leaf_hash;
-    let mut sibs_rev: Vec<NodeHash> = Vec::new();
     while *len > 0 && peaks[*len - 1].height == cur_pk.height
         invariant
             *len <= 64,
@@ -148,9 +151,6 @@ fn writer_push_leaf(
             Some(pk) => pk,
             None => return Err(Error::InvalidPeak),
         };
-        if record_siblings {
-            sibs_rev.push(left_root);
-        }
         *len = top_idx;
         cur_pk = next_pk;
         cur_root = hash_node(&left_root, &cur_root);
@@ -162,23 +162,55 @@ fn writer_push_leaf(
     peaks[idx_slot] = cur_pk;
     roots[idx_slot] = cur_root;
     *len = idx_slot + 1;
+    Ok(())
+}
 
-    // Reverse `sibs_rev` so sibling hashes are tallest-first (left-to-right)!
-    let mut sibs: Vec<NodeHash> = Vec::with_capacity(sibs_rev.len());
-    let mut k = sibs_rev.len();
-    while k > 0
-        invariant k <= sibs_rev.len(),
-        decreases k,
-    {
-        k -= 1;
-        sibs.push(sibs_rev[k]);
+/// Fold frontier blocks `peaks[0..len]` followed by the implicit unwritten tail `[n, 2^height)`
+/// into the single sequence Merkle root `R_n`.
+#[verifier::spinoff_prover]
+fn compute_tree_root(
+    peaks: &[Peak; 64],
+    roots: &[NodeHash; 64],
+    len: usize,
+    n: u64,
+    height: u8,
+    unwritten: u64,
+) -> (out: Option<NodeHash>)
+    requires
+        len <= 64,
+        height < 64,
+        (n as nat) + (unwritten as nat) == pow2(height as nat),
+        forall|i: int| 0 <= i < len ==> peak_valid(peaks[i]),
+{
+    proof {
+        pow2_u64_shift(height);
+        pow2_64_eq();
     }
-    Ok(sibs)
+    let mut stack = MerkleStack::new();
+    let mut i: usize = 0;
+    while i < len
+        invariant
+            i <= len,
+            len <= 64,
+            stack.valid(),
+            forall|j: int| 0 <= j < len ==> peak_valid(peaks[j]),
+        decreases len - i,
+    {
+        if stack.push_and_merge(peaks[i].height, roots[i]).is_err() {
+            return None;
+        }
+        i += 1;
+    }
+    if fold_unwritten_tail(n, unwritten, &mut stack).is_err() {
+        return None;
+    }
+    stack.finish(height)
 }
 
 impl Writer {
     pub closed spec fn inv(&self) -> bool {
         &&& self.len <= 64
+        &&& self.n <= MAX_LEAVES
         &&& forall|i: int| 0 <= i < self.len ==> peak_valid(self.peaks[i])
     }
 
@@ -249,12 +281,13 @@ impl Writer {
         self.n == 0
     }
 
-    /// Keyless Phase 1 of §6.2: compute all new peaks and their 32-octet signing messages
+    /// Keyless Phase 1 of §6.2: compute the new tree root and single 32-octet signing message
     /// for appending `adopted` followed by `own` without mutating `self`.
     ///
-    /// Returns `None` if `self.len() + adopted.len() + 1` would reach `2^64` (start a new
-    /// sequence per §6.3).
+    /// Returns `None` if `self.len() + adopted.len() + 1 > MAX_LEAVES` (start a new sequence
+    /// per §6.3).
     #[verifier::spinoff_prover]
+    #[allow(clippy::question_mark)]
     pub fn prepare_step(&self, adopted: &[Digest], own: Digest) -> (out: Option<PreparedStep>)
         requires self.inv(),
         ensures
@@ -264,14 +297,15 @@ impl Writer {
                 &&& ps.expected_len_spec() == self.len_spec()
             }),
     {
+        proof {
+            pow2_u64_shift(63);
+            pow2_64_eq();
+        }
         let m = adopted.len() as u64;
-        if m > u64::MAX - self.n {
+        if m >= MAX_LEAVES - self.n {
             return None;
         }
         let k = self.n + m;
-        if k == u64::MAX {
-            return None;
-        }
         let next_n = k + 1;
 
         let mut next_peaks = self.peaks;
@@ -287,7 +321,7 @@ impl Writer {
                 i <= adopted.len(),
                 next_len <= 64,
                 cur_idx as nat == self.n as nat + i as nat,
-                (self.n as nat) + (adopted.len() as nat) < u64::MAX as nat,
+                (self.n as nat) + (adopted.len() as nat) < MAX_LEAVES as nat,
                 forall|j: int| 0 <= j < next_len ==> peak_valid(next_peaks[j]),
             decreases adopted.len() - i,
         {
@@ -295,60 +329,83 @@ impl Writer {
             adopted_copy.push(d);
             let salt = derive_subseed(64, 0, k_root, 0, cur_idx);
             let lh = hash_leaf(&d, &salt);
-            if writer_push_leaf(&mut next_peaks, &mut next_roots, &mut next_len, cur_idx, lh, false).is_err() {
+            if writer_push_leaf(&mut next_peaks, &mut next_roots, &mut next_len, cur_idx, lh).is_err() {
                 return None;
             }
             cur_idx += 1;
             i += 1;
         }
 
+        // Snapshot `cover(0, k)` left-sibling hashes RIGHT BEFORE pushing leaf `k`!
+        let mut own_left_hashes: Vec<NodeHash> = Vec::with_capacity(next_len);
+        let mut lh_i: usize = 0;
+        while lh_i < next_len
+            invariant lh_i <= next_len, next_len <= 64,
+            decreases next_len - lh_i,
+        {
+            own_left_hashes.push(next_roots[lh_i]);
+            lh_i += 1;
+        }
+
         let own_salt = derive_subseed(64, 0, k_root, 0, k);
         let own_lh = hash_leaf(&own, &own_salt);
-        let own_siblings = match writer_push_leaf(
-            &mut next_peaks, &mut next_roots, &mut next_len, k, own_lh, true,
-        ) {
-            Ok(sibs) => sibs,
-            Err(_) => return None,
-        };
+        if writer_push_leaf(&mut next_peaks, &mut next_roots, &mut next_len, k, own_lh).is_err() {
+            return None;
+        }
 
-        let mut new_peaks: Vec<PreparedPeak> = Vec::new();
+        let height = tree_height(next_n);
+        proof { pow2_u64_shift(height); }
+        let tree_cap: u64 = 1u64 << height;
+        let unwritten = tree_cap - next_n;
+
+        let root = match compute_tree_root(&next_peaks, &next_roots, next_len, next_n, height, unwritten) {
+            Some(r) => r,
+            None => return None,
+        };
+        let message = hash_sign(&self.domain, &root, &self.seq_id, height);
+
+        // Derive seeds for newly completed frontier blocks (`end_excl > self.n`).
+        // The last such block is always `step_block(next_n)` (`own_seed`).
+        let mut new_seeds: Vec<Seed> = Vec::new();
         let mut p_idx: usize = 0;
         while p_idx < next_len
             invariant
                 p_idx <= next_len,
                 next_len <= 64,
                 forall|j: int| 0 <= j < next_len ==> peak_valid(next_peaks[j]),
-                forall|j: int| 0 <= j < new_peaks@.len() ==> peak_valid(new_peaks@[j].peak),
             decreases next_len - p_idx,
         {
             let pk = next_peaks[p_idx];
-            let end_excl = pk.end_excl();
-            if end_excl > self.n {
-                let root = next_roots[p_idx];
-                let seed = derive_subseed(64, 0, k_root, pk.height, pk.start);
-                let message = hash_sign(&self.domain, &root, &self.seq_id, pk.height, pk.start);
-                new_peaks.push(PreparedPeak { peak: pk, root, seed, message });
+            if pk.end_excl() > self.n {
+                let s = derive_subseed(64, 0, k_root, pk.height, pk.start);
+                new_seeds.push(s);
             }
             p_idx += 1;
         }
-        if new_peaks.is_empty() {
-            return None;
-        }
+        let own_seed = match new_seeds.pop() {
+            Some(s) => s,
+            None => return None,
+        };
 
         Some(PreparedStep {
             expected_n: self.n,
             next_n,
+            height,
+            unwritten,
+            root,
+            message,
             next_peaks,
             next_roots,
             next_len,
             own_digest: own,
             adopted: adopted_copy,
-            own_siblings,
-            new_peaks,
+            own_left_hashes,
+            own_seed,
+            extra_seeds: new_seeds,
         })
     }
 
-    /// Phase 2 of §6.2: verify all supplied signatures against `self.author`, advance `self`,
+    /// Phase 2 of §6.2: verify the single Ed25519 signature against `self.author`, advance `self`,
     /// and emit the canonical loose `PeakProof` plus optional `AdoptionRecord`.
     ///
     /// On error, `self` is left completely untouched.
@@ -357,7 +414,7 @@ impl Writer {
     pub fn complete_step(
         &mut self,
         prepared: PreparedStep,
-        signatures: &[Signature],
+        signature: Signature,
     ) -> (out: Result<StepOutput, Error>)
         requires
             old(self).inv(),
@@ -370,106 +427,73 @@ impl Writer {
         if self.n != prepared.expected_n {
             return Err(Error::InvalidPeak);
         }
-        if signatures.len() != prepared.new_peaks.len() {
-            return Err(Error::SignatureCountMismatch);
-        }
         let key = match EdKey::from_bytes(&self.author.0) {
             Some(k) => k,
             None => return Err(Error::InvalidPublicKey),
         };
-        let mut i: usize = 0;
-        while i < signatures.len()
-            invariant
-                self.inv(),
-                *self == *old(self),
-                i <= signatures.len(),
-                signatures.len() == prepared.new_peaks.len(),
-            decreases signatures.len() - i,
-        {
-            if !key.verify_strict(&prepared.new_peaks[i].message, &signatures[i].0) {
-                return Err(Error::InvalidSignature);
-            }
-            i += 1;
+        if !key.verify_strict(&prepared.message, &signature.0) {
+            return Err(Error::InvalidSignature);
         }
 
-        // All signatures valid: commit writer state!
+        // Signature valid: commit writer state!
         self.n = prepared.next_n;
         self.peaks = prepared.next_peaks;
         self.roots = prepared.next_roots;
         self.len = prepared.next_len;
 
-        let last_idx = prepared.new_peaks.len() - 1;
-        let own_pk_info = prepared.new_peaks[last_idx];
-        let own_sig = signatures[last_idx];
-        let own_pk = own_pk_info.peak;
-
-        let (first_hidden, run_lengths, hashes) = if own_pk.height == 0 {
+        let (first_hidden, run_lengths) = if prepared.next_n == 1 {
             let mut rl = Vec::with_capacity(1);
             rl.push(1u64);
-            (false, rl, Vec::new())
+            (false, rl)
         } else {
-            let sz = own_pk.size();
-            proof { pow2_pos(own_pk.height as nat); }
             let mut rl = Vec::with_capacity(2);
-            rl.push(sz - 1);
+            rl.push(prepared.next_n - 1);
             rl.push(1u64);
-            (true, rl, prepared.own_siblings)
+            (true, rl)
         };
         let mut seeds = Vec::with_capacity(1);
-        seeds.push(own_pk_info.seed);
+        seeds.push(prepared.own_seed);
         let mut entries = Vec::with_capacity(1);
         entries.push(prepared.own_digest);
         let own_proof = PeakProof {
             author: self.author,
             seq_id: self.seq_id,
-            height: own_pk.height,
-            start: own_pk.start,
+            height: prepared.height,
+            unwritten: prepared.unwritten,
             first_hidden,
             run_lengths,
-            wide_seeds: true,
+            seed_mode: SeedMode::LooseStep,
             seeds,
-            hashes,
+            hashes: prepared.own_left_hashes,
             entries,
-            signature: own_sig,
+            signature,
         };
 
-        let mut extra: Vec<(Seed, Signature)> = Vec::with_capacity(last_idx);
-        let mut j: usize = 0;
-        while j < last_idx
-            invariant
-                j <= last_idx,
-                last_idx < prepared.new_peaks.len(),
-                signatures.len() == prepared.new_peaks.len(),
-            decreases last_idx - j,
+        let mut extra_copy: Vec<Seed> = Vec::with_capacity(prepared.extra_seeds.len());
+        let mut ei: usize = 0;
+        while ei < prepared.extra_seeds.len()
+            invariant ei <= prepared.extra_seeds.len(),
+            decreases prepared.extra_seeds.len() - ei,
         {
-            extra.push((prepared.new_peaks[j].seed, signatures[j]));
-            j += 1;
+            extra_copy.push(prepared.extra_seeds[ei]);
+            ei += 1;
         }
 
         let adoption = if prepared.adopted.is_empty() {
             None
         } else {
-            let mut extra_copy: Vec<(Seed, Signature)> = Vec::with_capacity(extra.len());
-            let mut e_idx: usize = 0;
-            while e_idx < extra.len()
-                invariant e_idx <= extra.len(),
-                decreases extra.len() - e_idx,
-            {
-                extra_copy.push(extra[e_idx]);
-                e_idx += 1;
-            }
             let mut runs = Vec::with_capacity(1);
             runs.push(AdoptedRun::Digests(prepared.adopted));
             Some(AdoptionRecord {
                 adopted: runs,
-                extra: extra_copy,
+                extra_seeds: extra_copy,
             })
         };
 
         Ok(StepOutput {
             own_proof,
-            own_root: own_pk_info.root,
-            extra,
+            own_root: prepared.root,
+            extra_seeds: prepared.extra_seeds,
             adoption,
         })
     }
@@ -479,7 +503,7 @@ impl Writer {
 
 #[cfg(not(verus_keep_ghost))]
 impl Writer {
-    /// Synchronous convenience helper calling `sign(&msg)` for each prepared peak.
+    /// Synchronous convenience helper calling `sign(&msg)` ONCE for the step.
     pub fn step<F: FnMut(&[u8; 32]) -> Signature>(
         &mut self,
         adopted: &[Digest],
@@ -487,7 +511,7 @@ impl Writer {
         mut sign: F,
     ) -> Result<StepOutput, Error> {
         let prepared = self.prepare_step(adopted, own).ok_or(Error::InvalidPeak)?;
-        let sigs: Vec<Signature> = prepared.peaks().iter().map(|p| sign(&p.message)).collect();
-        self.complete_step(prepared, &sigs)
+        let sig = sign(prepared.message());
+        self.complete_step(prepared, sig)
     }
 }

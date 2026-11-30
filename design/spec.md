@@ -1,6 +1,6 @@
 # Twin Peaks Signatures
 
-**Status:** Draft specification, v1 (standalone).
+**Status:** Draft specification, v2 (plain Merkle tree + GGM blinding tree).
 
 ## Motivation
 
@@ -15,73 +15,75 @@ discarded history or grow linearly with it.
 **Twin Peaks** places a thin layer between an author's signatures and their
 digests. Each **writer** (one process holding the author's key) keeps an
 ephemeral **sequence**: an append-only list of 32-octet digests, treated as the
-leaves of two parallel binary trees—a **Merkle digest forest** and a matching
-**GGM blinding-salt tree**. When a writer appends a digest, it signs **only the
-perfect binary trees ("peaks") that leaf just completed**. Older peaks are never
-re-signed or bagged together. The result:
+leaves of two parallel binary trees—a **complete binary Merkle digest tree**
+over `[0, 2^H)` (padded on the right with a domain-separated `UNWRITTEN` hash)
+and a matching **GGM blinding-salt tree**. When a writer appends a digest (plus
+any adopted same-author digests), it signs **one single tree root** covering
+all `n` leaves written so far. The result:
 
-- **Incremental signing.** Normally one Ed25519 signature per digest; a loose
-  proof carries on average one sibling hash and verifies statelessly in
-  `O(log N)` hashes and `O(1)` memory.
-- **Keyless compaction.** Each new signature retires the smaller signatures
-  beneath it, so a sequence of `N` leaves holds exactly `popcount(N)` active
-  peaks. Non-redacting boundary slices keep their peak root seed so third
-  parties can reunite split peaks into single 80-octet proofs.
-- **Keyless slicing and redaction.** Any party can cut a signed peak down to
+- **Single-signature incremental signing.** Exactly **one** Ed25519 signature
+  per step—even when adopting arbitrarily many digests in the same step. A
+  loose proof at leaf `k` carries `popcount(k)` left-sibling hashes (zero right
+  hashes), one 16-octet GGM step seed, and verifies statelessly in `O(log k)`
+  hashes and `O(1)` memory.
+- **Exact single-proof compaction for arbitrary `n`.** Every new signature
+  retires the previous signature, so any sequence prefix `[0, n)`—not only
+  powers of two—compacts into **one** zero-hash proof with one Ed25519
+  signature and `popcount(n)` 16-octet prefix seeds covering `[0, n)` (and zero
+  future leaves `>= n`).
+- **Exact keyless reunification.** Non-redacting boundary slices carry
+  `SeedMode::Prefix` (`cover(0, n)` seeds), letting third parties reunite any
+  split fragments `[0, b)` and `[b, n)` back into a single zero-hash proof
+  without the author's private key.
+- **Keyless slicing and redaction.** Any party can cut a signed proof down to
   any non-empty subset of its leaves in time proportional to the revealed
-  entries and proof size (never `O(2^h)`). Excised digests are hidden by
-  128-bit salts whose parent and sibling seeds are erased, so even low-entropy
-  digests cannot be brute-forced.
+  entries and proof size (never `O(2^H)`). Excised digests are hidden by
+  128-bit salts whose ancestor seeds are erased, and unwritten padding is
+  coalesced into the trailing hidden run (`unwritten = 0`), hiding both the
+  excised digests and the exact pre-fork leaf count `n` within `(2^(H-1), 2^H]`.
 - **Concurrency without coordination or persisted writer state.** Several
   processes may sign with the same key at once (browser tabs, workers, or
   restarted servers). Each keeps its own in-memory sequence and shares no
   mutable state. A writer may **adopt** same-author digests made by other
-  writers into its own sequence, after which the other writers' signatures for
-  those digests become redundant.
+  writers into its own sequence, and embeddings can bound loose-commit proof
+  size by rotating writer sequences at fragment boundaries.
 
 ## Informal overview
 
-Write `ctz(x)` for the number of trailing zero bits of `x`. When a leaf is
-appended at index `k`, `k + 1` ends in `h = ctz(k + 1)` zero bits, and the `h`
-peaks immediately to the left of leaf `k` merge with it into one new peak of
-height `h` covering `[k + 1 − 2^h, k]`: a carry in a binary counter.
+After `n` leaves (`1 <= n <= 2^63`), let `H = ceil_log2(n)` and
+`unwritten = 2^H - n`. The Merkle tree has `2^H` leaves:
+- Written leaves `i in [0, n)` have `H(0, i) = BLAKE3_KEYED(K_LEAF, d_i || salt[i])`.
+- Unwritten leaves `i in [n, 2^H)` have `UNWRITTEN[0] = BLAKE3_KEYED(K_UNWRITTEN, "")`,
+  so any aligned unwritten subtree of height `h` has the static hash
+  `UNWRITTEN[h] = H_node(UNWRITTEN[h-1], UNWRITTEN[h-1])`.
 
 ```text
-                        [0..7] σ7  (h=3; retires σ3, σ5, σ6)
-                       /            \
-            [0..3] σ3                [4..7]
-           /          \             /      \
-      [0..1] σ1     [2..3]     [4..5] σ5   [6..7]
-       /    \        /    \      /    \     /    \
-     L0      L1    L2      L3  L4      L5  L6      L7
-     σ0            σ2          σ4          σ6
+                       R_6  σ6  (H=3, n=6, unwritten=2)
+                      /                                \
+            [0..3]                                    [4..7]
+           /      \                                  /      \
+       [0..1]    [2..3]                          [4..5]    UNWRITTEN[1]
+        /  \      /  \                            /  \        /    \
+      L0    L1  L2    L3                        L4    L5    U0      U0
 ```
 
-| Leaf `k` | `k+1` | `h` | Peak signed | Sibling hashes shipped | Active after | Retired |
-| --- | --- | --- | --- | --- | --- | --- |
-| 0 | `0001` | 0 | `[0..0]` | — | σ0 | — |
-| 1 | `0010` | 1 | `[0..1]` | `H(0)` | σ1 | σ0 |
-| 2 | `0011` | 0 | `[2..2]` | — | σ1, σ2 | — |
-| 3 | `0100` | 2 | `[0..3]` | `H(0..1), H(2)` | σ3 | σ1, σ2 |
-| 4 | `0101` | 0 | `[4..4]` | — | σ3, σ4 | — |
-| 5 | `0110` | 1 | `[4..5]` | `H(4)` | σ3, σ5 | σ4 |
-| 6 | `0111` | 0 | `[6..6]` | — | σ3, σ5, σ6 | — |
-| 7 | `1000` | 3 | `[0..7]` | `H(0..3), H(4..5), H(6)` | σ7 | σ3, σ5, σ6 |
+| Leaf `k` | `n = k+1` | `H` | `unwritten` | Loose left hashes (`cover(0, k)`) | Step seed (`step_block(n)`) |
+| --- | --- | --- | --- | --- | --- |
+| 0 | 1 | 0 | 0 | — (0) | `seed(0, 0)` |
+| 1 | 2 | 1 | 0 | `H(0, 0)` (1) | `seed(1, 0)` |
+| 2 | 3 | 2 | 1 | `H(1, 0)` (1) | `seed(0, 2)` |
+| 3 | 4 | 2 | 0 | `H(1, 0), H(0, 2)` (2) | `seed(2, 0)` |
+| 4 | 5 | 3 | 3 | `H(2, 0)` (1) | `seed(0, 4)` |
+| 5 | 6 | 3 | 2 | `H(2, 0), H(0, 4)` (2) | `seed(1, 4)` |
+| 6 | 7 | 3 | 1 | `H(2, 0), H(1, 4)` (2) | `seed(0, 6)` |
+| 7 | 8 | 3 | 0 | `H(2, 0), H(1, 4), H(0, 6)` (3) | `seed(3, 0)` |
 
-Every proof has the same shape: **one signed peak, partitioned left to right
-into revealed runs (digests plus salt seeds) and hidden runs (subtree hashes).**
-A loose proof, a compacted fragment proof, and a redacted fork proof differ only
-in how the peak is partitioned. One stateless single-pass verification loop
-handles all of them using under 4 KiB of stack memory and zero heap allocation.
-
-**Adoption.** All writers for one author sign with the same key, so any of them
-can vouch for any of the author's digests. When a writer commits, it may first
-append to its own sequence the digests of same-author commits in its causal
-ancestry that other writers made, hashing them with its own salts. Those
-digests are then covered by its peaks, and once a super-fragment's covering
-peak includes every leaf of an older peak, that older peak's signature can be
-dropped. Adoption introduces no new proof kind: an adopted leaf is an ordinary
-leaf.
+Every proof has the same shape: **one signed Merkle tree of height `H`, with
+`unwritten` trailing unwritten leaves (`n = 2^H - unwritten`), where `[0, n)`
+is partitioned left to right into alternating hidden and revealed runs.** One
+stateless single-pass verification loop handles loose proofs, full proofs,
+boundary slices, and redacted fork proofs in `< 4 KiB` of stack memory and
+zero heap allocation.
 
 ---
 
@@ -102,18 +104,19 @@ embedding defines a strict, acyclic **causal ancestor** relation on digests.
 - `BE1(x)` and `BE8(x)` are 1-octet and 8-octet big-endian unsigned encodings.
 - Integer arithmetic is mathematical: overflow or truncation is never a valid
   result.
-- Leaf indices `i` are unsigned 64-bit integers in `0 .. 2^64 − 2` (`i < 2^64 − 1`).
-- Sequence leaf counts `n` are unsigned 64-bit integers in `0 .. 2^64 − 1` (`n < 2^64`).
+- `MAX_LEAVES = 2^63`. Sequence leaf counts satisfy `0 <= n <= 2^63`, and leaf
+  indices satisfy `0 <= i < 2^63`.
+- `tree_height(n)` (for `1 <= n <= 2^63`) is the smallest `H in 0..63` such
+  that `n <= 2^H`.
 - `popcount(x)` is the number of `1` bits in `x`.
 - `ctz(x)` for `x > 0` is the number of trailing zero bits in `x`.
 - `floor_log2(x)` for `x > 0` is $\lfloor \log_2 x \rfloor \in 0..63$.
-- A **peak** (or aligned dyadic **block**) `(h, p)` with `0 <= h < 64`,
-  `2^h` dividing `p`, and `p + 2^h < 2^64` is the aligned leaf interval
-  `[p, p + 2^h − 1]`. Its inclusive end is `E(h, p) = p + 2^h − 1 < 2^64 − 1`,
-  and its exclusive upper bound `p + 2^h` always fits in an unsigned 64-bit
-  integer (`p.checked_add(1u64 << h).is_some()`).
-- `peaks(n)` (for `0 <= n < 2^64`) is the list of blocks given by the set bits
-  of `n`, tallest first, which together tile `[0, n − 1]`.
+- An aligned dyadic **block** `(h, p)` with `0 <= h < 64`, `2^h` dividing `p`,
+  and `p + 2^h < 2^64` is the aligned leaf interval `[p, p + 2^h − 1]`.
+- `peaks(n) = cover(0, n)` (for `0 <= n <= 2^63`) is the minimal list of
+  aligned blocks tiling `[0, n)`, tallest first (`popcount(n)` blocks).
+- `step_block(n) = (ctz(n), n − 2^ctz(n))` (for `1 <= n <= 2^63`) is the last
+  block of `cover(0, n)`—the newly completed dyadic block ending at leaf `n − 1`.
 
 ---
 
@@ -124,20 +127,21 @@ embedding defines a strict, acyclic **causal ancestor** relation on digests.
 Signatures are 64 octets; public keys are 32 octets. Verification MUST enforce
 strict Ed25519 verification: canonical `S < ℓ`, canonical `R`, and rejection of
 small-order `A` and `R` (as implemented by `ed25519-dalek`'s `verify_strict`).
-The signed message is always the 32-octet peak message of section 3.4.
+The signed message is always the 32-octet root message of section 3.4.
 
 ### 2.2 BLAKE3 keyed domain separation
 
 All hashes use BLAKE3 in keyed mode, `BLAKE3_KEYED(key, msg)`, producing 32
-octets. Five internal domain keys are fixed 32-octet constants derived once
-with BLAKE3's `derive_key(context, "")`, and the peak-signing key `K_SIGN(D)`
+octets. Six internal domain keys are fixed 32-octet constants derived once
+with BLAKE3's `derive_key(context, "")`, and the root-signing key `K_SIGN(D)`
 binds an application-specific domain `app_domain`:
 
 | Key | Derivation | Message layout | Bytes |
 | --- | --- | --- | ---: |
 | `K_LEAF` | `derive_key("twinpeaks-v1 leaf", "")` | `digest(32) \|\| salt(16)` | 48 |
 | `K_NODE` | `derive_key("twinpeaks-v1 node", "")` | `left(32) \|\| right(32)` | 64 |
-| `K_SIGN(D)` | `derive_key("twinpeaks-v1 peak", app_domain)` | `root(32) \|\| seq_id(16) \|\| BE1(h) \|\| BE8(p)` | 57 |
+| `K_UNWRITTEN` | `derive_key("twinpeaks-v1 unwritten", "")` | `""` | 0 |
+| `K_SIGN(D)` | `derive_key("twinpeaks-v1 root", app_domain)` | `root(32) \|\| seq_id(16) \|\| BE1(H)` | 49 |
 | `K_SEQ` | `derive_key("twinpeaks-v1 seq", "")` | `k_root(16)` | 16 |
 | `K_GGM_L` | `derive_key("twinpeaks-v1 ggm-left", "")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 |
 | `K_GGM_R` | `derive_key("twinpeaks-v1 ggm-right", "")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 |
@@ -158,7 +162,7 @@ across protocols SHOULD select a distinct non-empty `app_domain` (for example,
 
 A **writer** is a single process that signs with the author's key. Each writer
 has one **sequence**: a list of leaf digests `d_0, d_1, …` (with leaf count
-`n <= 2^64 − 1`) and a fresh, uniformly random 16-octet root seed `K_root`. Its
+`n <= 2^63`) and a fresh, uniformly random 16-octet root seed `K_root`. Its
 **sequence ID** is
 
 ```text
@@ -180,13 +184,7 @@ MUST maintain:
   claims that author.
 - **S2 (causality).** When a writer appends an own leaf for commit `c`, every
   earlier leaf of the sequence is a strict causal ancestor of `c`.
-  Equivalently: the writer's previous own commit is a causal ancestor of `c`,
-  and every leaf adopted alongside `c` is a causal ancestor of `c`.
 - **S3 (no duplicates).** A digest appears at most once in a sequence.
-
-S2 keeps slices small: for any ancestor-closed set `D` of commits, the leaves
-of a sequence that lie in `D` are a contiguous prefix ending at the last own
-leaf in `D`, plus possibly some leaves adopted after it.
 
 ### 3.2 GGM salt tree and streaming block derivation
 
@@ -202,36 +200,15 @@ seed(c, mid) = BLAKE3_KEYED(K_GGM_R, seed(h, p) || BE1(c) || BE8(mid))[0..16]
 The salt of leaf `i` is `salt[i] = seed(0, i)`.
 
 Given the seed `s_anc` of an ancestor block `(h_anc, p_anc)` containing a
-sub-block `(h_sub, p_sub)` (`0 <= h_sub <= h_anc`), descending to
-`seed(h_sub, p_sub)` takes `h_anc − h_sub` hashes and `O(1)` space without
-expanding sibling subtrees:
-
-```text
-derive_subseed(h_anc, p_anc, s_anc, h_sub, p_sub):
-    cur_h = h_anc
-    cur_p = p_anc
-    cur_s = s_anc
-    while cur_h > h_sub:
-        c   = cur_h − 1
-        mid = cur_p + 2^c
-        if p_sub < mid:
-            cur_s = BLAKE3_KEYED(K_GGM_L, cur_s || BE1(c) || BE8(cur_p))[0..16]
-        else:
-            cur_p = mid
-            cur_s = BLAKE3_KEYED(K_GGM_R, cur_s || BE1(c) || BE8(mid))[0..16]
-        cur_h = c
-    return cur_s
-```
-
+sub-block `(h_sub, p_sub)` (`0 <= h_sub <= h_anc`), `derive_subseed` descends
+in `h_anc − h_sub` hashes and `O(1)` space without expanding sibling subtrees.
 Streaming all `2^h` leaf salts of a block `(h, p)` left-to-right uses an
 iterative depth-first stack of at most `h` pending right-child frames
-`(child_h, mid, right_seed)` (`<= 63` frames, `< 2 KiB`), yielding `salt[i]`
-one leaf at a time in `< 2` BLAKE3 compressions per leaf with zero heap
-allocation.
+(`<= 63` frames, `< 2 KiB`) with zero heap allocation.
 
 The **minimal aligned cover** `cover(x, rem)` of a half-open interval
-`[x, x + rem)` (`x + rem < 2^64`) is the unique sequence of blocks produced
-greedily left to right:
+`[x, x + rem)` (`x + rem < 2^64`) is the unique sequence of aligned blocks
+produced greedily left to right:
 
 ```text
 cover(x, rem):
@@ -247,90 +224,95 @@ cover(x, rem):
     return out
 ```
 
-Inside a peak of height `H`, `cover(x, rem)` has at most `H` blocks when
-`[x, x + rem)` touches either end of the peak, at most `2(H − 1)` blocks
-otherwise, and exactly one block when `[x, x + rem)` is itself an aligned
-block.
-
-### 3.3 Merkle nodes
+### 3.3 Merkle nodes and unwritten padding
 
 ```text
-H(0, i) = BLAKE3_KEYED(K_LEAF, d_i || salt[i])
-H(h, p) = BLAKE3_KEYED(K_NODE, H(h − 1, p) || H(h − 1, p + 2^(h−1)))     for h > 0
+H(0, i)      = BLAKE3_KEYED(K_LEAF, d_i || salt[i])                for 0 <= i < n
+UNWRITTEN[0] = BLAKE3_KEYED(K_UNWRITTEN, "")
+UNWRITTEN[h] = BLAKE3_KEYED(K_NODE, UNWRITTEN[h − 1] || UNWRITTEN[h − 1])  for h > 0
+H(0, i)      = UNWRITTEN[0]                                        for n <= i < 2^H
+H(h, p)      = BLAKE3_KEYED(K_NODE, H(h − 1, p) || H(h − 1, p + 2^(h−1)))  for h > 0
 ```
 
-### 3.4 Peaks and signatures
+### 3.4 Tree root and signature
 
-After `n` leaves, the **active peaks** of a sequence are `peaks(n) = cover(0, n)`.
-The writer holds a signature for each over the **peak message**
+After `n` leaves (`1 <= n <= 2^63`), let `H = tree_height(n)` and
+`R_n = H(H, 0)`. The writer signs **one** message:
 
 ```text
-M(D, seq_id, h, p) = BLAKE3_KEYED(K_SIGN(D), H(h, p) || seq_id || BE1(h) || BE8(p))
-σ(h, p)            = Ed25519_Sign(sk_A, M(D, seq_id, h, p))
+M(D, seq_id, H) = BLAKE3_KEYED(K_SIGN(D), R_n || seq_id || BE1(H))
+σ_n             = Ed25519_Sign(sk_A, M(D, seq_id, H))
 ```
 
-Binding `D`, `seq_id`, `h`, and `p` fixes the application domain, sequence,
-height, and position of the signed root, preventing cross-protocol replay,
-height confusion, subtree substitution, and cross-sequence replay.
+Binding `D`, `seq_id`, and `H` prevents cross-protocol replay, height
+confusion, subtree substitution, and cross-sequence replay, while **deliberately
+not binding `n`**: when a proof is redacted for a fork, excised commits
+`[r + 1, n)` and unwritten padding `[n, 2^H)` coalesce into a single hidden run
+`[r + 1, 2^H)` (`unwritten = 0`), hiding the exact pre-fork leaf count `n`.
+Domain separation between `K_LEAF` and `K_UNWRITTEN` prevents forging a real
+leaf in `[n, 2^H)` or substituting `UNWRITTEN` for a written leaf.
 
 ---
 
 ## 4. Proof structure
 
-### 4.1 `PeakProof`
+### 4.1 `PeakProof` and `SeedMode`
 
-A `PeakProof` authenticates a non-empty subset of the leaves of one signed peak
-`(H_m, P_m)`. The peak is partitioned left to right into **runs** that
-alternate between *hidden* and *revealed*.
+A `PeakProof` authenticates a non-empty subset of the written leaves `[0, n)`
+of one signed tree `(H, unwritten)` (`n = 2^H − unwritten >= 1`). The written
+prefix `[0, n)` is partitioned left to right into alternating hidden and
+revealed runs.
 
 ```text
+enum SeedMode {
+    Revealed,   // redacted: one seed per block of cover(pos, c) for each revealed run
+    Prefix,     // unredacted: cover(0, n) seeds (popcount(n) seeds covering [0, n))
+    LooseStep,  // unredacted loose step: one seed for step_block(n) = (ctz(n), n - 2^ctz(n))
+}
+
 PeakProof<DigestRef> {
     author:       [u8; 32],       // Ed25519 public key A
     seq_id:       [u8; 16],
-    height:       u8,             // H_m, 0..63
-    start:        u64,            // P_m, multiple of 2^H_m, with P_m + 2^H_m < 2^64
+    height:       u8,             // H in 0..63
+    unwritten:    u64,            // u in 0..2^H; written count n = 2^H - u >= 1
     first_hidden: bool,           // kind of the first run
-    run_lengths:  Vec<u64>,       // each >= 1; kinds alternate; sum = 2^H_m
-    wide_seeds:   bool,
-    seeds:        Vec<[u8; 16]>,  // see below
-    hashes:       Vec<[u8; 32]>,  // for each hidden run [x, x+c) in order: H(b) for b in cover(x, c)
+    run_lengths:  Vec<u64>,       // each >= 1; kinds alternate; sum = n
+    seed_mode:    SeedMode,
+    seeds:        Vec<[u8; 16]>,  // per SeedMode
+    hashes:       Vec<[u8; 32]>,  // for each hidden run [x, x+c): H(b) for b in cover(x, c)
     entries:      Vec<DigestRef>, // one per revealed leaf, in order
-    signature:    [u8; 64],       // σ(H_m, P_m)
+    signature:    [u8; 64],       // σ_n over M(D, seq_id, H)
 }
 ```
 
-- If `wide_seeds` is `true`, `seeds` holds the single 16-octet root seed
-  `seed(H_m, P_m)` of the peak.
-- If `wide_seeds` is `false`, `seeds` holds, for each revealed run `[x, x + c)`
-  in order, `seed(b)` for each block `b` of `cover(x, c)`.
-
-Block heights are never transmitted; they follow from `cover`. This is the
-logical structure: an embedding chooses its own wire framing and how a
-`DigestRef` resolves to a 32-octet digest.
+Crucially, **no valid `SeedMode` ever exposes a GGM seed covering any unwritten
+leaf `>= n`**: `Prefix` exposes only `cover(0, n)` (`[0, n)`), `LooseStep`
+exposes only `step_block(n) ⊆ [0, n)`, and `Revealed` exposes only revealed
+runs.
 
 ### 4.2 Canonical forms
 
-- **Loose form** (what a writer emits for its own digest at leaf `k`): peak
-  `(h, P) = (ctz(k + 1), k + 1 − 2^h)`; one hidden run `[P, k)` (absent when
-  `h = 0`) followed by one revealed run `[k, k + 1)`; `wide_seeds = true`. It
-  carries `h` hashes and one seed. Carrying `seed(h, P)` exposes only the salts
-  of `[P, k)` (earlier leaves of the same sequence), allowing receivers to
-  verify GGM seed consistency in `2h` hashes at step admission (section 7.1).
-  An embedding MAY omit `height`, `start`, and `run_lengths` on this form,
+- **Loose form** (what a writer emits for its own digest at leaf `k`, `n = k + 1`):
+  `height = tree_height(n)`, `unwritten = 2^height − n`; one hidden run `[0, k)`
+  (absent when `k = 0`) followed by one revealed run `[k, k + 1)`;
+  `seed_mode = LooseStep`, `seeds = [seed(step_block(n))]` (16 octets),
+  `hashes = [H(b) for b in cover(0, k)]` (`popcount(k)` hashes). An embedding
+  MAY omit `height`, `unwritten`, `run_lengths`, and `seed_mode` on this form,
   since `k` determines them.
-- **Full peak:** one revealed run covering `[P_m, P_m + 2^H_m)`;
-  `wide_seeds = true`, one seed `seed(H_m, P_m)`, no hashes. 80 octets plus
-  header, regardless of the peak's leaf count.
+- **Full tree:** one revealed run covering `[0, n)`; `seed_mode = Prefix`,
+  `seeds = [seed(b) for b in cover(0, n)]` (`popcount(n) * 16` octets),
+  `hashes = []`, one 64-octet Ed25519 signature—for **any** `n`, not just
+  powers of two.
 - **Boundary slice (non-redacting):** a sliced proof (`hashes` non-empty) in an
   un-redacted history whose hidden leaves belong to other items of the same
-  snapshot. Keeping `wide_seeds = true` (`seeds = [seed(H_m, P_m)]`, 16 octets)
-  lets a third-party compactor later reunite split fragments into a single
-  80-octet full-peak proof (section 8.2).
+  snapshot. Keeping `seed_mode = Prefix` (`seeds = cover(0, n)`) lets a
+  third-party compactor later reunite split fragments into a single zero-hash
+  full-tree proof (section 8.2).
 - **Redacted slice:** any proof produced when excising digests for
-  confidentiality (section 8.3), derived from a proof that already had
-  `wide_seeds = false`, or retained as a standalone fallback under section 7.2.
-  Redacted slices MUST use `wide_seeds = false` so that no seed covering any
-  hidden leaf is transmitted.
+  confidentiality (section 8.3), derived from an already-redacted proof, or
+  retained as a standalone fallback under section 7.2. Redacted slices MUST use
+  `seed_mode = Revealed`; fork-redacted slices also set `unwritten = 0`,
+  coalescing excised suffixes with unwritten padding into one hidden suffix.
 
 ### 4.3 `AdoptionRecord`
 
@@ -338,8 +320,8 @@ A writer that adopts `m >= 1` leaves when making a step attaches:
 
 ```text
 AdoptionRecord {
-    adopted: Vec<AdoptedRun>,              // the m adopted digests, in leaf order
-    extra:   Vec<([u8; 16], [u8; 64])>,    // (seed, signature) per new peak other than the own one
+    adopted:     Vec<AdoptedRun>,  // the m adopted digests, in leaf order
+    extra_seeds: Vec<[u8; 16]>,    // seed per newly completed frontier block other than step_block(n)
 }
 
 AdoptedRun =
@@ -347,8 +329,9 @@ AdoptedRun =
     | SeqRun { seq_id: [u8; 16], start: u64, count: u64 }
 ```
 
-The record is absent when nothing is adopted (`m = 0`). Section 6.2 defines
-which peaks `extra` refers to.
+Because the plain Merkle tree requires only one signature per step,
+`AdoptionRecord` carries **zero extra signatures**—only `<= floor_log2(m) + 1`
+16-octet GGM seeds.
 
 ---
 
@@ -358,51 +341,48 @@ Given a `Domain` `D`, a `PeakProof`, and a resolver for its `entries`, a
 verifier MUST enforce every rule below; any violation invalidates the proof.
 
 1. Require `author` to decode as a valid Ed25519 public key (section 2.1).
-2. Require `height < 64`, `2^height` divides `start`, and
-   `start + 2^height < 2^64` (so `E = start + 2^height − 1 < 2^64 − 1`).
+2. Require `height < 64` and `unwritten < 2^height`. Let
+   `n = 2^height − unwritten` (`1 <= n <= 2^63`).
 3. Require `run_lengths` to be non-empty, every length `>= 1`, and the lengths
-   to sum (without overflow) to `2^height`. Runs alternate in kind, starting
-   hidden iff `first_hidden`. Require at least one revealed run and
-   `entries.len()` equal to the total revealed length.
-4. If `wide_seeds` is `true`, require `seeds.len() == 1` (let
-   `s_root = seeds[0]`). Do **not** expand `s_root` over hidden runs.
-5. Initialize an empty Merkle stack of `(height, hash)` pairs (capacity 64), an
-   optional ancestor-spine cache storing `(pos_at_height[64], seed_at_height[64], valid_mask: u64)`
-   seeded at `(height, start) -> s_root` when `wide_seeds` is `true`, and
-   `pos = start`. For each run of length `c`:
+   to sum (without overflow) to `n`. Runs alternate in kind, starting hidden
+   iff `first_hidden`. Require at least one revealed run and `entries.len()`
+   equal to the total revealed length.
+4. Validate `seed_mode`:
+   - `Prefix`: require `seeds.len() == popcount(n)` and form the wide cover
+     `cover(0, n)` zipped with `seeds`.
+   - `LooseStep`: require `height == tree_height(n)`, `seeds.len() == 1`,
+     `entries.len() == 1`, canonical loose `first_hidden`/`run_lengths`/`hashes`,
+     and form the 1-block wide cover `[step_block(n)]` zipped with `seeds`.
+   - `Revealed`: no wide cover; seeds are consumed sequentially across revealed
+     cover blocks.
+5. Initialize an empty `MerkleStack` (capacity 64), an optional
+   `WideCoverCursor` (stack-allocated `<= 64`-entry `Peaks` + `SpineCache`),
+   and `pos = 0`. For each run of length `c`:
    - **Hidden run:** for each block `(h, _)` of `cover(pos, c)` in order,
      consume the next element `x` of `hashes` and call
      `push_and_merge(stack, h, x)`. *(No GGM derivations are performed for
-     hidden runs, even when `wide_seeds` is `true`.)*
+     hidden runs.)*
    - **Revealed run:** for each block `(h_b, p_b)` of `cover(pos, c)` in order:
-     - Obtain `s_b`: if `wide_seeds` is `true`, compute
-       `derive_subseed(height, start, s_root, h_b, p_b)` using the spine cache
-       (matching **both** height `c` and aligned block position `child_p` before
-       reusing a cached seed); otherwise consume the next element of `seeds`.
+     - Obtain `s_b`: if `wide_cursor` is present, derive `s_b` from the unique
+       containing block in the wide cover via `SpineCache`; otherwise consume
+       the next element of `seeds`.
      - Stream the `2^h_b` leaf salts of `(h_b, p_b, s_b)` left-to-right using
-       the `<= h_b`-frame GGM DFS cursor (section 3.2). For each yielded
-       `salt`, consume the next entry `r` of `entries` and call
+       `BlockSaltCursor` (`<= 63` frames). For each `salt`, consume the next
+       entry `r` of `entries` and call
        `push_and_merge(stack, 0, BLAKE3_KEYED(K_LEAF, resolve(r) || salt))`.
    - Set `pos = pos + c`.
-6. Require every element of `hashes`, `seeds` (when `wide_seeds` is `false`),
+6. Require every element of `hashes`, `seeds` (when `seed_mode == Revealed`),
    and `entries` to have been consumed exactly once.
-7. Require the Merkle stack to hold exactly one entry, `(height, root)`.
-8. Require strict Ed25519 verification of `signature` under `author` over
-   `M(D, seq_id, height, start)` computed from `root`.
+7. If `unwritten > 0`, for each block `(h, _)` of `cover(n, unwritten)` in
+   order, call `push_and_merge(stack, h, UNWRITTEN[h])` (advancing `UNWRITTEN`
+   monotonically up to `< H` in at most `H − 1` hashes).
+8. Require `stack` to hold exactly one entry, `(height, root)`.
+9. Require strict Ed25519 verification of `signature` under `author` over
+   `M(D, seq_id, height)` computed from `root`.
 
-```text
-push_and_merge(stack, h, x):
-    while stack is non-empty and stack.top().height == h:
-        (_, left) = stack.pop()
-        x = BLAKE3_KEYED(K_NODE, left || x)
-        h = h + 1
-    stack.push((h, x))
-```
-
-Verification is stateless, runs in a single left-to-right pass, and obeys:
-- **Working memory:** `<= 64` Merkle stack frames + `<= 63` GGM DFS frames +
-  `<= 64` spine-cache entries (`< 4 KiB` total, zero heap allocation).
-- **Hashing work:** strictly `O(entries.len() + hashes.len() + height)`.
+Verification is stateless, runs in a single left-to-right pass, and uses
+`< 4 KiB` of stack memory with zero heap allocation and
+`O(entries.len() + hashes.len() + height)` hashing work.
 
 ---
 
@@ -411,146 +391,95 @@ Verification is stateless, runs in a single left-to-right pass, and obeys:
 ### 6.1 Writer state
 
 A `Writer` holds, **in memory only**:
-
 - `domain`, `author`, `K_root` (zeroized on drop), and `seq_id`,
-- `n`, the number of leaves appended so far (`n <= 2^64 − 1`),
-- the roots and signatures of `peaks(n)` (`<= 64` entries), and
-- the GGM frontier along the path to leaf `n` (`<= 64` `(pos, seed)` entries,
-  zeroized on drop).
+- `n`, the number of leaves appended so far (`0 <= n <= 2^63`), and
+- the frontier roots of `cover(0, n)` (`<= 64` entries).
 
 ### 6.2 A step: adopt, append, sign
 
 To append own digest `d` while adopting digests `x_0 … x_{m−1}` (`m >= 0`,
-requiring `n + m + 1 < 2^64`; otherwise start a new sequence per section 6.3):
+requiring `n + m + 1 <= 2^63`; otherwise start a new sequence per section 6.3):
 
 1. The embedding verifies S1–S3 locally.
-2. Append `x_i` as leaf `n + i` for each `i`, then `d` as leaf `k = n + m`,
-   deriving salts from the GGM frontier and merging equal-height peaks.
-3. The **new peaks** are the blocks `(h, p)` of `peaks(k + 1)` with
-   `p + 2^h > n`, left to right. There is exactly one when `m = 0`, and at most
-   `floor_log2(m) + 2` when `m >= 1`. The last one is always
-   `(ctz(k + 1), k + 1 − 2^ctz(k+1))`, the **own peak**.
-4. Sign `M(D, seq_id, h, p)` for every new peak. (A `Writer` MAY split steps
-   2–3 into a keyless `prepare_step` returning the `1 .. floor_log2(m) + 2`
-   32-octet messages and a `complete_step` accepting the resulting signatures.)
-5. Emit a loose-form `PeakProof` for the own peak (section 4.2). If `m >= 1`,
-   also emit an `AdoptionRecord` whose `adopted` lists `x_0 … x_{m−1}` in order
-   and whose `extra` holds `(seed(h, p), σ(h, p))` for each new peak other than
-   the own one, left to right.
-6. Set `n = k + 1`.
+2. Append `x_0 … x_{m−1}` onto the frontier (`cover(0, k)` where `k = n + m`).
+3. Snapshot the `popcount(k)` frontier roots as `own_left_hashes`.
+4. Append `d` at index `k`, producing `cover(0, k + 1)`.
+5. Let `H = tree_height(k + 1)` and `unwritten = 2^H − (k + 1)`. Fold
+   `cover(0, k + 1)` followed by `UNWRITTEN` over `cover(k + 1, unwritten)` to
+   compute the single root `R_{k+1}` and signing message `M(D, seq_id, H)`.
+6. Sign `M(D, seq_id, H)` **once** with Ed25519.
+7. Derive GGM seeds for the newly completed frontier blocks `(h, p)` of
+   `cover(0, k + 1)` with `p + 2^h > n`. The last is `step_block(k + 1)`
+   (`own_seed`); any earlier ones (`m >= 1`) form `extra_seeds`.
+8. Emit a canonical loose `PeakProof` (`SeedMode::LooseStep`,
+   `seeds = [own_seed]`, `hashes = own_left_hashes`, `entries = [d]`,
+   `signature`) plus an optional `AdoptionRecord` if `m >= 1`.
+9. Set `n = k + 1`.
 
-### 6.3 When to start a new sequence
+### 6.3 Sequence rotation and bounding incremental proof size
 
-A writer starts one sequence when the process starts. It MUST abandon that
-sequence and start a new one, with a fresh random `K_root` (or a ratcheted
-ephemeral in-memory session seed), whenever its next own digest does not
-causally follow its previous own digest, or if `n + m + 1` would reach `2^64`.
+A writer MUST abandon its current sequence and start a new one with a fresh
+`K_root` whenever its next own digest does not causally follow its previous own
+digest, or if `n + m + 1` would exceed `2^63`.
+
+Because loose proofs carry `popcount(k)` hashes (mean `½ log₂ k`), embeddings
+with long-lived writer sessions SHOULD additionally rotate sequences at
+fragment boundaries once `n` reaches a soft threshold `K_soft` (e.g., rotating
+after a fragment-head commit when `n >= 1024`, with a hard cap `K_hard = 4096`).
+Fragment-aligned rotation bounds mean loose commit hash overhead to `O(1)`
+(~4–5 hashes) forever without splitting fragments across sequences.
 
 ### 6.4 Writer state is never persisted or shared
 
-`K_root`, `n`, and the GGM frontier MUST NOT be written to persistent storage,
-shared across processes, restored from backups or snapshots, or derived
-deterministically from the long-term `SigningKey` alone. Two processes MUST NOT
-use the same `K_root`. A restarted process starts a fresh sequence at `n = 0`.
-
-### 6.5 Adoption policy (non-normative)
-
-Any adoption satisfying S1–S3 is valid. A **tiered** policy with height cap
-`τ` (e.g., 8–10) selects, for `j = τ, τ − 1, …, 1`, the largest `j` whose set
-`low(j)` of uncompacted same-author causal ancestors with tallest known peak
-height `< j` satisfies `|low(j)| >= 2^j − 1`, and adopts `low(j)` in causal
-order. Restricting adoption to uncompacted tail commits avoids creating
-interior holes in proofs for later fragments.
+`K_root` and `n` MUST NOT be written to persistent storage, shared across
+processes, restored from backups, or derived deterministically from the
+long-term `SigningKey` alone. A restarted process starts a fresh sequence at
+`n = 0`.
 
 ---
 
 ## 7. Receiver tracking: step admission, fallback, and advancement
 
-All tracker operations below assume the incoming proof has already passed
-stateless verification (section 5) and that all causal dependencies are already
-admitted in the embedding.
-
 For active sequences, a `SequenceTracker` tracks per `(author, seq_id)`:
-- the contiguous verified leaf count `n`, and
-- a stack of at most 64 `PeakState { peak, root, seed, signature }` entries
-  matching `peaks(n)`.
+- the contiguous verified leaf count `n`,
+- `frontier`: `<= 64` `FrontierBlock { peak, root, seed }` entries matching
+  `cover(0, n)` (no per-block signatures), and
+- the single latest signed root `(height, unwritten, root, signature)`.
 
 ### 7.1 Admitting a loose step
 
-Given an admitted digest `c` carrying a statelessly verified loose-form proof
-at leaf `k` (`height = ctz(k + 1)`, `start = k + 1 − 2^height`) and an optional
-`AdoptionRecord` adopting `m` digests (`m = 0` if absent):
+Given an admitted digest `c` carrying a statelessly verified loose proof at
+leaf `k = n_new − 1` and optional `AdoptionRecord` (`m` adopted digests,
+`extra_seeds`):
 
-1. **Contiguity.** Let `n` be the tracked leaf count (`0` if unseen). If
-   `k < m` or `n != k − m` (or `k + 1 == 2^64`), go directly to section 7.2—**never
-   block `c`**.
-2. **Causality and uniqueness.** The embedding checks S1–S3 and resolves any
-   `SeqRun`s (treating an unresolvable `SeqRun` as a failure under 7.2) to `m`
-   distinct digests not yet in `seq_id`.
-3. **New peaks.** Compute the new peaks of `peaks(k + 1)` with `p + 2^h > n`,
-   left to right. Require `extra.len()` to equal their count minus one. Pair
-   each with `(seed, signature)`: `extra` in order, followed by
-   `(seeds[0], signature)` from the own proof.
-4. **Recompute and check seed consistency.** For each new peak `(h, p)` with
-   `(s, σ)`, left to right:
-   - *Consistency.* For every stored `PeakState` inside `[p, n)` (only the
-     first new peak can contain any), require
-     `entry.seed == derive_subseed(h, p, s, entry.height, entry.start)`.
-   - *Root.* Initialize an empty Merkle stack, push `(entry.height, entry.root)`
-     for each merged entry left to right, then stream leaf salts for
-     `[max(p, n), p + 2^h)` from `s` and push each leaf hash to obtain
-     `(h, root)`.
-   - *Signature.* For an `extra` peak, require strict Ed25519 verification of
-     `σ` under `author` over `M(D, seq_id, h, p)`. For the own peak, require
-     `root` to equal the root verified for the own proof.
-5. **Commit.** Pop the merged `PeakState` entries, push the new ones, and set
-   `n = k + 1`.
+1. **Contiguity.** If `k < m` or `self.n != k − m`, fall back via section 7.2
+   without blocking `c`.
+2. **Causality and uniqueness.** Verify S1–S3 and resolve `SeqRun`s.
+3. **Frontier update and seed consistency.** For each newly completed block
+   `m_blk` of `cover(0, n_new)` with `end_excl > self.n` paired with its seed
+   from `extra_seeds ++ [own_proof.seeds[0]]`:
+   - Check `entry.seed == derive_subseed(m_blk, entry.peak)` for every merged
+     stored `FrontierBlock` in `[m_blk.start, self.n)`, pushing `entry.root`.
+   - Stream `[max(m_blk.start, self.n), m_blk.end_excl())` leaves and fold to
+     `m_blk`'s root.
+4. **Root consistency.** Fold the resulting `cover(0, n_new)` frontier plus
+   `UNWRITTEN` over `cover(n_new, unwritten)` and require the result to equal
+   `own_root`. *(Zero extra Ed25519 verifications are required.)*
+5. **Commit.** Atomically update `n`, `frontier`, and latest signature.
 
 ### 7.2 Fallback on sequence-step failure
 
-If any check in section 7.1 fails:
-
-1. The embedding MUST still admit digest `c` and MUST NOT mutate `seq_id`'s
-   tracked `(n, PeakState)` state, ignoring any `AdoptionRecord`.
-2. Convert the own proof from `wide_seeds = true` to a self-contained 1-leaf
-   sliced proof (`wide_seeds = false`, `seeds = [salt[k]]`, retaining its `h`
-   left hashes and `signature`) and store it as `c`'s covering proof.
-3. If a different digest was already recorded at `(seq_id, k)` (or an earlier
-   leaf of the step), record `(author, seq_id)` as having **equivocated**
-   (section 9.3).
+If any check in section 7.1 fails, admit `c` without mutating tracker state by
+converting `own_proof` via `convert_loose_to_fallback` (`SeedMode::Revealed`,
+`seeds = [salt[k]]`, retaining `hashes`, `unwritten`, and `signature`).
 
 ### 7.3 Advancing sequences from admitted fragment proofs
 
-When a peer syncs compacted fragments rather than loose commits from genesis,
-`SequenceTracker` MAY advance `(n, PeakState)` across a fragment's
-`wide_seeds = true` proofs for `(author, seq_id)` (in ascending `start` order):
-for peak `(H_m, P_m)` (`E = P_m + 2^H_m − 1`) with `s = seeds[0]`, if
-`P_m <= n <= E`, every leaf in `[n, E]` lies in a single revealed run of the
-proof, every revealed digest in `[n, E]` is distinct and not yet in `seq_id`,
-and every stored `PeakState` with `start >= P_m` satisfies seed consistency
-with `s` and folds with `[n, E]` to the proof's verified root, pop those
-entries, push `PeakState` for `(H_m, P_m)`, and set `n = E + 1`.
-
-### 7.4 Retirement, standalone export inventory, and sealed fragments
-
-- **Keep uncompacted loose proofs for standalone export.** Although
-  `SequenceTracker` immediately collapses its internal `<= 64`-entry peak stack,
-  an embedding that exports uncompacted commits individually (`N = 1`) SHOULD
-  keep each standalone commit's original canonical loose proof until a fragment
-  supersedes it, rather than re-slicing the collapsed peak into non-loose
-  1-leaf proofs.
-- **Do not rewrite sealed fragments.** When a later commit adopts digests from
-  an already-sealed fragment `F_old`, keep `F_old`'s proofs unchanged until a
-  deeper compaction merges `F_old` and the adopting range into a super-fragment.
-
-### 7.5 Retaining signatures at fragment boundaries
-
-An embedding whose fragment boundaries do not coincide with peak ends SHOULD
-retain, at each fragment-boundary commit recorded at leaf `b`, the
-`popcount(b + 1)` `PeakState` entries active at count `b + 1`. A fragment
-ending at `b` needs no hidden run on its right, while the next fragment
-starting at `b + 1` can emit a `wide_seeds = true` boundary slice that reunites
-cleanly during deeper compaction (section 8.2).
+When syncing compacted fragments, `SequenceTracker` MAY advance from `self.n`
+to any `target_n > self.n` given a verified `SeedMode::Prefix` proof whose
+`seeds` match `cover(0, target_n)` and whose digests for `[self.n, target_n)`
+are known, checking seed consistency against `[0, self.n)` and verifying the
+folded root equals `verified.root`.
 
 ---
 
@@ -559,70 +488,44 @@ cleanly during deeper compaction (section 8.2).
 ### 8.1 Slicing
 
 Given a verified `PeakProof`, a non-empty subset `T` of its revealed leaves,
-and a mode `redact: bool` (`redact` MUST be `true` whenever hiding excised
-digests for confidentiality or when the input proof already has
-`wide_seeds == false`):
+and `redact: bool`:
 
-1. **Rebuild.** Replay section 5 and record `(block, hash)` for every block
-   pushed onto or produced by a merge on the Merkle stack.
-2. **Run-interval partitioning (`O(entries.len() + hashes.len() + height)`).**
-   Walk the input proof's runs left-to-right (never iterating leaf-by-leaf over
-   hidden runs):
-   - An existing hidden run of length `c` emits a hidden segment of length `c`.
-   - An existing revealed run of length `c` consumes `c` entries, emitting
-     hidden/revealed segments according to membership in `T`.
-   - Coalesce adjacent segments of the same kind by summing their `u64`
-     lengths to obtain maximal alternating `run_lengths` and `first_hidden`.
-3. **Hashes.** For each output hidden run `[x, x + c)`, emit the recorded hash
-   of each block of `cover(x, c)`. Every such block is guaranteed to have been
-   recorded in step 1 because every previously hidden block lies wholly inside
-   one output hidden run.
+1. **Rebuild.** Replay `[0, n)` AND `[n, 2^H)` (`UNWRITTEN`) into
+   `TrackedMerkleStack`, recording every pushed and merged `(block, hash)`.
+2. **Run-interval partitioning (`O(|entries| + |hashes| + H)`).** Walk input
+   runs in `[0, n)` left-to-right, partitioning revealed runs by `T` and
+   coalescing adjacent segments. When `redact == true` and `unwritten > 0`,
+   append a hidden segment of length `unwritten` (coalescing with any trailing
+   hidden segment) and set `unwritten' = 0`.
+3. **Hashes.** Emit `tracked.lookup(b)` for each block `b` of `cover(x, c)` in
+   each output hidden run.
 4. **Seeds:**
-   - If `redact == false` (permitted only when input `wide_seeds == true` and
-     every hidden leaf belongs to the same un-redacted history): set
-     `wide_seeds = true` and `seeds = [seeds[0]]`.
-   - If `redact == true`: set `wide_seeds = false`. For each output revealed
-     run `[x, x + c)` and each block `b` of `cover(x, c)`, derive `seed(b)` via
-     `derive_subseed` from the unique input covering block seed and append it
-     to `seeds`. The slicer MUST then **zeroize/erase every input and
-     intermediate seed not present in the output `seeds`**.
-5. Keep `author`, `seq_id`, `height`, `start`, and `signature` unchanged, and
-   filter `entries` to the leaves in `T`.
+   - `redact == false` (permitted on `SeedMode::Prefix`, or `LooseStep` when
+     `n == 1`): set `seed_mode = Prefix`, `unwritten' = unwritten`, and keep
+     `seeds = cover(0, n)`.
+   - `redact == true`: set `seed_mode = Revealed`, `unwritten' = 0`, derive
+     `seed(b)` for each block `b` of `cover(x, c)` in each output revealed run,
+     and **zeroize every input and intermediate seed**.
 
-Slicing an already-sliced proof (nested forks) preserves both `cover` size
-bounds and `O(entries.len() + hashes.len() + height)` complexity.
+### 8.2 Compaction (assembling and reuniting trees)
 
-### 8.2 Compaction (assembling and reuniting peaks)
-
-To authenticate a set `F` of one author's digests (such as a fragment's
-members):
-
-1. **Reunite split peaks when complete.** If the compactor holds a verified
-   `PeakProof` or `PeakState` for `(H_m, P_m)` with `wide_seeds == true` **and**
-   knows the digest at every leaf index in `[P_m, E(H_m, P_m)]` (from
-   constituent proofs or local sequence tracking) with all `2^H_m` digests
-   belonging to `F`, emit the single 80-octet **full-peak** proof
-   (`wide_seeds = true`, `seeds = [seed(H_m, P_m)]`, `hashes = []`) and drop
-   all constituent sub-peak proofs.
-2. **Cover remaining members.** Choose retained peaks from any of the author's
-   sequences whose revealed leaves together cover the remaining digests in `F`.
-   Emit full-peak proofs where complete, otherwise slice via section 8.1
-   (`redact = false` in un-redacted compaction when `wide_seeds == true`,
-   `redact = true` if the source proof already had `wide_seeds == false`).
+- **Reunite:** Given any verified `SeedMode::Prefix` proof for `(H, unwritten)`
+  (`n = 2^H − unwritten`) and all `n` leaf digests `[0, n)`, emit **one**
+  zero-hash full-tree proof (`hashes = []`, `seeds = cover(0, n)`, 1 signature)
+  and retire all earlier signatures from the same sequence.
+- **Boundary slice:** For a fragment covering a subset `F ⊂ [0, n)`, slice the
+  `SeedMode::Prefix` proof to `F` with `redact = false`, preserving
+  `cover(0, n)` so later super-fragment compaction can reunite it cleanly.
 
 ### 8.3 Forking and redaction
 
-To fork an admitted history, keeping only an ancestor-closed commit set `D` and
-discarding all commits outside `D`:
-
-1. Retain verbatim every fragment whose members and proof leaves lie wholly
-   inside `D` (if a retained fragment carries a `wide_seeds = true` proof for a
-   peak extending outside `D`, re-slice that proof with `redact = true`).
-2. Drop every peak with no leaf in `D`.
-3. Decompose any straddling fragment into lower-depth fragments and standalone
-   commits inside `D`, covering each item via section 8.2 with **`redact = true`**
-   on every peak extending outside `D` so `wide_seeds = false` and all seeds
-   covering leaves outside `D` are permanently erased.
+To fork an admitted history to an ancestor-closed commit set `D`:
+1. Retain verbatim any fragment wholly inside `D` (re-slicing with
+   `redact = true` if any proof extends outside `D`).
+2. Drop items disjoint from `D`.
+3. Decompose straddling fragments inside `D` and slice all covering proofs with
+   `redact = true`, setting `seed_mode = Revealed`, `unwritten = 0`, and
+   permanently erasing all seeds covering leaves outside `D`.
 
 ---
 
@@ -631,42 +534,17 @@ discarding all commits outside `D`:
 Under Ed25519 existential unforgeability and the collision resistance, preimage
 resistance, and PRF security of keyed BLAKE3:
 
-### 9.1 Authenticity
-
-Accepting a `PeakProof` under domain `D` establishes that `author`'s private
-key signed a peak root committing to every revealed digest. Distinct domain
-keys separate leaves, internal nodes, peak messages, sequence IDs, and GGM
-left/right derivations; binding `(D, seq_id, height, start)` into `K_SIGN(D)`
-prevents cross-protocol replay, subtree substitution, height confusion, and
-cross-sequence replay.
-
-### 9.2 Redaction confidentiality and auxiliary indexes
-
-After slicing with `redact = true`, every hidden leaf—including a lone hidden
-sibling leaf whose `H(0, i)` appears directly in `hashes`—is blinded by an
-independent 128-bit salt whose every ancestor GGM seed has been erased. By the
-PRF security of `K_GGM_L` and `K_GGM_R`, retained seeds reveal nothing about
-excised salts, preventing offline brute-force testing of low-entropy excised
-digests.
-
-**Warning on unsalted auxiliary host indexes:** Any host Bloom/Fuse filter or
-database index keyed by unsalted digests that previously observed excised
-commits MUST be discarded and rebuilt solely from retained commits `D` when
-creating or exporting a redacted fork.
-
-### 9.3 Salt reuse and equivocation
-
-If two processes ever share the same `K_root` (violating section 6.4),
-authenticity is unaffected, redaction hiding is weakened only at colliding
-indices, and receivers detect distinct digests at `(seq_id, i)`, keeping both
-authenticated via section 7.2 (`wide_seeds = false`) and flagging equivocation.
-
-### 9.4 Residual metadata
-
-A `PeakProof` reveals `author`, `seq_id`, `(height, start)`, and `run_lengths`
-(the peak's aligned range and hidden run gaps within it), but nothing about
-leaves beyond `E(height, start)`, other authors, or whether leaves were own or
-adopted.
+- **Authenticity:** Accepting a `PeakProof` under domain `D` establishes that
+  `author` signed `(root, seq_id, H)` committing to every revealed digest.
+  Distinct domain keys separate `K_LEAF`, `K_NODE`, `K_UNWRITTEN`, `K_SIGN(D)`,
+  `K_SEQ`, `K_GGM_L`, and `K_GGM_R`.
+- **Redaction confidentiality & count hiding:** After `redact = true`, every
+  excised leaf is blinded by an independent 128-bit salt whose ancestor seeds
+  are erased, AND `unwritten` is collapsed to `0`, hiding both the excised
+  digests and the exact pre-fork leaf count `n` within `(2^(H-1), 2^H]`.
+- **Warning on unsalted auxiliary host indexes:** Any host Bloom/Fuse filter or
+  database index keyed by unsalted digests MUST be rebuilt solely from `D` on a
+  redacted fork.
 
 ---
 
@@ -675,10 +553,9 @@ adopted.
 | Quantity | Bound |
 | --- | --- |
 | Signature / seed / hash / `seq_id` | 64 / 16 / 32 / 16 octets |
-| Full-peak proof (any leaf count `2^h`) | 80 octets |
-| Own loose proof at leaf `k` (`m = 0`) | `80 + 32 · ctz(k + 1)` octets; exact mean **112 octets** |
-| Boundary-sliced left-prefix proof (`wide_seeds = true`) | `80 + 32 · popcount(a − P_m)` octets |
-| Stateless verifier working memory | `<= 64` Merkle frames + `<= 63` GGM frames + `<= 64` spine entries (`< 4 KiB`, zero heap) |
-| Writer in-memory state | `<= 64` peaks + `<= 64` GGM frontier entries (`< 8 KiB`) |
-| Active sequence tracker state | `<= 64` `PeakState` entries (~7.7 KiB max) per active `seq_id` |
-| Slicing time & memory | `O(entries.len() + hashes.len() + height)` |
+| Full-tree proof for **any** leaf count `n` | `64 + 16 · popcount(n)` octets (1 signature, 0 hashes) |
+| Own loose proof at leaf `k` (`m = 0`) | `80 + 32 · popcount(k)` octets (bounded to `O(1)` by fragment-aligned rotation) |
+| Adoption step (`m >= 1`) | **1 signature** + `<= 16 · (floor_log2(m) + 1)` octets of `extra_seeds` |
+| Stateless verifier working memory | `< 4 KiB` stack, zero heap allocation |
+| Writer / active tracker state | `<= 64` frontier entries (`< 4 KiB` per active `seq_id`) |
+| Slicing time & memory | `O(entries.len() + hashes.len() + H)` |

@@ -4,13 +4,15 @@
 > This is entirely LLM generated code
 
 `twinpeaks` is a `no_std + alloc` Rust library for **Twin Peaks Signatures** —
-compact dyadic Merkle + GGM blinded signatures over digest sequences with
-stateless single-pass verification, keyless compaction/reunification, and
-`O(|entries| + |hashes| + height)` keyless slicing and cryptographic redaction.
+compact binary Merkle tree + GGM blinded signatures over digest sequences with
+single-signature incremental steps (even with adoption), single-proof compaction
+for arbitrary leaf counts, stateless single-pass verification, keyless
+reunification, and `O(|entries| + |hashes| + height)` keyless slicing and
+cryptographic redaction.
 
 - **Specification:** [`design/spec.md`](design/spec.md)
 - **Lean 4 formal model:** [`lean/`](lean/README.md) (zero `sorry`s, zero custom axioms)
-- **Verus formal verification:** [`verification/verify.sh`](verification/verify.sh) (228 verified proof obligations, 5 SHA-256-pinned primitive trust contracts, exporting `twinpeaks.vir` + `libtwinpeaks.rlib` for downstream Verus crates)
+- **Verus formal verification:** [`verification/verify.sh`](verification/verify.sh) (266 verified proof obligations, 5 SHA-256-pinned primitive trust contracts, exporting `twinpeaks.vir` + `libtwinpeaks.rlib` for downstream Verus crates)
 
 ## Running checks
 

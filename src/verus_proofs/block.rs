@@ -303,4 +303,112 @@ pub proof fn pow2_divides(a: nat, b: nat)
     }
 }
 
+/// Smallest `h` such that `n <= 2^h` (for `n >= 1`; `0` for `n <= 1`).
+pub open spec fn spec_tree_height(n: nat) -> nat
+    decreases n,
+{
+    if n <= 1 {
+        0
+    } else {
+        1 + spec_tree_height(((n + 1) / 2) as nat)
+    }
+}
+
+pub proof fn spec_tree_height_props(n: nat)
+    requires n >= 1,
+    ensures
+        n <= pow2(spec_tree_height(n)),
+        spec_tree_height(n) > 0 ==> pow2((spec_tree_height(n) - 1) as nat) < n,
+    decreases n,
+{
+    if n <= 1 {
+    } else {
+        let half = ((n + 1) / 2) as nat;
+        spec_tree_height_props(half);
+        let h1 = spec_tree_height(half);
+        assert(pow2(1 + h1) == 2 * pow2(h1));
+        assert(n <= 2 * half) by (nonlinear_arith) requires half == (n + 1) / 2;
+        if h1 == 0 {
+            assert(pow2(0) == 1);
+            assert(1 < n);
+        } else {
+            let p_prev = pow2((h1 - 1) as nat);
+            assert(pow2(h1) == 2 * p_prev);
+            assert(p_prev < half);
+            assert(2 * p_prev < n) by (nonlinear_arith)
+                requires p_prev < half, half == (n + 1) / 2;
+        }
+    }
+}
+
+pub proof fn spec_tree_height_unique(n: nat, h: nat)
+    requires
+        n >= 1,
+        n <= pow2(h),
+        h > 0 ==> pow2((h - 1) as nat) < n,
+    ensures
+        h == spec_tree_height(n),
+{
+    spec_tree_height_props(n);
+    let sh = spec_tree_height(n);
+    if h < sh {
+        pow2_mono(h, (sh - 1) as nat);
+        assert(false);
+    } else if sh < h {
+        pow2_mono(sh, (h - 1) as nat);
+        assert(false);
+    }
+}
+
+pub proof fn spec_tree_height_le_63(n: u64)
+    requires
+        n >= 1,
+        n <= (1u64 << 63),
+    ensures
+        spec_tree_height(n as nat) < 64,
+{
+    pow2_u64_shift(63);
+    spec_tree_height_props(n as nat);
+    let sh = spec_tree_height(n as nat);
+    if sh >= 64 {
+        pow2_mono(63, (sh - 1) as nat);
+        assert(false);
+    }
+}
+
+/// Newly completed aligned dyadic block ending at `n` (`(ctz(n), n - 2^ctz(n))`, for `n >= 1`).
+pub open spec fn spec_step_block(n: nat) -> Peak {
+    let h = spec_step_height(n, n);
+    Peak { height: h as u8, start: (n - pow2(h)) as u64 }
+}
+
+pub proof fn spec_step_block_valid(n: u64)
+    requires
+        n >= 1,
+        n <= (1u64 << 63),
+    ensures
+        peak_valid(spec_step_block(n as nat)),
+        peak_end_excl(spec_step_block(n as nat)) == n as nat,
+        peak_subset(Peak { height: 0, start: (n - 1) as u64 }, spec_step_block(n as nat)),
+{
+    pow2_u64_shift(63);
+    pow2_64_eq();
+    spec_step_height_props(n as nat, n as nat);
+    spec_step_height_lt_64(n, n);
+    let h = spec_step_height(n as nat, n as nat);
+    let sz = pow2(h);
+    pow2_pos(h);
+    let start = (n as nat - sz) as nat;
+    let q = (n as nat) / sz;
+    lemma_fundamental_div_mod(n as int, sz as int);
+    assert(q >= 1) by (nonlinear_arith)
+        requires (n as int) == (sz as int) * (q as int), (n as nat) >= sz, sz >= 1;
+    assert(start == (q - 1) * sz) by (nonlinear_arith)
+        requires (n as int) == (sz as int) * (q as int), start == (n as nat) - sz, q >= 1;
+    lemma_mod_multiples_basic((q - 1) as int, sz as int);
+    assert(start % sz == 0);
+    assert(start + sz == n as nat);
+    assert((n as nat) < pow2(64));
+}
+
 } // verus!

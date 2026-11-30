@@ -12,11 +12,17 @@ pub mod verus_proofs;
 pub use verus_proofs::{
     aligned_mask_iff, peak_contains, peak_end_excl, peak_size, peak_subset, peak_valid, pow2,
     pow2_64_eq, pow2_divides, pow2_mono, pow2_pos, pow2_strict_mono, pow2_u64_shift, spec_cover,
-    spec_cover_valid_tiling, spec_peaks, spec_peaks_len_bound, spec_step_height,
-    spec_step_height_lt_64, spec_step_height_maximal, spec_step_height_props, valid_tiling,
+    spec_cover_valid_tiling, spec_peaks, spec_peaks_len_bound, spec_step_block,
+    spec_step_block_valid, spec_step_height, spec_step_height_lt_64, spec_step_height_maximal,
+    spec_step_height_props, spec_tree_height, spec_tree_height_le_63, spec_tree_height_props,
+    spec_tree_height_unique, valid_tiling,
 };
 
 verus! {
+
+/// Maximum leaf count supported in one plain Merkle tree sequence (`2^63`).
+/// Every leaf index `k < MAX_LEAVES` and every tree size `2^H <= MAX_LEAVES < 2^64` fits in `u64`.
+pub const MAX_LEAVES: u64 = 1u64 << 63;
 
 /// An aligned dyadic interval `[start, start + 2^height)` (§1).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -283,6 +289,86 @@ impl Peaks {
     {
         self.entries[idx]
     }
+
+    /// Construct a 1-element `Peaks` holding `[pk]`.
+    pub fn singleton(pk: Peak) -> (out: Self)
+        requires peak_valid(pk),
+        ensures
+            out.valid(),
+            out.view() == seq![pk],
+            valid_tiling(pk.start as nat, peak_size(pk), out.view()),
+    {
+        let mut entries = [Peak { height: 0, start: 0 }; 64];
+        entries[0] = pk;
+        let out = Self { entries, len: 1 };
+        proof {
+            assert(out.view() =~= seq![pk]);
+            assert(out.view()[0] == pk);
+            assert(out.view().skip(1) =~= Seq::empty());
+            assert(valid_tiling(pk.start as nat + peak_size(pk), 0, out.view().skip(1)));
+        }
+        out
+    }
+}
+
+/// Smallest tree height `H < 64` such that `2^H >= n` (for `1 <= n <= MAX_LEAVES`).
+pub fn tree_height(n: u64) -> (out: u8)
+    requires
+        n >= 1,
+        n <= MAX_LEAVES,
+    ensures
+        out < 64,
+        out as nat == spec_tree_height(n as nat),
+        (n as nat) <= pow2(out as nat),
+        out > 0 ==> pow2((out - 1) as nat) < (n as nat),
+{
+    proof {
+        pow2_u64_shift(63);
+        spec_tree_height_le_63(n);
+    }
+    let mut h: u8 = 0;
+    loop
+        invariant
+            h < 64,
+            n >= 1,
+            n <= MAX_LEAVES,
+            h > 0 ==> pow2((h - 1) as nat) < (n as nat),
+        ensures
+            h < 64,
+            (n as nat) <= pow2(h as nat),
+            h > 0 ==> pow2((h - 1) as nat) < (n as nat),
+        decreases 63 - h,
+    {
+        proof { pow2_u64_shift(h); }
+        let cap: u64 = 1u64 << h;
+        if cap >= n {
+            break;
+        }
+        // Since `cap < n <= MAX_LEAVES = 1 << 63`, `h < 63`.
+        h += 1;
+    }
+    proof {
+        spec_tree_height_unique(n as nat, h as nat);
+    }
+    h
+}
+
+/// Newly completed aligned dyadic block ending at `n`: `(ctz(n), n - 2^ctz(n))` (for `1 <= n <= MAX_LEAVES`).
+pub fn step_block(n: u64) -> (out: Peak)
+    requires
+        n >= 1,
+        n <= MAX_LEAVES,
+    ensures
+        out == spec_step_block(n as nat),
+        peak_valid(out),
+        peak_end_excl(out) == n as nat,
+        peak_subset(Peak { height: 0, start: (n - 1) as u64 }, out),
+{
+    proof { spec_step_block_valid(n); }
+    let h = step_height(n, n);
+    proof { pow2_u64_shift(h); }
+    let sz: u64 = 1u64 << h;
+    Peak { height: h, start: n - sz }
 }
 
 /// Compute `peaks(n) = cover(0, n)` into a stack-allocated `Peaks` array (tallest first, `<= 64`).

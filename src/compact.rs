@@ -1,12 +1,9 @@
 //! Keyless third-party compaction: §8.2 Step 1 boundary-slice reunification and greedy cover selection.
-use crate::block::Peak;
-#[cfg(verus_keep_ghost)]
-use crate::block::{peak_valid, pow2};
 use crate::domain::Domain;
-use crate::proof::{PeakProof, VerifiedPeak};
+use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_written_count};
 #[cfg(verus_keep_ghost)]
 use crate::spec::{abstract_peak_proof, spec_verify_proof};
-use crate::types::Error;
+use crate::types::{Error, Seed};
 #[cfg(verus_keep_ghost)]
 use crate::verify::resolved_digests;
 use crate::verify::{DigestResolver, verify_proof};
@@ -18,11 +15,13 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Keylessly reunite a `wide_seeds = true` boundary-sliced proof (or peak state) into a single
-/// 80-octet full-peak proof once all `2^height` leaf digests of the peak are known (§8.2 Step 1).
+/// Keylessly reunite a `SeedMode::Prefix` boundary-sliced proof into a single zero-hash
+/// full-tree proof once all `n = 2^height - unwritten` leaf digests of the signed tree are
+/// known (§8.2 Step 1).
 ///
-/// Verifies the resulting full-peak proof statelessly before returning so callers never emit
-/// an invalid reunited proof even if the gathered digests disagreed with the peak's root.
+/// Verifies the resulting full proof statelessly before returning so callers never emit
+/// an invalid reunited proof even if the gathered digests disagreed with the tree root.
+#[allow(clippy::vec_init_then_push)]
 pub fn reunite_peak<R, Res: DigestResolver<R>>(
     domain: &Domain,
     source_proof: &PeakProof<R>,
@@ -35,51 +34,66 @@ pub fn reunite_peak<R, Res: DigestResolver<R>>(
             &&& p.author == source_proof.author
             &&& p.seq_id == source_proof.seq_id
             &&& p.height == source_proof.height
-            &&& p.start == source_proof.start
-            &&& p.wide_seeds
+            &&& p.unwritten == source_proof.unwritten
+            &&& p.seed_mode == SeedMode::Prefix
             &&& p.hashes@.len() == 0
             &&& p.entries@ == full_entries@
             &&& spec_verify_proof(*domain, abstract_peak_proof(&p, resolved_digests(p.entries@, resolver)))
                 == Some(vp.root)
         }),
 {
-    if !source_proof.wide_seeds || source_proof.seeds.len() != 1 {
+    if !matches!(source_proof.seed_mode, SeedMode::Prefix) {
         return Err(Error::MissingWideSeed);
     }
-    let pk = match Peak::new(source_proof.height, source_proof.start) {
-        Some(pk) => pk,
+    let n = match tree_written_count(source_proof.height, source_proof.unwritten) {
+        Some(n) => n,
         None => return Err(Error::InvalidPeak),
     };
-    let expected = pk.size();
-    if (full_entries.len() as u64) != expected {
+    if (full_entries.len() as u64) != n {
         return Err(Error::InvalidReunificationLength);
     }
-    let reunited = PeakProof::full_peak(
-        source_proof.author,
-        source_proof.seq_id,
-        pk,
-        source_proof.seeds[0],
-        full_entries,
-        source_proof.signature,
-    );
+    let mut run_lengths = Vec::with_capacity(1);
+    run_lengths.push(n);
+    let mut seeds: Vec<Seed> = Vec::with_capacity(source_proof.seeds.len());
+    let mut si: usize = 0;
+    while si < source_proof.seeds.len()
+        invariant si <= source_proof.seeds.len(),
+        decreases source_proof.seeds.len() - si,
+    {
+        seeds.push(source_proof.seeds[si]);
+        si += 1;
+    }
+    let reunited = PeakProof {
+        author: source_proof.author,
+        seq_id: source_proof.seq_id,
+        height: source_proof.height,
+        unwritten: source_proof.unwritten,
+        first_hidden: false,
+        run_lengths,
+        seed_mode: SeedMode::Prefix,
+        seeds,
+        hashes: Vec::new(),
+        entries: full_entries,
+        signature: source_proof.signature,
+    };
     let verified = verify_proof(domain, &reunited, resolver)?;
     Ok((reunited, verified))
 }
 
 } // verus!
 
-/// Candidate covering peak descriptor for greedy cover selection (§8.2 Step 2).
+/// Candidate covering proof descriptor for greedy cover selection (§8.2 Step 2).
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug)]
 pub struct CoverCandidate {
-    /// True if this candidate covers a complete full peak (80-octet proof).
+    /// True if this candidate covers a complete full tree (zero-hash proof).
     pub is_full_peak: bool,
     /// Indices into the caller's target set `0..target_count` that this candidate reveals.
     pub covered_targets: Vec<usize>,
 }
 
 /// Greedy cover selector (§8.2 Step 2): selects a subset of candidate indices covering all
-/// targets in `0..target_count`, preferring full peaks and candidates covering the most
+/// targets in `0..target_count`, preferring full-tree proofs and candidates covering the most
 /// remaining uncovered targets.
 ///
 /// Returns `None` if the candidates together do not cover all targets.

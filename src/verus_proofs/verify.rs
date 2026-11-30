@@ -1,12 +1,14 @@
-//! Companion Verus lemmas linking `verify_proof` / `ProofVerifier` to `spec::spec_verify_proof`.
+//! Companion Verus lemmas linking `verify_proof` to `spec::spec_verify_proof`.
 use crate::block::{
-    Peak, peak_size, peak_valid, pow2, pow2_pos, spec_cover, spec_cover_valid_tiling, valid_tiling,
+    Peak, peak_end_excl, peak_size, peak_subset, peak_valid, pow2, pow2_pos, spec_cover,
+    spec_cover_valid_tiling, valid_tiling,
 };
 use crate::domain::spec_hash_leaf;
 use crate::ggm::{spec_derive_subseed, spec_stream_block_salts, spec_stream_block_salts_len};
 use crate::merkle::{spec_feed_blocks, spec_feed_blocks_append, spec_push_and_merge};
 use crate::spec::{
-    spec_block_salts_for_cover, spec_hidden_blocks, spec_leaf_blocks, spec_parse_runs,
+    spec_block_salts_for_cover, spec_derive_from_cover, spec_hidden_blocks, spec_leaf_blocks,
+    spec_parse_runs, spec_unwritten_blocks,
 };
 use crate::types::{Digest, NodeHash, Seed};
 use vstd::prelude::*;
@@ -55,58 +57,38 @@ pub proof fn spec_hidden_blocks_step(bs: Seq<Peak>, hs: Seq<NodeHash>)
 {
 }
 
-/// Sum of leaf counts of all blocks in a valid tiling `[pos, pos + rem)` equals `rem`, so
-/// `spec_block_salts_for_cover` always returns a salt sequence of length `rem` when it succeeds.
-pub proof fn spec_block_salts_for_cover_len(
-    m_height: nat,
-    m_start: nat,
-    wide_root: Option<Seed>,
-    pos: nat,
-    rem: nat,
-    bs: Seq<Peak>,
-    seeds: Seq<Seed>,
+/// Skipping prefix blocks whose `end_excl <= target.start` leaves `spec_derive_from_cover` unchanged.
+pub proof fn spec_derive_from_cover_skip(
+    cov_blocks: Seq<Peak>,
+    cov_seeds: Seq<Seed>,
+    target: Peak,
+    idx: int,
 )
-    requires valid_tiling(pos, rem, bs),
+    requires
+        0 <= idx <= cov_blocks.len(),
+        cov_blocks.len() == cov_seeds.len(),
+        peak_valid(target),
+        forall|j: int| 0 <= j < idx ==> peak_end_excl(cov_blocks[j]) <= target.start as nat,
     ensures
-        match spec_block_salts_for_cover(m_height, m_start, wide_root, bs, seeds) {
-            Some((salts, rem_seeds)) => {
-                &&& salts.len() == rem
-                &&& match wide_root {
-                    Some(_) => rem_seeds == seeds,
-                    None => seeds.len() >= bs.len() && rem_seeds == seeds.skip(bs.len() as int),
-                }
-            }
-            None => wide_root is None && seeds.len() < bs.len(),
-        },
-    decreases bs.len(),
+        spec_derive_from_cover(cov_blocks, cov_seeds, target)
+            == spec_derive_from_cover(cov_blocks.skip(idx), cov_seeds.skip(idx), target),
+    decreases idx,
 {
-    if bs.len() == 0 {
+    if idx == 0 {
+        assert(cov_blocks.skip(0) =~= cov_blocks);
+        assert(cov_seeds.skip(0) =~= cov_seeds);
     } else {
-        let b = bs[0];
-        let b_sz = peak_size(b);
-        match wide_root {
-            Some(s_root) => {
-                let s_b = spec_derive_subseed(m_height, m_start, s_root, b.height as nat, b.start as nat);
-                spec_stream_block_salts_len(b.height as nat, b.start as nat, s_b);
-                spec_block_salts_for_cover_len(
-                    m_height, m_start, wide_root, pos + b_sz, (rem - b_sz) as nat, bs.skip(1), seeds,
-                );
-            }
-            None => {
-                if seeds.len() == 0 {
-                } else {
-                    let s_b = seeds[0];
-                    spec_stream_block_salts_len(b.height as nat, b.start as nat, s_b);
-                    spec_block_salts_for_cover_len(
-                        m_height, m_start, wide_root, pos + b_sz, (rem - b_sz) as nat,
-                        bs.skip(1), seeds.skip(1),
-                    );
-                    if seeds.len() >= bs.len() {
-                        assert(seeds.skip(1).skip((bs.len() - 1) as int) =~= seeds.skip(bs.len() as int));
-                    }
-                }
-            }
-        }
+        let anc = cov_blocks[0];
+        pow2_pos(target.height as nat);
+        assert(peak_end_excl(anc) <= target.start as nat);
+        assert(!peak_subset(target, anc));
+        assert forall|j: int| 0 <= j < idx - 1 implies
+            peak_end_excl(cov_blocks.skip(1)[j]) <= target.start as nat by {
+            assert(cov_blocks.skip(1)[j] == cov_blocks[j + 1]);
+        };
+        spec_derive_from_cover_skip(cov_blocks.skip(1), cov_seeds.skip(1), target, idx - 1);
+        assert(cov_blocks.skip(1).skip(idx - 1) =~= cov_blocks.skip(idx));
+        assert(cov_seeds.skip(1).skip(idx - 1) =~= cov_seeds.skip(idx));
     }
 }
 

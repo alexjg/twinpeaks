@@ -22,6 +22,12 @@ pub const K_NODE: [u8; 32] = [
     90, 188, 113, 155, 145, 136, 129, 19, 184, 68,
 ];
 
+/// `blake3::derive_key("twinpeaks-v1 unwritten", b"")`
+pub const K_UNWRITTEN: [u8; 32] = [
+    192, 95, 46, 40, 149, 5, 225, 6, 253, 19, 41, 18, 168, 141, 215, 106, 207, 169, 175, 92, 138,
+    238, 47, 179, 175, 135, 50, 229, 177, 27, 186, 210,
+];
+
 /// `blake3::derive_key("twinpeaks-v1 seq", b"")`
 pub const K_SEQ: [u8; 32] = [
     166, 138, 76, 29, 209, 134, 142, 2, 212, 222, 199, 121, 58, 113, 25, 138, 98, 171, 185, 19,
@@ -40,13 +46,13 @@ pub const K_GGM_R: [u8; 32] = [
     73, 50, 212, 93, 159, 173, 171, 147, 201, 206, 43,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 peak", b"")`
+/// `blake3::derive_key("twinpeaks-v1 root", b"")`
 pub const K_SIGN_DEFAULT: [u8; 32] = [
-    130, 53, 78, 234, 48, 27, 165, 213, 67, 152, 171, 43, 247, 237, 2, 101, 29, 190, 254, 131, 64,
-    43, 114, 127, 195, 124, 73, 196, 230, 104, 74, 254,
+    86, 189, 75, 222, 218, 137, 15, 35, 65, 239, 196, 116, 53, 141, 165, 231, 141, 118, 78, 72, 97,
+    162, 135, 77, 174, 48, 120, 183, 87, 29, 17, 130,
 ];
 
-/// Application domain separator key `K_SIGN(D) = derive_key("twinpeaks-v1 peak", app_domain)` (§2.2).
+/// Application domain separator key `K_SIGN(D) = derive_key("twinpeaks-v1 root", app_domain)` (§2.2).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Domain(pub [u8; 32]);
@@ -92,14 +98,25 @@ pub open spec fn spec_hash_node(left: NodeHash, right: NodeHash) -> NodeHash {
     NodeHash(keyed_digest(K_NODE, left.0@ + right.0@))
 }
 
+/// Domain-separated hash of an unwritten leaf (`h = 0`) and unwritten aligned subtrees (`h > 0`) (§3.3).
+pub open spec fn spec_unwritten_hash(h: nat) -> NodeHash
+    decreases h,
+{
+    if h == 0 {
+        NodeHash(keyed_digest(K_UNWRITTEN, Seq::empty()))
+    } else {
+        let child = spec_unwritten_hash((h - 1) as nat);
+        spec_hash_node(child, child)
+    }
+}
+
 pub open spec fn spec_hash_sign(
     domain: Domain,
     root: NodeHash,
     seq_id: SequenceId,
     height: u8,
-    start: u64,
 ) -> [u8; 32] {
-    keyed_digest(domain.0, root.0@ + seq_id.0@ + seq![height] + spec_be8(start))
+    keyed_digest(domain.0, root.0@ + seq_id.0@ + seq![height])
 }
 
 pub open spec fn spec_hash_seq(k_root: [u8; 16]) -> SequenceId {
@@ -201,17 +218,58 @@ pub fn hash_node(left: &NodeHash, right: &NodeHash) -> (out: NodeHash)
     NodeHash(blake3_boundary::keyed_hash(&K_NODE, &buf))
 }
 
-/// `M(D, seq_id, h, p) = BLAKE3_KEYED(K_SIGN(D), root || seq_id || BE1(h) || BE8(p))` (§3.4).
+/// `UNWRITTEN[0] = BLAKE3_KEYED(K_UNWRITTEN, "")` (§3.3).
+pub fn hash_unwritten_leaf() -> (out: NodeHash)
+    ensures out == spec_unwritten_hash(0),
+{
+    let empty: [u8; 0] = [];
+    assert(empty@ =~= Seq::<u8>::empty());
+    NodeHash(blake3_boundary::keyed_hash(&K_UNWRITTEN, &empty))
+}
+
+/// Advance an unwritten subtree hash from `cur_h` up to `target_h` (`cur_h <= target_h < 64`).
+pub fn advance_unwritten_hash(cur_h: u8, cur_val: NodeHash, target_h: u8) -> (out: NodeHash)
+    requires
+        cur_h <= target_h,
+        target_h < 64,
+        cur_val == spec_unwritten_hash(cur_h as nat),
+    ensures
+        out == spec_unwritten_hash(target_h as nat),
+{
+    let mut h = cur_h;
+    let mut val = cur_val;
+    while h < target_h
+        invariant
+            h <= target_h,
+            target_h < 64,
+            val == spec_unwritten_hash(h as nat),
+        decreases target_h - h,
+    {
+        val = hash_node(&val, &val);
+        h += 1;
+    }
+    val
+}
+
+/// Compute `UNWRITTEN[h]` for any height `h < 64` (§3.3).
+pub fn unwritten_hash(h: u8) -> (out: NodeHash)
+    requires h < 64,
+    ensures out == spec_unwritten_hash(h as nat),
+{
+    let base = hash_unwritten_leaf();
+    advance_unwritten_hash(0, base, h)
+}
+
+/// `M(D, seq_id, h) = BLAKE3_KEYED(K_SIGN(D), root || seq_id || BE1(h))` (§3.4).
 pub fn hash_sign(
     domain: &Domain,
     root: &NodeHash,
     seq_id: &SequenceId,
     height: u8,
-    start: u64,
 ) -> (out: [u8; 32])
-    ensures out == spec_hash_sign(*domain, *root, *seq_id, height, start),
+    ensures out == spec_hash_sign(*domain, *root, *seq_id, height),
 {
-    let mut buf: [u8; 57] = [0u8; 57];
+    let mut buf: [u8; 49] = [0u8; 49];
     let mut i: usize = 0;
     while i < 32
         invariant
@@ -234,21 +292,7 @@ pub fn hash_sign(
         k += 1;
     }
     buf[48] = height;
-    let be = be8_bytes(start);
-    let mut m: usize = 0;
-    while m < 8
-        invariant
-            m <= 8,
-            forall|j: int| 0 <= j < 32 ==> buf[j] == root.0[j],
-            forall|j: int| 0 <= j < 16 ==> buf[32 + j] == seq_id.0[j],
-            buf[48] == height,
-            forall|j: int| 0 <= j < m ==> buf[49 + j] == be[j],
-        decreases 8 - m,
-    {
-        buf[49 + m] = be[m];
-        m += 1;
-    }
-    assert(buf@ =~= root.0@ + seq_id.0@ + seq![height] + spec_be8(start));
+    assert(buf@ =~= root.0@ + seq_id.0@ + seq![height]);
     blake3_boundary::keyed_hash(&domain.0, &buf)
 }
 
@@ -312,9 +356,9 @@ pub fn ggm_right(seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
 #[cfg(not(verus_keep_ghost))]
 impl Domain {
     /// Derive a domain separator key for an application context string:
-    /// `blake3::derive_key("twinpeaks-v1 peak", context)`.
+    /// `blake3::derive_key("twinpeaks-v1 root", context)`.
     pub fn from_context(context: &[u8]) -> Self {
-        Self(blake3::derive_key("twinpeaks-v1 peak", context))
+        Self(blake3::derive_key("twinpeaks-v1 root", context))
     }
 }
 
@@ -326,10 +370,14 @@ mod tests {
     fn precomputed_domain_keys_match_blake3_derive_key() {
         assert_eq!(K_LEAF, blake3::derive_key("twinpeaks-v1 leaf", b""));
         assert_eq!(K_NODE, blake3::derive_key("twinpeaks-v1 node", b""));
+        assert_eq!(
+            K_UNWRITTEN,
+            blake3::derive_key("twinpeaks-v1 unwritten", b"")
+        );
         assert_eq!(K_SEQ, blake3::derive_key("twinpeaks-v1 seq", b""));
         assert_eq!(K_GGM_L, blake3::derive_key("twinpeaks-v1 ggm-left", b""));
         assert_eq!(K_GGM_R, blake3::derive_key("twinpeaks-v1 ggm-right", b""));
-        assert_eq!(K_SIGN_DEFAULT, blake3::derive_key("twinpeaks-v1 peak", b""));
+        assert_eq!(K_SIGN_DEFAULT, blake3::derive_key("twinpeaks-v1 root", b""));
         assert_eq!(Domain::DEFAULT, Domain::from_context(b""));
         assert_ne!(Domain::DEFAULT, Domain::from_context(b"stockfoil-v1"));
     }
