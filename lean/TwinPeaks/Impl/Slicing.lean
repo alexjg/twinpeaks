@@ -1,14 +1,23 @@
 /-
-  §8.1 Third-party Run-Interval Slicing & Redaction (`sliceProof`):
+  §8.1 Third-party Run-Interval Slicing & Redaction (`sliceProof`) for Plain Merkle Trees:
   - `O(|entries| + |hashes| + height)` run-interval partitioning (never `O(2^height)`),
-  - Step 1 & Step 3 hash lookup totality on arbitrarily sliced proofs (nested forks),
-  - Step 4 nested seed-cover lookup totality (`deriveSeedFromCover_always_succeeds`),
-  - `redact = true` seed confinement (`sliceProof_redact_wideSeeds_false`), and
+  - Step 1 replays `[0, n)` AND `[n, 2^height)` (`UNWRITTEN`) into `feedBlocksTracked`,
+  - When `redact = true`, appends `(true, unwritten)` so excised commits and unwritten padding
+    coalesce into one hidden suffix (`unwritten = 0`, hiding pre-fork `n`),
+  - Step 3 hash lookup totality via `slicing_records_maximal_subblock`,
+  - Step 4 nested seed-cover lookup totality via `parsed.revealedCover`,
+  - `redact = true` seed confinement (`sliceProof_redact_seeds_confined`), and
   - End-to-end slicing completeness (`sliceProof_verifies`).
 -/
 import TwinPeaks.Impl.Proof
 
 namespace TwinPeaks
+
+@[simp] theorem expandRuns_true (c : Nat) (rest : List Nat) :
+    expandRuns true (c :: rest) = (true, c) :: expandRuns false rest := rfl
+
+@[simp] theorem expandRuns_false (c : Nat) (rest : List Nat) :
+    expandRuns false (c :: rest) = (false, c) :: expandRuns true rest := rfl
 
 /-! ### Run-Interval Segment Coalescing (§8.1 Step 2) -/
 
@@ -27,13 +36,22 @@ def coalesceSegments : List (Bool × Nat) → Option (Bool × List Nat)
       else
         some (isHid, c :: c₂ :: cs)
 
-/-- Total length of a list of `(isHidden, len)` segments. -/
 def segTotal : List (Bool × Nat) → Nat
   | [] => 0
   | (_, c) :: rest => c + segTotal rest
 
-/-- Whether leaf index `idx` falls inside a hidden (`true`) or revealed (`false`) segment
-    starting at `pos`. -/
+theorem segTotal_append (s₁ s₂ : List (Bool × Nat)) :
+    segTotal (s₁ ++ s₂) = segTotal s₁ + segTotal s₂ := by
+  induction s₁ with
+  | nil => simp [segTotal]
+  | cons _ _ ih => simp [segTotal, ih, Nat.add_assoc]
+
+theorem segTotal_expandRuns (isHid : Bool) (lens : List Nat) :
+    segTotal (expandRuns isHid lens) = sumLengths lens := by
+  induction lens generalizing isHid with
+  | nil => rfl
+  | cons c cs ih => simp [expandRuns, segTotal, sumLengths, ih (!isHid)]
+
 def segKindAt (pos idx : Nat) : List (Bool × Nat) → Option Bool
   | [] => none
   | (isHid, c) :: rest =>
@@ -119,20 +137,20 @@ theorem coalesceSegments_spec (segs : List (Bool × Nat)) (hne : segs ≠ [])
             have hk_tl := hkind (pos + c) idx
             dsimp [expandRuns, segKindAt] at hk_tl ⊢
             by_cases h1 : pos ≤ idx ∧ idx < pos + c
-            · have h12 : pos ≤ idx ∧ idx < pos + (c + c₂) := by omega
-              simp [h1, h12]
+            · have h2 : pos ≤ idx ∧ idx < pos + (c + c₂) := by omega
+              simp [h1, h2]
             · simp only [h1, ↓reduceIte]
               rw [← hk_tl]
               by_cases h2 : pos + c ≤ idx ∧ idx < pos + c + c₂
-              · have h12 : pos ≤ idx ∧ idx < pos + (c + c₂) := by omega
-                simp [h2, h12]
-              · have h12 : ¬ (pos ≤ idx ∧ idx < pos + (c + c₂)) := by omega
+              · have h3 : pos ≤ idx ∧ idx < pos + (c + c₂) := by omega
+                simp [h2, h3]
+              · have h3 : ¬ (pos ≤ idx ∧ idx < pos + (c + c₂)) := by omega
                 have hadd : pos + (c + c₂) = pos + c + c₂ := by omega
-                simp only [h2, h12, ↓reduceIte]
+                simp only [h2, h3, ↓reduceIte]
                 rw [hadd]
-        · have hbeq : (b == nextHid) = false := beq_false_of_ne heq
-          simp only [hbeq]
-          have hnot_eq : (!b) = nextHid := by cases b <;> cases nextHid <;> simp at heq ⊢
+        · have hne_b : (b == nextHid) = false := beq_false_of_ne heq
+          have hnot_b : (!b) = nextHid := by cases b <;> cases nextHid <;> simp at heq ⊢
+          simp only [hne_b, Bool.false_eq_true, ↓reduceIte]
           refine ⟨b, c :: c₂ :: cs, rfl, by simp, ?_, ?_, ?_⟩
           · intro x hx
             simp only [List.mem_cons] at hx
@@ -143,1945 +161,1979 @@ theorem coalesceSegments_spec (segs : List (Bool × Nat)) (hne : segs ≠ [])
           · intro pos idx
             have hk_tl := hkind (pos + c) idx
             dsimp [expandRuns, segKindAt] at hk_tl ⊢
-            rw [hnot_eq]
-            split
-            · rfl
-            · exact hk_tl
+            by_cases h1 : pos ≤ idx ∧ idx < pos + c
+            · simp [h1]
+            · simp only [h1, ↓reduceIte, hnot_b]
+              exact hk_tl
 
-/-- Partition a single input revealed run `[pos, pos + entries.length)` into unit segments
-    in `O(entries.length)` time (never called on hidden runs!). -/
-def sliceRevealedRun {DigestRef : Type} (keepIdx : Nat → Bool) (pos : Nat) :
+/-- Partition a revealed run `[pos, pos + entries.length)` into unit segments and kept entries. -/
+def partitionRevealedRun {DigestRef : Type} (keep : Nat → Bool) (pos : Nat) :
     List DigestRef → List (Bool × Nat) × List DigestRef
   | [] => ([], [])
   | r :: rs =>
-    let (tailSegs, tailKept) := sliceRevealedRun keepIdx (pos + 1) rs
-    if keepIdx pos then
-      ((false, 1) :: tailSegs, r :: tailKept)
-    else
-      ((true, 1) :: tailSegs, tailKept)
+    let (segs, kept) := partitionRevealedRun keep (pos + 1) rs
+    if keep pos then ((false, 1) :: segs, r :: kept)
+    else ((true, 1) :: segs, kept)
 
-/-- Walk input runs left-to-right in `O(|entries| + |inRuns|)` time:
-    hidden runs are forwarded verbatim as `(true, c)` in `O(1)`! -/
-def sliceRunsRaw {DigestRef : Type} (keepIdx : Nat → Bool) (pos : Nat) :
+theorem partitionRevealedRun_spec {DigestRef : Type} (keep : Nat → Bool) (pos : Nat)
+    (entries : List DigestRef) :
+    let res := partitionRevealedRun keep pos entries
+    segTotal res.1 = entries.length ∧
+    (∀ s ∈ res.1, 1 ≤ s.2) ∧
+    (∀ i, i < entries.length → segKindAt pos (pos + i) res.1 = some (!keep (pos + i))) ∧
+    res.2 = ((unitBlocks pos entries).filter (fun p => keep p.1.p)).map Prod.snd := by
+  induction entries generalizing pos with
+  | nil => simp [partitionRevealedRun, segTotal, unitBlocks]
+  | cons r rs ih =>
+    rcases ih (pos + 1) with ⟨htot, hpos, hkind, hkept⟩
+    dsimp [partitionRevealedRun]
+    cases hk : keep pos with
+    | false =>
+      simp only [hk, Bool.false_eq_true, ↓reduceIte, segTotal, unitBlocks,
+        List.filter_cons, List.map_cons, List.length_cons]
+      refine ⟨by omega, ?_, ?_, hkept⟩
+      · intro s hs
+        simp only [List.mem_cons] at hs
+        rcases hs with rfl | hm
+        · exact Nat.le_refl 1
+        · exact hpos s hm
+      · intro i hi
+        cases i with
+        | zero => simp [segKindAt, hk]
+        | succ j =>
+          have hnot : ¬ (pos ≤ pos + (j + 1) ∧ pos + (j + 1) < pos + 1) := by omega
+          simp only [segKindAt, hnot, ↓reduceIte]
+          have hadd : pos + (j + 1) = (pos + 1) + j := by omega
+          rw [hadd]; exact hkind j (by omega)
+    | true =>
+      simp only [hk, ↓reduceIte, segTotal, unitBlocks,
+        List.filter_cons, List.map_cons, List.length_cons]
+      refine ⟨by omega, ?_, ?_, congrArg (r :: ·) hkept⟩
+      · intro s hs
+        simp only [List.mem_cons] at hs
+        rcases hs with rfl | hm
+        · exact Nat.le_refl 1
+        · exact hpos s hm
+      · intro i hi
+        cases i with
+        | zero => simp [segKindAt, hk]
+        | succ j =>
+          have hnot : ¬ (pos ≤ pos + (j + 1) ∧ pos + (j + 1) < pos + 1) := by omega
+          simp only [segKindAt, hnot, ↓reduceIte]
+          have hadd : pos + (j + 1) = (pos + 1) + j := by omega
+          rw [hadd]; exact hkind j (by omega)
+
+/-- Walk input runs in `[0, n)` in `O(|entries| + |runs|)` (never expanding hidden runs!). -/
+def partitionInputRuns {DigestRef : Type} (keep : Nat → Bool) (pos : Nat) :
     List (Bool × Nat) → List DigestRef → Option (List (Bool × Nat) × List DigestRef)
-  | [], _ => some ([], [])
+  | [], [] => some ([], [])
+  | [], _ :: _ => none
   | (true, c) :: rest, entries =>
-    match sliceRunsRaw keepIdx (pos + c) rest entries with
+    match partitionInputRuns keep (pos + c) rest entries with
     | none => none
-    | some (tailSegs, tailKept) => some ((true, c) :: tailSegs, tailKept)
+    | some (segs, kept) => some ((true, c) :: segs, kept)
   | (false, c) :: rest, entries =>
     if entries.length < c then none
     else
-      let (curSegs, curKept) := sliceRevealedRun keepIdx pos (entries.take c)
-      match sliceRunsRaw keepIdx (pos + c) rest (entries.drop c) with
+      let (curSegs, curKept) := partitionRevealedRun keep pos (entries.take c)
+      match partitionInputRuns keep (pos + c) rest (entries.drop c) with
       | none => none
-      | some (tailSegs, tailKept) => some (curSegs ++ tailSegs, curKept ++ tailKept)
+      | some (segs, kept) => some (curSegs ++ segs, curKept ++ kept)
 
-/-- Collect all `(Peak, Seed)` pairs covering revealed leaves of an input proof. -/
-def collectProofSeeds {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
-    (height start : Nat) (wideRoot : Option Seed) (pos : Nat) :
-    List (Bool × Nat) → List Seed → List (Peak × Seed)
-  | [], _ => []
-  | (true, c) :: rest, seeds =>
-    collectProofSeeds ggmLeft ggmRight height start wideRoot (pos + c) rest seeds
-  | (false, c) :: rest, seeds =>
-    let bs := cover pos c
-    match obtainBlockSeeds ggmLeft ggmRight height start wideRoot bs seeds with
-    | none => []
-    | some (bSeeds, remSeeds) =>
-      bs.zip bSeeds ++
-        collectProofSeeds ggmLeft ggmRight height start wideRoot (pos + c) rest remSeeds
+/-- Lookup a recorded subtree hash in `recorded`. -/
+def lookupRecorded {Hash : Type} (recorded : List (Peak × Hash)) (target : Peak) : Option Hash :=
+  (recorded.find? (fun bh => bh.1 == target)).map Prod.snd
 
-/-- Look up the seed for sub-block `target` from a covering `(anc, sAnc)` pair. -/
-def deriveSeedFromCover {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
-    (coverSeeds : List (Peak × Seed)) (target : Peak) : Option Seed :=
-  match coverSeeds.find? (fun bs =>
-      decide (bs.1.p ≤ target.p ∧ target.endExcl ≤ bs.1.endExcl)) with
-  | none => none
-  | some (anc, sAnc) =>
-    some (deriveSubseed ggmLeft ggmRight anc.h anc.p sAnc target.h target.p)
-
-/-- Look up the recorded hash of block `b` in the Step 1 replay table. -/
-def lookupRecordedHash {Hash : Type} (recorded : List (Peak × Hash)) (b : Peak) : Option Hash :=
-  match recorded.find? (fun bh => bh.1 == b) with
-  | none => none
-  | some (_, x) => some x
-
-/-- Collect hashes for all hidden runs and (when `emitSeeds = true`) seeds for all
-    revealed runs of the sliced proof (§8.1 Steps 3 & 4). -/
-def buildSlicedRuns {Hash Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+/-- Build hidden hashes and (when `redact = true`) revealed seeds for the output runs. -/
+def emitOutputRuns {Seed Hash : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
     (recorded : List (Peak × Hash))
     (coverSeeds : List (Peak × Seed))
-    (emitSeeds : Bool)
+    (redact : Bool)
     (pos : Nat) :
-    List (Bool × Nat) → Option (List Hash × List Seed × List Peak)
-  | [] => some ([], [], [])
+    List (Bool × Nat) → Option (List Hash × List Seed)
+  | [] => some ([], [])
   | (true, c) :: rest =>
     let bs := cover pos c
-    match bs.mapM (lookupRecordedHash recorded),
-          buildSlicedRuns ggmLeft ggmRight recorded coverSeeds emitSeeds (pos + c) rest with
-    | some curHashes, some (tailH, tailS, tailB) =>
-      some (curHashes ++ tailH, tailS, tailB)
+    match mapOption (lookupRecorded recorded) bs,
+          emitOutputRuns ggmLeft ggmRight recorded coverSeeds redact (pos + c) rest with
+    | some hs, some (tailH, tailS) => some (hs ++ tailH, tailS)
     | _, _ => none
   | (false, c) :: rest =>
     let bs := cover pos c
-    let curSeedsOpt : Option (List Seed) :=
-      if emitSeeds then bs.mapM (deriveSeedFromCover ggmLeft ggmRight coverSeeds)
-      else some []
-    match curSeedsOpt,
-          buildSlicedRuns ggmLeft ggmRight recorded coverSeeds emitSeeds (pos + c) rest with
-    | some curSeeds, some (tailH, tailS, tailB) =>
-      some (tailH, curSeeds ++ tailS, bs ++ tailB)
-    | _, _ => none
+    match emitOutputRuns ggmLeft ggmRight recorded coverSeeds redact (pos + c) rest with
+    | none => none
+    | some (tailH, tailS) =>
+      if redact then
+        match mapOption (deriveFromCover ggmLeft ggmRight coverSeeds) bs with
+        | some ss => some (tailH, ss ++ tailS)
+        | none => none
+      else
+        some (tailH, tailS)
 
-/-- Executable §8.1 Run-Interval Slicing of a verified `PeakProof` to the subset of revealed
-    indices satisfying `keepIdx : Nat → Bool`, with redaction mode `redact : Bool`.
-    Runs in `O(|entries| + |hashes| + height)` — never expanding hidden runs! -/
+/-- Run-interval §8.1 slicing & redaction of a `PeakProof` in `O(|entries| + |hashes| + height)`. -/
 def sliceProof {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
     (resolve : DigestRef → Digest)
-    (keepIdx : Nat → Bool)
+    (keep : Nat → Bool)
     (redact : Bool) :
-    Option (PeakProof PubKey SeqId Seed Hash DigestRef Sig × List Peak) :=
-  let optWide : Option (Option Seed × List Seed) :=
-    if proof.wideSeeds then
-      match proof.seeds with
-      | [sRoot] => some (some sRoot, [])
-      | _ => none
+    Option (PeakProof PubKey SeqId Seed Hash DigestRef Sig × List (Nat × DigestRef × Seed)) :=
+  if !headerChecksOk ops proof then none
+  else
+    let n := 2 ^ proof.height - proof.unwritten
+    let canPreserve := match proof.seedMode with
+      | .prefix => true
+      | .looseStep => n == 1
+      | .revealed => false
+    if !redact && !canPreserve then none
     else
-      some (none, proof.seeds)
-  match optWide with
-  | none => none
-  | some (wideRoot, initSeeds) =>
-    let inRuns := expandRuns proof.firstHidden proof.runLengths
-    match parseRuns ops resolve proof.height proof.start wideRoot
-        proof.start inRuns initSeeds proof.hashes proof.entries with
-    | none => none
-    | some parsed =>
-      let (_, recorded) := feedBlocksTracked ops.hashNode [] [] parsed.blocks
-      match sliceRunsRaw keepIdx proof.start inRuns proof.entries with
+      match wideCoverForProof proof with
       | none => none
-      | some (rawSegs, entries') =>
-        if entries'.isEmpty then none
-        else
-          match coalesceSegments rawSegs with
-          | none => none
-          | some (firstHidden', runLengths') =>
-            let outRuns := expandRuns firstHidden' runLengths'
-            let wideSeeds' := !redact && proof.wideSeeds
-            let coverSeeds :=
-              match wideRoot with
-              | some sRoot => [(⟨proof.height, proof.start⟩, sRoot)]
-              | none =>
-                collectProofSeeds ops.ggmLeft ops.ggmRight
-                  proof.height proof.start none proof.start inRuns initSeeds
-            match buildSlicedRuns ops.ggmLeft ops.ggmRight recorded coverSeeds
-                (!wideSeeds') proof.start outRuns with
+      | some (wideCover, initSeeds) =>
+        let runs := expandRuns proof.firstHidden proof.runLengths
+        match parseRuns ops resolve wideCover 0 runs initSeeds proof.hashes proof.entries with
+        | none => none
+        | some parsed =>
+          if !parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty then
+            none
+          else
+            let allBlocks := parsed.blocks ++ unwrittenBlocks ops n proof.unwritten
+            let (_, recorded) := feedBlocksTracked ops.hashNode [] [] allBlocks
+            match partitionInputRuns keep 0 runs proof.entries with
             | none => none
-            | some (hashes', subSeeds, revealedBlocks) =>
-              let seeds' := if wideSeeds' then proof.seeds else subSeeds
-              some ({
-                author      := proof.author
-                seqId       := proof.seqId
-                height      := proof.height
-                start       := proof.start
-                firstHidden := firstHidden'
-                runLengths  := runLengths'
-                wideSeeds   := wideSeeds'
-                seeds       := seeds'
-                hashes      := hashes'
-                entries     := entries'
-                signature   := proof.signature
-              }, revealedBlocks)
+            | some (segs0, outEntries) =>
+              if outEntries.isEmpty then none
+              else
+                let segs := if redact && proof.unwritten > 0 then segs0 ++ [(true, proof.unwritten)] else segs0
+                match coalesceSegments segs with
+                | none => none
+                | some (outFirstHid, outRunLengths) =>
+                  let outRuns := expandRuns outFirstHid outRunLengths
+                  match emitOutputRuns ops.ggmLeft ops.ggmRight recorded parsed.revealedCover redact 0 outRuns with
+                  | none => none
+                  | some (outHashes, derivedSeeds) =>
+                    let outSeedMode := if redact then SeedMode.revealed else SeedMode.prefix
+                    let outUnwritten := if redact then 0 else proof.unwritten
+                    let outSeeds := if redact then derivedSeeds else proof.seeds
+                    let sliced : PeakProof PubKey SeqId Seed Hash DigestRef Sig := {
+                      author      := proof.author
+                      seqId       := proof.seqId
+                      height      := proof.height
+                      unwritten   := outUnwritten
+                      firstHidden := outFirstHid
+                      runLengths  := outRunLengths
+                      seedMode    := outSeedMode
+                      seeds       := outSeeds
+                      hashes      := outHashes
+                      entries     := outEntries
+                      signature   := proof.signature
+                    }
+                    some (sliced, parsed.revealed.filter (fun t => keep t.1))
 
-/-- **Redacting Slice Disables `wide_seeds` (§4.2, §8.1 Step 4):**
-    Whenever `sliceProof` runs with `redact = true`, the resulting proof always has
-    `wideSeeds = false` (erasing any peak-wide root seed). -/
-theorem sliceProof_redact_wideSeeds_false
-    {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+/-! ### Basic Mode & Redaction Properties -/
+
+theorem sliceProof_header_eq {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (proof out : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (resolve : DigestRef → Digest) (keepIdx : Nat → Bool)
-    (revBlocks : List Peak)
-    (hs : sliceProof ops proof resolve keepIdx true = some (out, revBlocks)) :
-    out.wideSeeds = false := by
-  unfold sliceProof at hs
-  cases hopt : (if proof.wideSeeds then
-      match proof.seeds with
-      | [sRoot] => some (some sRoot, ([] : List Seed))
-      | _ => none
-    else some (none, proof.seeds)) with
-  | none => simp [hopt] at hs
-  | some wp =>
-    simp only [hopt] at hs
-    cases hp : parseRuns ops resolve proof.height proof.start wp.1 proof.start
-        (expandRuns proof.firstHidden proof.runLengths) wp.2 proof.hashes proof.entries with
-    | none => simp [hp] at hs
-    | some parsed =>
-      simp only [hp] at hs
-      cases hraw : sliceRunsRaw keepIdx proof.start (expandRuns proof.firstHidden proof.runLengths)
-          proof.entries with
-      | none => simp [hraw] at hs
-      | some rp =>
-        simp only [hraw] at hs
-        split at hs; · cases hs
-        split at hs; · cases hs
-        split at hs; · cases hs
-        simp only [Bool.not_true, Bool.false_and] at hs
-        injection hs with hpair
-        rcases Prod.mk.inj hpair with ⟨hout, _⟩
-        rw [← hout]
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (resolve : DigestRef → Digest) (keep : Nat → Bool) (redact : Bool)
+    (out : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (rev : List (Nat × DigestRef × Seed))
+    (h : sliceProof ops proof resolve keep redact = some (out, rev)) :
+    out.author = proof.author ∧ out.seqId = proof.seqId ∧
+    out.height = proof.height ∧ out.signature = proof.signature ∧
+    (redact = false → out.seedMode = .prefix ∧ out.unwritten = proof.unwritten ∧ out.seeds = proof.seeds) := by
+  unfold sliceProof at h
+  by_cases h1 : (!headerChecksOk ops proof) = true
+  · simp only [h1, ↓reduceIte] at h; cases h
+  · simp only [h1, Bool.false_eq_true, ↓reduceIte] at h
+    by_cases h2 : (!redact && !(match proof.seedMode with
+        | .prefix => true | .looseStep => 2 ^ proof.height - proof.unwritten == 1 | .revealed => false)) = true
+    · simp only [h2, ↓reduceIte] at h; cases h
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte] at h
+      cases h3 : wideCoverForProof proof with
+      | none => rw [h3] at h; cases h
+      | some wcP =>
+        rw [h3] at h; dsimp only at h
+        cases h4 : parseRuns ops resolve wcP.1 0 (expandRuns proof.firstHidden proof.runLengths) wcP.2 proof.hashes proof.entries with
+        | none => rw [h4] at h; cases h
+        | some parsed =>
+          rw [h4] at h; dsimp only at h
+          by_cases h5 : (!parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty) = true
+          · simp only [h5, ↓reduceIte] at h; cases h
+          · simp only [h5, Bool.false_eq_true, ↓reduceIte] at h
+            cases h6 : partitionInputRuns keep 0 (expandRuns proof.firstHidden proof.runLengths) proof.entries with
+            | none => rw [h6] at h; cases h
+            | some pt =>
+              rw [h6] at h; dsimp only at h
+              by_cases h7 : pt.2.isEmpty = true
+              · simp only [h7, ↓reduceIte] at h; cases h
+              · simp only [h7, Bool.false_eq_true, ↓reduceIte] at h
+                cases h8 : coalesceSegments (if redact && proof.unwritten > 0 then pt.1 ++ [(true, proof.unwritten)] else pt.1) with
+                | none => rw [h8] at h; cases h
+                | some cs =>
+                  rw [h8] at h; dsimp only at h
+                  cases h9 : emitOutputRuns ops.ggmLeft ops.ggmRight
+                      (feedBlocksTracked ops.hashNode [] [] (parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten)).2
+                      parsed.revealedCover redact 0 (expandRuns cs.1 cs.2) with
+                  | none => rw [h9] at h; cases h
+                  | some em =>
+                    rw [h9] at h; dsimp only at h
+                    injection h with hp
+                    injection hp with heq _
+                    rw [← heq]
+                    exact ⟨rfl, rfl, rfl, rfl, fun hrf => by simp [hrf]⟩
 
-/-! ### Step 3 Hash Lookup Totality & Step 4 Seed-Cover Totality (§8.1) -/
+theorem sliceProof_redact_mode {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (resolve : DigestRef → Digest) (keep : Nat → Bool)
+    (out : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (rev : List (Nat × DigestRef × Seed))
+    (h : sliceProof ops proof resolve keep true = some (out, rev)) :
+    out.seedMode = .revealed ∧ out.unwritten = 0 := by
+  unfold sliceProof at h
+  simp only [Bool.not_true, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  split at h; · cases h
+  simp only [Option.some.injEq, Prod.mk.injEq] at h
+  rcases h with ⟨rfl, _⟩
+  exact ⟨rfl, rfl⟩
 
-/-- **Step 3 Slicing Lookup Guarantee (§8.1 Step 3, including Nested Slicing):**
-    For *any* aligned tiling `bs` of peak `(H_m, P_m)` and *any* new hidden run `[xNew, xNew + cNew)`
-    inside `(H_m, P_m)` such that every input block overlapping `[xNew, xNew + cNew)` lies wholly
-    inside `[xNew, xNew + cNew)`, EVERY block `target ∈ cover xNew cNew` is guaranteed to be
-    recorded in `(feedBlocksTracked hashNode [] [] bs).2`, so `lookupRecordedHash` always succeeds! -/
-theorem step3_lookup_always_succeeds {Hash : Type}
-    (hashNode : Hash → Hash → Hash)
-    (H_m P_m : Nat) (hP : 2 ^ H_m ∣ P_m)
-    (bs : List (Peak × Hash))
-    (ht : ValidTiling P_m (2 ^ H_m) (bs.map Prod.fst))
-    (xNew cNew : Nat)
-    (h_in_pk : P_m ≤ xNew ∧ xNew + cNew ≤ P_m + 2 ^ H_m)
-    (h_hidden_contained : ∀ bh ∈ bs,
-      bh.1.p < xNew + cNew → xNew < bh.1.endExcl →
-        xNew ≤ bh.1.p ∧ bh.1.endExcl ≤ xNew + cNew)
-    (target : Peak) (htarget : target ∈ cover xNew cNew) :
-    ∃ x, lookupRecordedHash (feedBlocksTracked hashNode [] [] bs).2 target = some x := by
-  rcases validTiling_exists_evalTree H_m P_m hP bs ht with ⟨t, ht_eq⟩
-  rcases (cover_validTiling xNew cNew).mem_bounds htarget with ⟨hal_t, hlo_t, hhi_t⟩
-  have hsub_pk : Peak.SubsetOf target ⟨H_m, P_m⟩ := by
-    dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hhi_t ⊢
-    omega
-  have hno_sup : ∀ bh ∈ t.blocks, Peak.SubsetOf target bh.1 → bh.1.h ≤ target.h := by
-    intro bh hbh hsub_bh
-    rw [ht_eq] at hbh
-    have ht_pos : 0 < target.size := target.size_pos
-    have hbh_mem_fst : bh.1 ∈ bs.map Prod.fst := List.mem_map_of_mem (f := Prod.fst) hbh
-    rcases ht.mem_bounds hbh_mem_fst with ⟨hal_bh, _, _⟩
-    dsimp [Peak.SubsetOf] at hsub_bh
-    have hov₁ : bh.1.p < xNew + cNew := by
-      dsimp [Peak.endExcl] at hhi_t; omega
-    have hov₂ : xNew < bh.1.endExcl := by
-      dsimp [Peak.SubsetOf, Peak.endExcl] at hsub_bh ⊢; omega
-    rcases h_hidden_contained bh hbh hov₁ hov₂ with ⟨hbh_lo, hbh_hi⟩
-    exact cover_block_maximal xNew cNew htarget bh.1 hal_bh hbh_lo hbh_hi hsub_bh
-  rcases slicing_records_maximal_subblock hashNode t hP [] []
-    (by intro _ hm; cases hm) target hal_t hsub_pk hno_sup with ⟨xSub, hrec_mem, _⟩
-  rw [ht_eq] at hrec_mem
-  unfold lookupRecordedHash
-  cases hfind : (feedBlocksTracked hashNode [] [] bs).2.find? (fun bh => bh.1 == target) with
-  | some pair => exact ⟨pair.2, rfl⟩
+theorem sliceProof_preserves_redacted {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (resolve : DigestRef → Digest) (keep : Nat → Bool) (redact : Bool)
+    (out : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (rev : List (Nat × DigestRef × Seed))
+    (hred : proof.seedMode = .revealed)
+    (h : sliceProof ops proof resolve keep redact = some (out, rev)) :
+    out.seedMode = .revealed := by
+  cases redact with
+  | true => exact (sliceProof_redact_mode ops proof resolve keep out rev h).1
+  | false =>
+    unfold sliceProof at h
+    split at h; · cases h
+    simp [hred] at h
+
+/-! ### Core Geometry & Proof Lemmas -/
+
+private theorem lookupRecorded_some_of_mem {Hash : Type}
+    (recorded : List (Peak × Hash)) (target : Peak) (x : Hash)
+    (hmem : (target, x) ∈ recorded) :
+    ∃ x', lookupRecorded recorded target = some x' ∧ (target, x') ∈ recorded := by
+  unfold lookupRecorded
+  have hex : ∃ bh ∈ recorded, (bh.1 == target) = true :=
+    ⟨(target, x), hmem, beq_self_eq_true target⟩
+  cases hfind : recorded.find? (fun bh => bh.1 == target) with
   | none =>
-    have hnone := List.find?_eq_none.mp hfind (target, xSub) hrec_mem
-    simp at hnone
+    rcases hex with ⟨bh, hm, hp⟩
+    exact absurd (List.find?_eq_none.mp hfind bh hm) (by simp [hp])
+  | some bh =>
+    have hbm := List.mem_of_find?_eq_some hfind
+    have hbeq : bh.1 = target := beq_iff_eq.mp (List.find?_some (p := fun bh : Peak × Hash => bh.1 == target) hfind)
+    refine ⟨bh.2, rfl, ?_⟩
+    rcases bh with ⟨b₁, x₁⟩; dsimp at hbeq; subst hbeq; exact hbm
 
-/-- **Step 4 Nested Seed-Cover Totality (§8.1 Step 4):**
-    Whenever a new revealed run `[xNew, xNew + cNew)` lies inside an input revealed run
-    `[xIn, xIn + cIn)` whose cover blocks are present in `coverSeeds`, EVERY block
-    `target ∈ cover xNew cNew` has a covering ancestor in `coverSeeds`, so
-    `deriveSeedFromCover` always succeeds! -/
-theorem deriveSeedFromCover_always_succeeds {Seed : Type}
-    (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
-    (coverSeeds : List (Peak × Seed))
-    (xIn cIn xNew cNew : Nat)
-    (hlo : xIn ≤ xNew) (hhi : xNew + cNew ≤ xIn + cIn)
-    (hcover_in : ∀ b ∈ cover xIn cIn, ∃ s, (b, s) ∈ coverSeeds)
-    (target : Peak) (htarget : target ∈ cover xNew cNew) :
-    ∃ s, deriveSeedFromCover ggmLeft ggmRight coverSeeds target = some s := by
-  rcases cover_nested_subblock xIn cIn xNew cNew hlo hhi htarget with ⟨anc, hanc_mem, _, hsub⟩
-  rcases hcover_in anc hanc_mem with ⟨sAnc, hsAnc_mem⟩
-  unfold deriveSeedFromCover
-  cases hfind : coverSeeds.find? (fun bs =>
-      decide (bs.1.p ≤ target.p ∧ target.endExcl ≤ bs.1.endExcl)) with
-  | some pair => exact ⟨_, rfl⟩
-  | none =>
-    have hnone := List.find?_eq_none.mp hfind (anc, sAnc) hsAnc_mem
-    dsimp [Peak.SubsetOf] at hsub
-    simp [hsub.1, hsub.2] at hnone
-
-/-! ### End-to-End Slicing Completeness Theorem (§8.1) -/
-
-private theorem pairwise_filter_split {α : Type} (key : α → Nat) (mid : Nat)
-    (p q : α → Bool) (xs : List α)
-    (hpw : xs.Pairwise (fun a b => key a < key b))
-    (hp : ∀ x ∈ xs, p x = true → key x < mid)
-    (hq : ∀ x ∈ xs, q x = true → mid ≤ key x) :
-    xs.filter (fun x => p x || q x) = xs.filter p ++ xs.filter q := by
+private theorem mapOption_some_of_forall {α β : Type} (f : α → Option β) (xs : List α)
+    (h : ∀ x ∈ xs, ∃ y, f x = some y) :
+    ∃ ys, mapOption f xs = some ys := by
   induction xs with
-  | nil => rfl
-  | cons a as ih =>
-    rw [List.pairwise_cons] at hpw
-    rcases hpw with ⟨hlt_all, hpw_as⟩
-    have ih_eq := ih hpw_as
-      (fun x hx => hp x (List.mem_cons_of_mem _ hx))
-      (fun x hx => hq x (List.mem_cons_of_mem _ hx))
-    simp only [List.filter_cons]
-    cases hpa : p a with
-    | true =>
-      have hqa : q a = false := by
-        cases hq_val : q a with
-        | false => rfl
-        | true =>
-          have h1 := hp a (List.mem_cons_self ..) hpa
-          have h2 := hq a (List.mem_cons_self ..) hq_val
-          omega
-      simp [hqa, ih_eq]
-    | false =>
-      cases hqa : q a with
-      | false => simp [ih_eq]
-      | true =>
-        have ha_ge : mid ≤ key a := hq a (List.mem_cons_self ..) hqa
-        have hfp_nil : as.filter p = [] := by
-          apply List.filter_eq_nil_iff.mpr
-          intro x hx hpx
-          have hlt := hlt_all x hx
-          have hx_lt := hp x (List.mem_cons_of_mem _ hx) hpx
-          omega
-        simp [hfp_nil, ih_eq]
+  | nil => exact ⟨[], rfl⟩
+  | cons x rest ih =>
+    rcases h x (List.mem_cons_self ..) with ⟨y, hfy⟩
+    rcases ih (fun z hz => h z (List.mem_cons_of_mem _ hz)) with ⟨ys, hys⟩
+    exact ⟨y :: ys, by simp [mapOption, hfy, hys]⟩
 
-private theorem pairwise_exact_range {α : Type} (key : α → Nat) (x c : Nat) (xs : List α)
-    (hpw : xs.Pairwise (fun a b => key a < key b))
-    (hbnd : ∀ a ∈ xs, x ≤ key a ∧ key a < x + c)
-    (hcov : ∀ i, i < c → ∃ a ∈ xs, key a = x + i) :
-    xs.map key = (List.range c).map (fun i => x + i) := by
-  induction c generalizing x xs with
-  | zero =>
-    cases xs with
-    | nil => rfl
-    | cons a _ => have := hbnd a (List.mem_cons_self ..); omega
-  | succ c' ih =>
-    cases xs with
-    | nil =>
-      rcases hcov 0 (by omega) with ⟨_, hm, _⟩; cases hm
-    | cons a as =>
-      rw [List.pairwise_cons] at hpw
-      rcases hpw with ⟨hlt_all, hpw_as⟩
-      have ha_bnd := hbnd a (List.mem_cons_self ..)
-      have ha_eq : key a = x := by
-        rcases hcov 0 (by omega) with ⟨b, hb, hkb⟩
-        simp only [List.mem_cons] at hb
-        rcases hb with rfl | hb_as
-        · omega
-        · have := hlt_all b hb_as; omega
-      have hrange : (List.range (c' + 1)).map (fun i => x + i) =
-          x :: (List.range c').map (fun i => (x + 1) + i) := by
-        rw [List.range_succ_eq_map, List.map_cons, List.map_map]
-        simp only [Nat.add_zero, List.cons.injEq, true_and]
-        apply List.map_congr_left
-        intro i _; dsimp [Function.comp]; omega
-      rw [List.map_cons, ha_eq, hrange]
-      congr 1
-      apply ih (x + 1) as hpw_as
-      · intro b hb
-        have hlt := hlt_all b hb
-        have hbb := hbnd b (List.mem_cons_of_mem _ hb)
-        omega
-      · intro i hi
-        rcases hcov (i + 1) (by omega) with ⟨b, hb, hkb⟩
-        simp only [List.mem_cons] at hb
-        rcases hb with rfl | hb_as
-        · omega
-        · exact ⟨b, hb_as, by omega⟩
-
-theorem parseRuns_revealed_pairwise
+/-- Helper: `parseRuns` revealed indices are strictly increasing, bounded in `[pos, pos + total)`,
+    and every `(anc, sAnc) ∈ parsed.revealedCover` generates the exact leaf salts in `parsed.revealed`. -/
+theorem parseRuns_revealed_spec
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (resolve : DigestRef → Digest) (height start : Nat) (wideRoot : Option Seed)
+    (resolve : DigestRef → Digest)
+    (wideCover : Option (List (Peak × Seed)))
     (pos : Nat) (runs : List (Bool × Nat))
     (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
     (parsed : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve height start wideRoot pos runs seeds hashes entries = some parsed) :
-    parsed.revealed.Pairwise (fun a b => a.1 < b.1) ∧
-    (∀ tr ∈ parsed.revealed, pos ≤ tr.1 ∧ tr.1 < pos + runs.foldr (fun rc acc => rc.2 + acc) 0) := by
+    (hp : parseRuns ops resolve wideCover pos runs seeds hashes entries = some parsed) :
+    (∀ t ∈ parsed.revealed, pos ≤ t.1 ∧ t.1 < pos + runs.foldr (fun rc acc => rc.2 + acc) 0) ∧
+    (parsed.revealed.Pairwise (fun a b => a.1 < b.1)) ∧
+    (∀ anc sAnc, (anc, sAnc) ∈ parsed.revealedCover →
+      anc.Aligned ∧
+      ∀ idx, anc.ContainsIndex idx →
+        ∃ r, (idx, r, deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc 0 idx) ∈ parsed.revealed) := by
   induction runs generalizing pos seeds hashes entries parsed with
   | nil =>
-    dsimp [parseRuns] at hp; injection hp with hres; subst hres
-    exact ⟨List.Pairwise.nil, by intro _ h; cases h⟩
-  | cons hd rest ih =>
+    dsimp [parseRuns] at hp; injection hp with hp; subst hp
+    exact ⟨(by intro _ hm; cases hm), List.Pairwise.nil, (by intro _ _ hm; cases hm)⟩
+  | cons hd tl ih =>
     rcases hd with ⟨isHid, c⟩
-    cases isHid with
-    | true =>
-      dsimp [parseRuns] at hp; split at hp; · cases hp
-      cases hrec : parseRuns ops resolve height start wideRoot (pos + c) rest seeds
-          (hashes.drop (cover pos c).length) entries with
-      | none => simp [hrec] at hp
-      | some tail =>
-        simp only [hrec] at hp; injection hp with hres; subst hres
-        rcases ih (pos + c) seeds (hashes.drop (cover pos c).length) entries tail hrec with ⟨hpw, hbnd⟩
-        refine ⟨hpw, fun tr htr => ?_⟩
-        have := hbnd tr htr; dsimp; omega
-    | false =>
-      dsimp [parseRuns] at hp
-      cases hopt : obtainBlockSeeds ops.ggmLeft ops.ggmRight height start wideRoot (cover pos c) seeds with
-      | none => simp [hopt] at hp
-      | some sp =>
-        rcases sp with ⟨bSeeds, remSeeds⟩
-        simp only [hopt] at hp
-        have hbSeeds_len := obtainBlockSeeds_length _ _ _ _ _ _ _ _ _ hopt
-        split at hp; · cases hp
-        next hent_ok =>
-        cases hrec : parseRuns ops resolve height start wideRoot (pos + c) rest remSeeds hashes
-            (entries.drop c) with
-        | none => simp [hrec] at hp
-        | some tail =>
-          simp only [hrec] at hp; injection hp with hres; subst hres
-          rcases ih (pos + c) remSeeds hashes (entries.drop c) tail hrec with ⟨hpw_t, hbnd_t⟩
-          let pairs := (entries.take c).zip (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds))
-          have hcur_len : (entries.take c).length = c := by rw [List.length_take]; omega
-          have hsalts_len := expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c
-            (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len
-          have hpairs_len : pairs.length = c := by dsimp [pairs]; simp [hcur_len, hsalts_len]
-          have hunit_pw : ∀ (q : Nat) (ps : List (DigestRef × Seed)),
-              ((unitBlocks q ps).map (fun x => (x.1.p, x.2.1, x.2.2))).Pairwise (fun a b => a.1 < b.1) ∧
-              ∀ tr ∈ (unitBlocks q ps).map (fun x => (x.1.p, x.2.1, x.2.2)), q ≤ tr.1 ∧ tr.1 < q + ps.length := by
-            intro q ps
-            induction ps generalizing q with
-            | nil => exact ⟨List.Pairwise.nil, by intro _ h; cases h⟩
-            | cons p' ps' ihp =>
-              rcases ihp (q + 1) with ⟨hpw', hbnd'⟩
-              simp only [unitBlocks, List.map_cons, List.pairwise_cons, List.length_cons]
-              refine ⟨⟨fun tr htr => ?_, hpw'⟩, fun tr htr => ?_⟩
-              · have := hbnd' tr htr; omega
-              · simp only [List.mem_cons] at htr
-                rcases htr with rfl | ht
-                · dsimp; omega
-                · have := hbnd' tr ht; omega
-          rcases hunit_pw pos pairs with ⟨hpw_c, hbnd_c⟩
-          refine ⟨?_, ?_⟩
-          · rw [List.pairwise_append]
-            refine ⟨hpw_c, hpw_t, fun a ha b hb => ?_⟩
-            have ha_b := hbnd_c a ha
-            have hb_b := hbnd_t b hb
-            omega
-          · intro tr htr
-            rw [List.mem_append] at htr
-            rcases htr with h1 | h2
-            · have := hbnd_c tr h1; dsimp; omega
-            · have := hbnd_t tr h2; dsimp; omega
-
-private theorem unitBlocks_length {α : Type} (q : Nat) (xs : List α) :
-    (unitBlocks q xs).length = xs.length := by
-  induction xs generalizing q with
-  | nil => rfl
-  | cons _ _ ih => simp [unitBlocks, ih]
-
-private theorem unitBlocks_getElem {α : Type} (q : Nat) (xs : List α) (k : Nat)
-    (hk : k < xs.length) :
-    (unitBlocks q xs)[k]'(by rw [unitBlocks_length]; exact hk) = (⟨0, q + k⟩, xs[k]) := by
-  induction xs generalizing q k with
-  | nil => cases hk
-  | cons x xs' ih =>
-    cases k with
-    | zero => simp [unitBlocks]
-    | succ j =>
-      simp only [unitBlocks, List.getElem_cons_succ]
-      rw [ih (q + 1) j (by simp at hk; omega)]
-      simp [Nat.add_assoc, Nat.add_comm 1 j]
-
-private theorem sliceRevealedRun_props {DigestRef : Type} (keepIdx : Nat → Bool) (pos : Nat)
-    (xs : List DigestRef) :
-    segTotal (sliceRevealedRun keepIdx pos xs).1 = xs.length ∧
-    (∀ s ∈ (sliceRevealedRun keepIdx pos xs).1, 1 ≤ s.2) ∧
-    (∀ idx, pos ≤ idx → idx < pos + xs.length →
-      segKindAt pos idx (sliceRevealedRun keepIdx pos xs).1 = some (!keepIdx idx)) ∧
-    ((sliceRevealedRun keepIdx pos xs).1 ≠ [] ∨ xs = []) := by
-  induction xs generalizing pos with
-  | nil =>
-    refine ⟨rfl, (by intro _ h; cases h), (by intro _ h1 h2; simp at h2; omega), Or.inr rfl⟩
-  | cons r rs ih =>
-    rcases ih (pos + 1) with ⟨htot, hpos, hkind, _⟩
-    dsimp [sliceRevealedRun]
-    by_cases hkeep : keepIdx pos = true
-    · simp only [hkeep, ↓reduceIte]
-      refine ⟨by dsimp [segTotal]; omega, ?_, ?_, Or.inl (by simp)⟩
-      · intro s hs
-        simp only [List.mem_cons] at hs
-        rcases hs with rfl | ht
-        · exact Nat.le_refl 1
-        · exact hpos s ht
-      · intro idx hlo hhi
-        dsimp [segKindAt]
-        by_cases heq : idx = pos
-        · subst heq; simp [hkeep]
-        · have hnot : ¬ (pos ≤ idx ∧ idx < pos + 1) := by omega
-          simp only [hnot, ↓reduceIte]
-          have hhi' : idx < pos + 1 + rs.length := by omega
-          exact hkind idx (by omega) hhi'
-    · have hkf : keepIdx pos = false := by cases hk : keepIdx pos <;> simp_all
-      simp only [hkf, Bool.false_eq_true, ↓reduceIte]
-      refine ⟨by dsimp [segTotal]; omega, ?_, ?_, Or.inl (by simp)⟩
-      · intro s hs
-        simp only [List.mem_cons] at hs
-        rcases hs with rfl | ht
-        · exact Nat.le_refl 1
-        · exact hpos s ht
-      · intro idx hlo hhi
-        dsimp [segKindAt]
-        by_cases heq : idx = pos
-        · subst heq; simp [hkf]
-        · have hnot : ¬ (pos ≤ idx ∧ idx < pos + 1) := by omega
-          simp only [hnot, ↓reduceIte]
-          have hhi' : idx < pos + 1 + rs.length := by omega
-          exact hkind idx (by omega) hhi'
-
-private theorem sliceRevealedRun_kept_filter {DigestRef Seed : Type}
-    (keepIdx : Nat → Bool) (pos : Nat) (xs : List DigestRef) (salts : List Seed)
-    (hlen : salts.length = xs.length) :
-    (sliceRevealedRun keepIdx pos xs).2 =
-      ((unitBlocks pos (xs.zip salts)).map (fun x => (x.1.p, x.2.1, x.2.2))
-        |>.filter (fun tr => keepIdx tr.1)
-        |>.map (fun tr => tr.2.1)) := by
-  induction xs generalizing pos salts with
-  | nil => simp [sliceRevealedRun, unitBlocks]
-  | cons r rs ih =>
-    cases salts with
-    | nil => simp at hlen
-    | cons s ss =>
-      simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen
-      dsimp [sliceRevealedRun, unitBlocks]
-      rw [ih (pos + 1) ss hlen]
-      cases hk : keepIdx pos <;> simp [hk]
-
-theorem sliceRunsRaw_of_parseRuns
-    {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (resolve : DigestRef → Digest) (height start : Nat) (wideRoot : Option Seed)
-    (keepIdx : Nat → Bool) (pos : Nat) (runs : List (Bool × Nat))
-    (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
-    (parsed : ParseResult Hash DigestRef Seed)
-    (hpos_runs : ∀ r ∈ runs, 1 ≤ r.2)
-    (hp : parseRuns ops resolve height start wideRoot pos runs seeds hashes entries = some parsed) :
-    ∃ rawSegs entries',
-      sliceRunsRaw keepIdx pos runs entries = some (rawSegs, entries') ∧
-      segTotal rawSegs = runs.foldr (fun rc acc => rc.2 + acc) 0 ∧
-      (∀ s ∈ rawSegs, 1 ≤ s.2) ∧
-      (runs ≠ [] → rawSegs ≠ []) ∧
-      entries' = (parsed.revealed.filter (fun tr => keepIdx tr.1)).map (fun tr => tr.2.1) ∧
-      (∀ bh ∈ parsed.blocks,
-        (bh.1.h = 0 ∧ ∃ r salt, (bh.1.p, r, salt) ∈ parsed.revealed) ∨
-        (∀ idx, bh.1.ContainsIndex idx → segKindAt pos idx rawSegs = some true)) ∧
-      (∀ idx, segKindAt pos idx rawSegs = some false →
-        ∃ r salt, (idx, r, salt) ∈ parsed.revealed ∧ keepIdx idx = true) ∧
-      (∀ idx r salt, (idx, r, salt) ∈ parsed.revealed →
-        segKindAt pos idx rawSegs = some (!keepIdx idx)) := by
-  induction runs generalizing pos seeds hashes entries parsed with
-  | nil =>
-    dsimp [parseRuns] at hp
-    injection hp with hres; subst hres
-    refine ⟨[], [], rfl, rfl, (by intro _ h; cases h), (fun h => absurd rfl h), rfl,
-      (by intro _ h; cases h), (by intro _ h; cases h), (by intro _ _ _ h; cases h)⟩
-  | cons hd rest ih =>
-    rcases hd with ⟨isHid, c⟩
-    have hc : 1 ≤ c := hpos_runs (isHid, c) (List.mem_cons_self ..)
-    have hpos_rest : ∀ r ∈ rest, 1 ≤ r.2 := fun r hr => hpos_runs r (List.mem_cons_of_mem _ hr)
     cases isHid with
     | true =>
       dsimp [parseRuns] at hp
       split at hp; · cases hp
-      next hlen_ok =>
-      cases hrec : parseRuns ops resolve height start wideRoot (pos + c) rest seeds
-          (hashes.drop (cover pos c).length) entries with
-      | none => simp [hrec] at hp
-      | some tail =>
-        simp only [hrec] at hp; injection hp with hres; subst hres
-        rcases ih (pos + c) seeds (hashes.drop (cover pos c).length) entries tail hpos_rest hrec with
-          ⟨tSegs, tEnt, hraw, htot, htpos, _, hent, hblks, hfalse, hrevk⟩
-        refine ⟨(true, c) :: tSegs, tEnt, ?_, ?_, ?_, fun _ => by simp, hent, ?_, ?_, ?_⟩
-        · dsimp [sliceRunsRaw]; rw [hraw]
-        · dsimp [segTotal]; omega
-        · intro s hs
-          simp only [List.mem_cons] at hs
-          rcases hs with rfl | hmem
-          · exact hc
-          · exact htpos s hmem
-        · intro bh hbh
-          simp only [List.mem_append] at hbh
-          rcases hbh with hcur | htail_b
-          · right
-            have hfst : bh.1 ∈ (cover pos c) := by
-              have hm := List.mem_map_of_mem (f := Prod.fst) hcur
-              rw [List.map_fst_zip (by simp [Nat.not_lt.mp hlen_ok])] at hm
-              exact hm
-            rcases (cover_validTiling pos c).mem_bounds hfst with ⟨_, hlo_b, hhi_b⟩
-            intro idx hcont
-            dsimp [Peak.ContainsIndex] at hcont
-            dsimp [segKindAt]
-            have h1 : pos ≤ idx ∧ idx < pos + c := by omega
-            simp [h1]
-          · rcases hblks bh htail_b with h0 | hall
-            · exact Or.inl h0
-            · right
-              have hvt_t := (parseRuns_validTiling ops resolve height start wideRoot (pos + c)
-                rest seeds (hashes.drop (cover pos c).length) entries tail hrec).1
-              have hmem_fst := List.mem_map_of_mem (f := Prod.fst) htail_b
-              rcases hvt_t.mem_bounds hmem_fst with ⟨_, hlo_b, _⟩
-              intro idx hcont
-              dsimp [Peak.ContainsIndex] at hcont
-              dsimp [segKindAt]
-              have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by omega
-              simp [hnot, hall idx hcont]
-        · intro idx hsf
-          dsimp [segKindAt] at hsf
-          split at hsf
-          · cases hsf
-          · exact hfalse idx hsf
-        · intro idx r salt hrm
-          have hblk_m := (parseRuns_validTiling ops resolve height start wideRoot (pos + c)
-            rest seeds (hashes.drop (cover pos c).length) entries tail hrec).2 idx r salt hrm
-          have hvt_t := (parseRuns_validTiling ops resolve height start wideRoot (pos + c)
-            rest seeds (hashes.drop (cover pos c).length) entries tail hrec).1
-          have hbnd := hvt_t.mem_bounds (List.mem_map_of_mem (f := Prod.fst) hblk_m)
-          dsimp [segKindAt]
-          have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by have := hbnd.2.1; dsimp at this; omega
-          simp [hnot, hrevk idx r salt hrm]
-    | false =>
-      dsimp [parseRuns] at hp
-      cases hopt : obtainBlockSeeds ops.ggmLeft ops.ggmRight height start wideRoot (cover pos c) seeds with
-      | none => simp [hopt] at hp
-      | some sp =>
-        rcases sp with ⟨bSeeds, remSeeds⟩
-        simp only [hopt] at hp
-        have hbSeeds_len := obtainBlockSeeds_length _ _ _ _ _ _ _ _ _ hopt
-        split at hp; · cases hp
-        next hent_ok =>
-        cases hrec : parseRuns ops resolve height start wideRoot (pos + c) rest remSeeds hashes
-            (entries.drop c) with
+      · cases hrec : parseRuns ops resolve wideCover (pos + c) tl seeds
+            (hashes.drop (cover pos c).length) entries with
         | none => simp [hrec] at hp
         | some tail =>
-          simp only [hrec] at hp; injection hp with hres; subst hres
-          rcases ih (pos + c) remSeeds hashes (entries.drop c) tail hpos_rest hrec with
-            ⟨tSegs, tEnt, hraw, htot, htpos, _, hent, hblks, hfalse, hrevk⟩
-          let curEntries := entries.take c
-          have hcur_len : curEntries.length = c := by dsimp [curEntries]; rw [List.length_take]; omega
-          let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)
-          have hsalts_len : salts.length = c :=
-            expandBlockSeeds_length _ _ pos c (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len
-          rcases sliceRevealedRun_props keepIdx pos curEntries with
-            ⟨hcur_tot, hcur_pos, hcur_kind, hcur_ne⟩
-          have hcur_tot_c : segTotal (sliceRevealedRun keepIdx pos curEntries).1 = c := by
-            rw [hcur_tot, hcur_len]
-          refine ⟨(sliceRevealedRun keepIdx pos curEntries).1 ++ tSegs,
-            (sliceRevealedRun keepIdx pos curEntries).2 ++ tEnt, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
-          · dsimp [sliceRunsRaw]
-            simp only [hent_ok, ↓reduceIte, hraw]
-            rfl
-          · have hseg_app : ∀ xs ys, segTotal (xs ++ ys) = segTotal xs + segTotal ys := by
-              intro xs ys; induction xs with | nil => simp [segTotal] | cons a _ iha => simp [segTotal, iha, Nat.add_assoc]
-            rw [hseg_app, hcur_tot_c, htot]; rfl
-          · intro s hs
-            rw [List.mem_append] at hs
-            rcases hs with h1 | h2
-            · exact hcur_pos s h1
-            · exact htpos s h2
-          · intro _
-            rcases hcur_ne with hne_c | hnil_c
-            · intro happ; exact hne_c (List.append_eq_nil_iff.mp happ).1
-            · rw [hnil_c] at hcur_len; simp at hcur_len; omega
-          · rw [List.filter_append, List.map_append, ← hent]
-            congr 1
-            exact sliceRevealedRun_kept_filter keepIdx pos curEntries salts (by omega)
-          · intro bh hbh
-            rw [List.mem_append] at hbh
-            rcases hbh with hcur | htail_b
-            · left
-              rw [unitBlocks_mem_iff] at hcur
-              rcases hcur with ⟨i, hi, hbeq, _⟩
-              have hi_p : i < (curEntries.zip salts).length := by simp at hi ⊢; omega
-              rw [hbeq]
-              refine ⟨rfl, (curEntries.zip salts)[i].1, (curEntries.zip salts)[i].2, ?_⟩
-              apply List.mem_append_left
-              rw [List.mem_map]
-              refine ⟨(⟨0, pos + i⟩, (curEntries.zip salts)[i]), ?_, rfl⟩
-              rw [unitBlocks_mem_iff]
-              exact ⟨i, hi_p, rfl, rfl⟩
-            · rcases hblks bh htail_b with ⟨h0, r, salt, hrm⟩ | hall
-              · exact Or.inl ⟨h0, r, salt, List.mem_append_right _ hrm⟩
-              · right
-                have hvt_t := (parseRuns_validTiling ops resolve height start wideRoot (pos + c)
-                  rest remSeeds hashes (entries.drop c) tail hrec).1
-                have hbnd := hvt_t.mem_bounds (List.mem_map_of_mem (f := Prod.fst) htail_b)
+          simp only [hrec, Option.some.injEq] at hp; subst hp
+          rcases ih (pos + c) seeds _ entries tail hrec with ⟨hbnd, hpw, hcov⟩
+          refine ⟨fun t ht => by have := hbnd t ht; dsimp; omega, hpw, hcov⟩
+    | false =>
+      dsimp [parseRuns] at hp
+      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover (cover pos c) seeds with
+      | none => simp [hobs] at hp
+      | some bsPair =>
+        rcases bsPair with ⟨bSeeds, remSeeds⟩
+        simp only [hobs] at hp
+        split at hp; · cases hp
+        · next hlenE =>
+          cases hrec : parseRuns ops resolve wideCover (pos + c) tl remSeeds hashes (entries.drop c) with
+          | none => simp [hrec] at hp
+          | some tail =>
+            simp only [hrec, Option.some.injEq] at hp; subst hp
+            rcases ih (pos + c) remSeeds hashes (entries.drop c) tail hrec with ⟨hbndT, hpwT, hcovT⟩
+            have hbLen := obtainBlockSeeds_length ops.ggmLeft ops.ggmRight wideCover
+              (cover pos c) seeds bSeeds remSeeds hobs
+            have hsaltsLen : (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)).length = c :=
+              expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c (cover pos c) bSeeds
+                (cover_validTiling pos c) hbLen
+            have hcurELen : (entries.take c).length = c := by rw [List.length_take]; omega
+            let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)
+            let pairs := (entries.take c).zip salts
+            have hpairsLen : pairs.length = c := by
+              dsimp [pairs, salts]; rw [List.length_zip, hcurELen, hsaltsLen, Nat.min_self]
+            have hcur_bnd : ∀ t ∈ (unitBlocks pos pairs).map (fun x => (x.1.p, x.2.1, x.2.2)),
+                pos ≤ t.1 ∧ t.1 < pos + c := by
+              intro t ht
+              rw [List.mem_map] at ht
+              rcases ht with ⟨⟨b, rs⟩, hm_ub, rfl⟩
+              rw [unitBlocks_mem_iff] at hm_ub
+              rcases hm_ub with ⟨i, hi, rfl, _⟩
+              dsimp; omega
+            have hcur_pw : ∀ (p0 : Nat) (xs : List (DigestRef × Seed)),
+                ((unitBlocks p0 xs).map (fun x => (x.1.p, x.2.1, x.2.2))).Pairwise (fun a b => a.1 < b.1) := by
+              intro p0 xs
+              induction xs generalizing p0 with
+              | nil => exact List.Pairwise.nil
+              | cons _ rest ihr =>
+                simp only [unitBlocks, List.map_cons, List.pairwise_cons]
+                refine ⟨?_, ihr (p0 + 1)⟩
+                intro t ht
+                rw [List.mem_map] at ht
+                rcases ht with ⟨⟨b, rs⟩, hm, rfl⟩
+                rw [unitBlocks_mem_iff] at hm
+                rcases hm with ⟨i, _, rfl, _⟩
+                dsimp; omega
+            refine ⟨?_, ?_, ?_⟩
+            · intro t ht
+              rw [List.mem_append] at ht
+              rcases ht with hc_m | ht_m
+              · have := hcur_bnd t hc_m; dsimp; omega
+              · have := hbndT t ht_m; dsimp; omega
+            · rw [List.pairwise_append]
+              refine ⟨hcur_pw pos pairs, hpwT, ?_⟩
+              intro a ha b hb
+              have h1 := hcur_bnd a ha
+              have h2 := hbndT b hb
+              omega
+            · intro anc sAnc hm_cov
+              rw [List.mem_append] at hm_cov
+              rcases hm_cov with hcur_c | htail_c
+              · have hanc_in : anc ∈ cover pos c := (List.of_mem_zip hcur_c).1
+                have hvt := cover_validTiling pos c
+                have hanc_al := validTiling_mem_aligned hvt hanc_in
+                have hanc_bnd := ValidTiling.mem_bounds hvt hanc_in
+                refine ⟨hanc_al, ?_⟩
                 intro idx hcont
-                dsimp [Peak.ContainsIndex] at hcont
-                rw [segKindAt_append, hcur_tot_c]
-                have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by omega
-                simp [hnot, hall idx hcont]
-          · intro idx hsf
-            rw [segKindAt_append, hcur_tot_c] at hsf
-            by_cases h1 : pos ≤ idx ∧ idx < pos + c
-            · simp only [h1] at hsf
-              rw [hcur_kind idx h1.1 (by omega)] at hsf
-              have hkeep : keepIdx idx = true := by cases hk : keepIdx idx <;> simp_all
-              let i := idx - pos
-              have hi_c : i < c := by omega
-              have hi_p : i < (curEntries.zip salts).length := by simp [hcur_len, hsalts_len]; exact hi_c
-              refine ⟨(curEntries.zip salts)[i].1, (curEntries.zip salts)[i].2, ?_, hkeep⟩
-              apply List.mem_append_left
-              rw [List.mem_map]
-              refine ⟨(⟨0, pos + i⟩, (curEntries.zip salts)[i]), ?_, by simp [i, Nat.add_sub_cancel' h1.1]⟩
-              rw [unitBlocks_mem_iff]
-              exact ⟨i, hi_p, rfl, rfl⟩
-            · simp only [h1] at hsf
-              rcases hfalse idx hsf with ⟨r, salt, hrm, hkeep⟩
-              exact ⟨r, salt, List.mem_append_right _ hrm, hkeep⟩
-          · intro idx r salt hrm
-            rw [List.mem_append] at hrm
-            rcases hrm with hcur | htail_r
-            · rw [List.mem_map] at hcur
-              rcases hcur with ⟨⟨blk, pair⟩, hbm, heq⟩
-              simp only [Prod.mk.injEq] at heq
-              rcases heq with ⟨rfl, rfl, rfl⟩
-              rw [unitBlocks_mem_iff] at hbm
-              rcases hbm with ⟨i, hi, rfl, _⟩
-              have hi_c : i < c := by
-                rw [List.length_zip, hcur_len, hsalts_len] at hi; omega
-              rw [segKindAt_append, hcur_tot_c]
-              have h1 : pos ≤ pos + i ∧ pos + i < pos + c := by omega
-              simp only [h1]
-              exact hcur_kind (pos + i) h1.1 (by omega)
-            · have hblk_m := (parseRuns_validTiling ops resolve height start wideRoot (pos + c)
-                rest remSeeds hashes (entries.drop c) tail hrec).2 idx r salt htail_r
-              have hvt_t := (parseRuns_validTiling ops resolve height start wideRoot (pos + c)
-                rest remSeeds hashes (entries.drop c) tail hrec).1
-              have hbnd := hvt_t.mem_bounds (List.mem_map_of_mem (f := Prod.fst) hblk_m)
-              rw [segKindAt_append, hcur_tot_c]
-              have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by have := hbnd.2.1; dsimp at this; omega
-              simp only [hnot, ↓reduceIte]
-              exact hrevk idx r salt htail_r
+                have hi_lt : idx - pos < c := by dsimp [Peak.ContainsIndex, Peak.endExcl] at hcont hanc_bnd; omega
+                have hidx_eq : pos + (idx - pos) = idx := by dsimp [Peak.ContainsIndex] at hcont; omega
+                rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight pos c (cover pos c) bSeeds
+                    hvt hbLen (idx - pos) hi_lt with ⟨b', s', hmem', hcont', hget_s⟩
+                rcases List.mem_iff_getElem.mp hcur_c with ⟨i₁, hi₁, hg₁⟩
+                rcases List.mem_iff_getElem.mp hmem' with ⟨i₂, hi₂, hg₂⟩
+                rw [List.length_zip, hbLen, Nat.min_self] at hi₁ hi₂
+                have hb₁ : anc = (cover pos c)[i₁] := by
+                  rw [List.getElem_zip] at hg₁; exact congrArg Prod.fst hg₁.symm
+                have hb₂ : b' = (cover pos c)[i₂] := by
+                  rw [List.getElem_zip] at hg₂; exact congrArg Prod.fst hg₂.symm
+                have hdisj : ∀ {p0 r0 : Nat} {bs0 : List Peak}, ValidTiling p0 r0 bs0 →
+                        ∀ (a b : Nat) (ha : a < bs0.length) (hb : b < bs0.length),
+                          bs0[a].ContainsIndex idx → bs0[b].ContainsIndex idx → a = b := by
+                      intro p0 r0 bs0 ht0
+                      induction ht0 with
+                      | nil _ => intro _ _ ha; cases ha
+                      | @cons p1 r1 b0 rest0 hp0 _ _ htail0 iht =>
+                        intro a b ha hb hca hcb
+                        cases a with
+                        | zero =>
+                          cases b with
+                          | zero => rfl
+                          | succ b' =>
+                            have hbnd' := ValidTiling.mem_bounds htail0 (List.getElem_mem (Nat.lt_of_succ_lt_succ hb))
+                            dsimp [Peak.ContainsIndex, Peak.endExcl] at hca hcb hbnd'
+                            omega
+                        | succ a' =>
+                          cases b with
+                          | zero =>
+                            have hbnd' := ValidTiling.mem_bounds htail0 (List.getElem_mem (Nat.lt_of_succ_lt_succ ha))
+                            dsimp [Peak.ContainsIndex, Peak.endExcl] at hca hcb hbnd'
+                            omega
+                          | succ b' =>
+                            exact congrArg Nat.succ (iht a' b' (Nat.lt_of_succ_lt_succ ha) (Nat.lt_of_succ_lt_succ hb) hca hcb)
+                have hdisj : ∀ {p0 r0 : Nat} {bs0 : List Peak}, ValidTiling p0 r0 bs0 →
+                    ∀ (a b : Nat) (ha : a < bs0.length) (hb : b < bs0.length),
+                      bs0[a].ContainsIndex idx → bs0[b].ContainsIndex idx → a = b := by
+                  intro p0 r0 bs0 ht0
+                  induction ht0 with
+                  | nil _ => intro _ _ ha; cases ha
+                  | @cons p1 r1 b0 rest0 hp0 _ _ htail0 iht =>
+                    intro a b ha hb hca hcb
+                    cases a with
+                    | zero =>
+                      cases b with
+                      | zero => rfl
+                      | succ b' =>
+                        have hbnd' := ValidTiling.mem_bounds htail0 (List.getElem_mem (Nat.lt_of_succ_lt_succ hb))
+                        dsimp [Peak.ContainsIndex, Peak.endExcl] at hca hcb hbnd'
+                        omega
+                    | succ a' =>
+                      cases b with
+                      | zero =>
+                        have hbnd' := ValidTiling.mem_bounds htail0 (List.getElem_mem (Nat.lt_of_succ_lt_succ ha))
+                        dsimp [Peak.ContainsIndex, Peak.endExcl] at hca hcb hbnd'
+                        omega
+                      | succ b' =>
+                        exact congrArg Nat.succ (iht a' b' (Nat.lt_of_succ_lt_succ ha) (Nat.lt_of_succ_lt_succ hb) hca hcb)
+                rw [hidx_eq] at hcont'
+                have hi_eq : i₁ = i₂ := hdisj hvt i₁ i₂ hi₁ hi₂ (hb₁ ▸ hcont) (hb₂ ▸ hcont')
+                subst hi_eq
+                have heq_pair : (anc, sAnc) = (b', s') := by rw [← hg₁, hg₂]
+                injection heq_pair with hanc_e hs_e
+                subst hanc_e; subst hs_e
+                refine ⟨(entries.take c)[idx - pos]'(by omega), List.mem_append_left _ ?_⟩
+                rw [List.mem_map]
+                refine ⟨(⟨0, idx⟩, ((entries.take c)[idx - pos]'(by omega),
+                  deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc 0 idx)), ?_, rfl⟩
+                rw [unitBlocks_mem_iff]
+                refine ⟨idx - pos, by rw [hpairsLen]; exact hi_lt, by rw [hidx_eq], ?_⟩
+                rw [List.getElem_zip, hget_s, hidx_eq]
+              · rcases hcovT anc sAnc htail_c with ⟨hal, hidx⟩
+                exact ⟨hal, fun idx hc => let ⟨r, hr⟩ := hidx idx hc; ⟨r, List.mem_append_right _ hr⟩⟩
 
-/-- Every `(b, s)` emitted by `collectProofSeeds` over alternating positive runs `expandRuns isHid lens`
-    is an aligned sub-block whose derived leaf salts match `parseRuns`'s revealed triples, and every
-    contiguous revealed interval `[xNew, xNew + cNew)` lies inside a single input revealed run! -/
-private theorem collectProofSeeds_sound
+/-- Unique membership by index in a `Pairwise (a.1 < b.1)` list. -/
+theorem pairwise_unique_idx {α β : Type} {xs : List (Nat × α × β)}
+    (hpw : xs.Pairwise (fun a b => a.1 < b.1))
+    {idx : Nat} {a₁ a₂ : α} {b₁ b₂ : β}
+    (h₁ : (idx, a₁, b₁) ∈ xs) (h₂ : (idx, a₂, b₂) ∈ xs) :
+    a₁ = a₂ ∧ b₁ = b₂ := by
+  induction hpw with
+  | nil => cases h₁
+  | @cons hd tl hrel _ ih =>
+    rcases hd with ⟨hdi, hda, hdb⟩
+    simp only [List.mem_cons, Prod.mk.injEq] at h₁ h₂
+    rcases h₁ with ⟨rfl, rfl, rfl⟩ | hm₁ <;> rcases h₂ with ⟨hidx, ha, hb⟩ | hm₂
+    · exact ⟨ha.symm, hb.symm⟩
+    · have := hrel _ hm₂; dsimp at this; omega
+    · subst hidx; have := hrel _ hm₁; dsimp at this; omega
+    · exact ih hm₁ hm₂
+
+/-- Exact correspondence between a contiguous range `[x, x + c)` of a `Pairwise (a.1 < b.1)`
+    list and `List.filter`! -/
+private theorem pairwise_filter_range {α β : Type}
+    (xs : List (Nat × α × β)) (hpw : xs.Pairwise (fun a b => a.1 < b.1))
+    (x c : Nat)
+    (hall : ∀ i, i < c → ∃ a b, (x + i, a, b) ∈ xs) :
+    let hfilt := xs.filter (fun t => decide (x ≤ t.1 ∧ t.1 < x + c))
+    ∃ hlen : hfilt.length = c,
+    ∀ i (hi : i < c),
+      (hfilt[i]'(by omega)).1 = x + i ∧
+      hfilt[i]'(by omega) ∈ xs := by
+  induction c generalizing x with
+  | zero =>
+    have hnil : xs.filter (fun t => decide (x ≤ t.1 ∧ t.1 < x + 0)) = [] := by
+      rw [List.filter_eq_nil_iff]
+      intro t _; simp
+    exact ⟨by simp [hnil], (by intro _ hi; cases hi)⟩
+  | succ c' ih =>
+    rcases hall 0 (by omega) with ⟨a0, b0, hm0⟩
+    simp only [Nat.add_zero] at hm0
+    have hsplit : xs.filter (fun t => decide (x ≤ t.1 ∧ t.1 < x + (c' + 1))) =
+        (x, a0, b0) :: xs.filter (fun t => decide (x + 1 ≤ t.1 ∧ t.1 < (x + 1) + c')) := by
+      clear ih hall
+      induction hpw with
+      | nil => cases hm0
+      | @cons hd tl hrel htl_pw ihp =>
+        rcases hd with ⟨hdi, hda, hdb⟩
+        simp only [List.mem_cons, Prod.mk.injEq] at hm0
+        rcases hm0 with ⟨rfl, rfl, rfl⟩ | hmt
+        · simp only [List.filter_cons, Nat.le_refl, true_and]
+          have hlt0 : x < x + (c' + 1) := by omega
+          have hnot1 : ¬ (x + 1 ≤ x ∧ x < (x + 1) + c') := by omega
+          simp only [hlt0, decide_true, hnot1, decide_false, ↓reduceIte]
+          congr 1
+          apply List.filter_congr
+          intro t ht
+          have hgt := hrel t ht
+          dsimp at hgt
+          simp only [decide_eq_decide]
+          omega
+        · have hhd_lt : hdi < x := hrel _ hmt
+          have hnot0 : ¬ (x ≤ hdi ∧ hdi < x + (c' + 1)) := by omega
+          have hnot1 : ¬ (x + 1 ≤ hdi ∧ hdi < (x + 1) + c') := by omega
+          simp only [List.filter_cons, hnot0, hnot1, decide_false]
+          exact ihp hmt
+    rcases ih (x + 1) (fun i hi => by
+      rcases hall (i + 1) (by omega) with ⟨a, b, hm⟩
+      exact ⟨a, b, by rwa [show x + (i + 1) = (x + 1) + i by omega] at hm⟩) with ⟨hlen', hget'⟩
+    have hlen_full : (xs.filter (fun t => decide (x ≤ t.1 ∧ t.1 < x + (c' + 1)))).length = c' + 1 := by
+      rw [hsplit, List.length_cons, hlen']
+    refine ⟨hlen_full, ?_⟩
+    intro i hi
+    have hget_eq : ∀ (l₁ l₂ : List (Nat × α × β)) (he : l₁ = l₂) (k : Nat) (hk : k < l₁.length),
+        l₁[k] = l₂[k]'(he ▸ hk) := by rintro _ _ rfl _ _; rfl
+    have hi_f : i < (xs.filter (fun t => decide (x ≤ t.1 ∧ t.1 < x + (c' + 1)))).length := by omega
+    rw [hget_eq _ _ hsplit i hi_f]
+    cases i with
+    | zero => exact ⟨(Nat.add_zero x).symm, hm0⟩
+    | succ j =>
+      rcases hget' j (by omega) with ⟨hidx, hm⟩
+      simp only [List.getElem_cons_succ]
+      exact ⟨by omega, hm⟩
+
+/-- Partitioning alternating runs `expandRuns isHid runLens` always succeeds when `parseRuns`
+    succeeds with empty `remEntries`, and every output revealed cover block lies inside some
+    block of `parsed.revealedCover`! -/
+theorem partitionInputRuns_of_parseRuns
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (resolve : DigestRef → Digest) (height start : Nat) (wideRoot : Option Seed)
-    (pos : Nat) (isHid : Bool) (lens : List Nat) (hpos : ∀ c ∈ lens, 1 ≤ c)
+    (resolve : DigestRef → Digest)
+    (wideCover : Option (List (Peak × Seed)))
+    (keep : Nat → Bool)
+    (pos : Nat) (isHid : Bool) (runLens : List Nat)
     (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
     (parsed : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve height start wideRoot pos (expandRuns isHid lens) seeds hashes entries = some parsed) :
-    let cs := collectProofSeeds ops.ggmLeft ops.ggmRight height start wideRoot pos (expandRuns isHid lens) seeds
-    (∀ bs ∈ cs, bs.1.Aligned) ∧
-    (∀ xNew cNew, 1 ≤ cNew →
-      (∀ i, xNew ≤ i → i < xNew + cNew → ∃ r salt, (i, r, salt) ∈ parsed.revealed) →
-      ∃ xIn cIn, (xIn ≤ xNew ∧ xNew + cNew ≤ xIn + cIn) ∧
-        ∀ b ∈ cover xIn cIn, ∃ s, (b, s) ∈ cs) ∧
-    (∀ idx r salt, (idx, r, salt) ∈ parsed.revealed →
-      ∀ b s, (b, s) ∈ cs → b.ContainsIndex idx →
-        deriveSubseed ops.ggmLeft ops.ggmRight b.h b.p s 0 idx = salt) := by
-  induction lens generalizing pos isHid seeds hashes entries parsed with
+    (hpos_runs : ∀ c ∈ runLens, 1 ≤ c)
+    (hp : parseRuns ops resolve wideCover pos (expandRuns isHid runLens) seeds hashes entries = some parsed)
+    (hremE : parsed.remEntries = []) :
+    ∃ segs kept,
+      partitionInputRuns keep pos (expandRuns isHid runLens) entries = some (segs, kept) ∧
+      segTotal segs = sumLengths runLens ∧
+      (∀ s ∈ segs, 1 ≤ s.2) ∧
+      kept = (parsed.revealed.filter (fun t => keep t.1)).map (fun t => t.2.1) ∧
+      (∀ idx r salt, (idx, r, salt) ∈ parsed.revealed →
+        segKindAt pos idx segs = some (!keep idx)) ∧
+      (∀ idx, pos ≤ idx → idx < pos + sumLengths runLens →
+        segKindAt pos idx segs = some false →
+        ∃ r salt, (idx, r, salt) ∈ parsed.revealed ∧ keep idx = true) ∧
+      (∀ b x, (b, x) ∈ parsed.blocks →
+        (∀ i, b.ContainsIndex i → segKindAt pos i segs = some true) ∨
+        (∃ r salt, b = ⟨0, b.p⟩ ∧ (b.p, r, salt) ∈ parsed.revealed ∧ keep b.p = true)) ∧
+      (∀ x c, pos ≤ x → x + c ≤ pos + sumLengths runLens →
+        (∀ i, x ≤ i ∧ i < x + c → segKindAt pos i segs = some false) →
+        ∀ b ∈ cover x c,
+          ∃ anc sAnc, (anc, sAnc) ∈ parsed.revealedCover ∧ b.h ≤ anc.h ∧ b.SubsetOf anc) := by
+  induction runLens generalizing pos isHid seeds hashes entries parsed with
   | nil =>
-    dsimp [expandRuns, parseRuns] at hp; injection hp with hres; subst hres
-    refine ⟨(by intro _ h; cases h), ?_, (by intro _ _ _ h; cases h)⟩
-    intro xNew cNew hc hrev
-    rcases hrev xNew (Nat.le_refl _) (by omega) with ⟨_, _, hm⟩; cases hm
-  | cons c cs ih =>
-    have hc : 1 ≤ c := hpos c (List.mem_cons_self ..)
-    have hpos_cs : ∀ x ∈ cs, 1 ≤ x := fun x hx => hpos x (List.mem_cons_of_mem _ hx)
+    dsimp [expandRuns, parseRuns] at hp; injection hp with hp; subst hp
+    dsimp at hremE; subst hremE
+    refine ⟨[], [], rfl, rfl, (by intro _ hm; cases hm), rfl,
+      (by intro _ _ _ hm; cases hm), (by intro idx hlo hhi; dsimp [sumLengths] at hhi; omega),
+      (by intro _ _ hm; cases hm), ?_⟩
+    intro x c hx hle _ b hb
+    have hc0 : c = 0 := by dsimp [sumLengths] at hle; omega
+    subst hc0; simp [cover] at hb
+  | cons c rest ih =>
+    have hc1 : 1 ≤ c := hpos_runs c (List.mem_cons_self ..)
+    have hpos_rest : ∀ c' ∈ rest, 1 ≤ c' := fun c' hc' => hpos_runs c' (List.mem_cons_of_mem _ hc')
     cases isHid with
     | true =>
-      dsimp [expandRuns, Bool.not, parseRuns] at hp
+      rw [expandRuns_true] at hp
+      dsimp only [parseRuns] at hp
       split at hp; · cases hp
-      cases hrec : parseRuns ops resolve height start wideRoot (pos + c) (expandRuns false cs) seeds
-          (hashes.drop (cover pos c).length) entries with
-      | none => rw [hrec] at hp; cases hp
-      | some tail =>
-        rw [hrec] at hp; injection hp with hres; subst hres
-        exact ih (pos + c) false hpos_cs seeds (hashes.drop (cover pos c).length) entries tail hrec
-    | false =>
-      dsimp [expandRuns, Bool.not, parseRuns] at hp
-      cases hopt : obtainBlockSeeds ops.ggmLeft ops.ggmRight height start wideRoot (cover pos c) seeds with
-      | none => rw [hopt] at hp; cases hp
-      | some sp =>
-        rcases sp with ⟨bSeeds, remSeeds⟩
-        rw [hopt] at hp; dsimp only at hp
-        have hbSeeds_len := obtainBlockSeeds_length _ _ _ _ _ _ _ _ _ hopt
-        split at hp; · cases hp
-        next hent_ok =>
-        cases hrec : parseRuns ops resolve height start wideRoot (pos + c) (expandRuns true cs) remSeeds hashes
-            (entries.drop c) with
+      · cases hrec : parseRuns ops resolve wideCover (pos + c) (expandRuns false rest) seeds
+            (hashes.drop (cover pos c).length) entries with
         | none => rw [hrec] at hp; cases hp
         | some tail =>
-          rw [hrec] at hp; injection hp with hres; subst hres
-          rcases ih (pos + c) true hpos_cs remSeeds hashes (entries.drop c) tail hrec with ⟨hal_t, hrun_t, hder_t⟩
-          have hcs_eq : collectProofSeeds ops.ggmLeft ops.ggmRight height start wideRoot pos
-              (expandRuns false (c :: cs)) seeds =
-              (cover pos c).zip bSeeds ++
-                collectProofSeeds ops.ggmLeft ops.ggmRight height start wideRoot (pos + c)
-                  (expandRuns true cs) remSeeds := by
-            dsimp [expandRuns, Bool.not, collectProofSeeds]; rw [hopt]
-          have htail_ge : ∀ pos' runs' seeds',
-              ∀ bs ∈ collectProofSeeds ops.ggmLeft ops.ggmRight height start wideRoot pos' runs' seeds',
-                pos' ≤ bs.1.p := by
-            intro pos' runs' seeds'
-            induction runs' generalizing pos' seeds' with
-            | nil => intro _ h; cases h
-            | cons hd' tl' ih' =>
-              rcases hd' with ⟨ihid', c'⟩
-              cases ihid' with
-              | true => intro bs hbs; have := ih' (pos' + c') seeds' bs hbs; omega
-              | false =>
-                intro bs hbs
-                dsimp [collectProofSeeds] at hbs
-                cases hopt' : obtainBlockSeeds ops.ggmLeft ops.ggmRight height start wideRoot
-                    (cover pos' c') seeds' with
-                | none => simp [hopt'] at hbs
-                | some sp' =>
-                  simp only [hopt'] at hbs
-                  rw [List.mem_append] at hbs
-                  rcases hbs with h1 | h2
-                  · have hf : bs.1 ∈ cover pos' c' := by
-                      have := List.mem_map_of_mem (f := Prod.fst) h1
-                      have hl := obtainBlockSeeds_length _ _ _ _ _ _ _ _ _ hopt'
-                      rw [List.map_fst_zip (by omega)] at this; exact this
-                    exact (cover_validTiling pos' c').mem_bounds hf |>.2.1
-                  · have := ih' (pos' + c') sp'.2 bs h2; omega
-          have hcur_len : (entries.take c).length = c := by rw [List.length_take]; omega
-          have hsalts_len := expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c
-            (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len
-          -- Index `pos + c` is NOT in `tail.revealed` because `expandRuns true cs` is either empty
-          -- or starts with a hidden run `(true, c₂)` of length `c₂ ≥ 1`!
-          have htail_not_boundary : ∀ r salt, (pos + c, r, salt) ∉ tail.revealed := by
-            intro r salt hm
-            cases cs with
-            | nil =>
-              dsimp [expandRuns, parseRuns] at hrec; injection hrec with ht; subst ht; cases hm
-            | cons c₂ cs₂ =>
-              have hc₂ : 1 ≤ c₂ := hpos_cs c₂ (List.mem_cons_self ..)
-              dsimp [expandRuns, Bool.not, parseRuns] at hrec
-              split at hrec; · cases hrec
-              cases hrec₂ : parseRuns ops resolve height start wideRoot (pos + c + c₂)
-                  (expandRuns false cs₂) remSeeds (hashes.drop (cover (pos + c) c₂).length) (entries.drop c) with
-              | none => rw [hrec₂] at hrec; cases hrec
-              | some tail₂ =>
-                rw [hrec₂] at hrec; injection hrec with ht; subst ht
-                have hbnd₂ := (parseRuns_revealed_pairwise ops resolve height start wideRoot
-                  (pos + c + c₂) (expandRuns false cs₂) remSeeds
-                  (hashes.drop (cover (pos + c) c₂).length) (entries.drop c) tail₂ hrec₂).2
-                  (pos + c, r, salt) hm
-                omega
-          have hcur_lt_boundary : ∀ tr ∈ (unitBlocks pos ((entries.take c).zip
-              (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)))).map
-              (fun x => (x.1.p, x.2.1, x.2.2)),
-              pos ≤ tr.1 ∧ tr.1 < pos + c := by
-            intro tr htr
-            rw [List.mem_map] at htr
-            rcases htr with ⟨⟨blk, pair⟩, hbm, rfl⟩
-            rw [unitBlocks_mem_iff] at hbm
-            rcases hbm with ⟨i, hi, rfl, _⟩
-            have hi_c : i < c := by
-              rw [List.length_zip, hcur_len, hsalts_len] at hi; omega
-            dsimp; omega
-          rw [hcs_eq]
-          refine ⟨?_, ?_, ?_⟩
-          · intro bs hbs
-            rw [List.mem_append] at hbs
-            rcases hbs with h1 | h2
-            · have hf : bs.1 ∈ cover pos c := by
-                have := List.mem_map_of_mem (f := Prod.fst) h1
-                rw [List.map_fst_zip (by omega)] at this; exact this
-              exact (cover_validTiling pos c).mem_bounds hf |>.1
-            · exact hal_t bs h2
-          · intro xNew cNew hcNew hrev
-            by_cases hle_end : xNew + cNew ≤ pos + c
-            · have hx_ge : pos ≤ xNew := by
-                rcases hrev xNew (Nat.le_refl _) (by omega) with ⟨r, salt, hrm⟩
-                rw [List.mem_append] at hrm
-                rcases hrm with h1 | h2
-                · exact (hcur_lt_boundary _ h1).1
-                · have := (parseRuns_revealed_pairwise ops resolve height start wideRoot (pos + c)
-                    (expandRuns true cs) remSeeds hashes (entries.drop c) tail hrec).2 _ h2
-                  omega
-              refine ⟨pos, c, ⟨hx_ge, hle_end⟩, fun b hb => ?_⟩
-              rcases List.getElem_of_mem hb with ⟨j, hj, rfl⟩
-              refine ⟨bSeeds[j]'(by omega), List.mem_append_left _ ?_⟩
-              exact List.mem_of_getElem (i := j) (h := by simp [hbSeeds_len]; exact hj) (by simp)
-            · by_cases hge_start : pos + c ≤ xNew
-              · have hrev_tail : ∀ i, xNew ≤ i → i < xNew + cNew → ∃ r salt, (i, r, salt) ∈ tail.revealed := by
-                  intro i hi₁ hi₂
-                  rcases hrev i hi₁ hi₂ with ⟨r, salt, hrm⟩
-                  rw [List.mem_append] at hrm
-                  rcases hrm with h1 | h2
-                  · have := hcur_lt_boundary _ h1; omega
-                  · exact ⟨r, salt, h2⟩
-                rcases hrun_t xNew cNew hcNew hrev_tail with ⟨xIn, cIn, hsub, hcov⟩
-                exact ⟨xIn, cIn, hsub, fun b hb => let ⟨s, hs⟩ := hcov b hb; ⟨s, List.mem_append_right _ hs⟩⟩
-              · exfalso
-                rcases hrev (pos + c) (by omega) (by omega) with ⟨r, salt, hrm⟩
-                rw [List.mem_append] at hrm
-                rcases hrm with h1 | h2
-                · have := hcur_lt_boundary _ h1; omega
-                · exact htail_not_boundary r salt h2
-          · intro idx r salt hrm b s hbs hcont
-            rw [List.mem_append] at hrm
-            rcases hrm with hcur | htail_r
-            · rw [List.mem_map] at hcur
-              rcases hcur with ⟨⟨blk, pair⟩, hbm, heq⟩
-              simp only [Prod.mk.injEq] at heq
-              rcases heq with ⟨rfl, rfl, rfl⟩
-              rw [unitBlocks_mem_iff] at hbm
-              rcases hbm with ⟨i, hi, rfl, hp_i⟩
-              have hi_c : i < c := by
-                rw [List.length_zip, hcur_len, hsalts_len] at hi; omega
-              have hsalt_eq : pair.2 = (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds))[i]'(by omega) := by
-                have := congrArg Prod.snd hp_i
-                simp only [List.getElem_zip] at this; exact this
-              rw [List.mem_append] at hbs
-              rcases hbs with h1 | h2
-              · rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight pos c
-                  (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len i hi_c with
-                  ⟨b₀, s₀, hb₀_mem, hcont₀, hget₀⟩
-                have huniq : ∀ {p' r' : Nat} {bs' : List Peak} {ss' : List Seed},
-                    ValidTiling p' r' bs' → ss'.length = bs'.length →
-                    ∀ {b₁ b₂ : Peak} {s₁ s₂ : Seed},
-                      (b₁, s₁) ∈ bs'.zip ss' → (b₂, s₂) ∈ bs'.zip ss' →
-                      b₁.ContainsIndex (pos + i) → b₂.ContainsIndex (pos + i) →
-                      b₁ = b₂ ∧ s₁ = s₂ := by
-                  intro p' r' bs' ss' hvt' hlen'
-                  induction hvt' generalizing ss' with
-                  | nil _ => intro _ _ _ _ h _; cases h
-                  | @cons p₀ r₀ head tl hp₀ _ hle₀ htail₀ ihu =>
-                    cases ss' with
-                    | nil => simp at hlen'
-                    | cons sh st =>
-                      simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen'
-                      intro b₁ b₂ s₁ s₂ hm₁ hm₂ hc₁ hc₂
-                      simp only [List.zip_cons_cons, List.mem_cons, Prod.mk.injEq] at hm₁ hm₂
-                      rcases hm₁ with ⟨rfl, rfl⟩ | ht₁ <;> rcases hm₂ with ⟨rfl, rfl⟩ | ht₂
-                      · exact ⟨rfl, rfl⟩
-                      · exfalso
-                        have hfst := List.mem_map_of_mem (f := Prod.fst) ht₂
-                        rw [List.map_fst_zip (by omega)] at hfst
-                        have hbnd := htail₀.mem_bounds hfst
-                        dsimp [Peak.ContainsIndex, Peak.endExcl] at hc₁ hc₂ hbnd; omega
-                      · exfalso
-                        have hfst := List.mem_map_of_mem (f := Prod.fst) ht₁
-                        rw [List.map_fst_zip (by omega)] at hfst
-                        have hbnd := htail₀.mem_bounds hfst
-                        dsimp [Peak.ContainsIndex, Peak.endExcl] at hc₁ hc₂ hbnd; omega
-                      · exact ihu hlen' ht₁ ht₂ hc₁ hc₂
-                rcases huniq (cover_validTiling pos c) hbSeeds_len h1 hb₀_mem hcont hcont₀ with ⟨rfl, rfl⟩
-                rw [hsalt_eq, hget₀]
-              · exfalso
-                have hge := htail_ge (pos + c) (expandRuns true cs) remSeeds (b, s) h2
-                dsimp [Peak.ContainsIndex] at hcont hge; omega
-            · rw [List.mem_append] at hbs
-              rcases hbs with h1 | h2
-              · exfalso
-                have hbnd_idx := (parseRuns_revealed_pairwise ops resolve height start wideRoot (pos + c)
-                  (expandRuns true cs) remSeeds hashes (entries.drop c) tail hrec).2 (idx, r, salt) htail_r
-                have hf : b ∈ cover pos c := by
-                  have := List.mem_map_of_mem (f := Prod.fst) h1
-                  rw [List.map_fst_zip (by omega)] at this; exact this
-                have hbnd_b := (cover_validTiling pos c).mem_bounds hf
-                dsimp [Peak.ContainsIndex] at hcont; omega
-              · exact hder_t idx r salt htail_r b s h2 hcont
-
-private theorem parseRuns_wideRoot_salt
-    {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (resolve : DigestRef → Digest) (height start : Nat) (hP : 2 ^ height ∣ start)
-    (sRoot : Seed) (pos : Nat) (runs : List (Bool × Nat))
-    (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
-    (parsed : ParseResult Hash DigestRef Seed)
-    (hlo : start ≤ pos) (hhi : pos + runs.foldr (fun rc acc => rc.2 + acc) 0 ≤ start + 2 ^ height)
-    (hp : parseRuns ops resolve height start (some sRoot) pos runs seeds hashes entries = some parsed) :
-    ∀ idx r salt, (idx, r, salt) ∈ parsed.revealed →
-      salt = deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot 0 idx := by
-  induction runs generalizing pos seeds hashes entries parsed with
-  | nil =>
-    dsimp [parseRuns] at hp; injection hp with hres; subst hres
-    intro _ _ _ h; cases h
-  | cons hd rest ih =>
-    rcases hd with ⟨isHid, c⟩
-    cases isHid with
-    | true =>
-      dsimp [parseRuns] at hp; split at hp; · cases hp
-      cases hrec : parseRuns ops resolve height start (some sRoot) (pos + c) rest seeds
-          (hashes.drop (cover pos c).length) entries with
-      | none => simp [hrec] at hp
-      | some tail =>
-        simp only [hrec] at hp; injection hp with hres; subst hres
-        exact ih (pos + c) seeds (hashes.drop (cover pos c).length) entries tail
-          (by omega) (by dsimp at hhi; omega) hrec
+          rw [hrec] at hp; injection hp with hp; subst hp
+          rcases ih (pos + c) false seeds _ entries tail hpos_rest hrec hremE with
+            ⟨segs, kept, hpart, htot, hseg_pos, hkept, hrev_kind, hfalse_rev, hblk_kind, hcov_sub⟩
+          refine ⟨(true, c) :: segs, kept, ?_, ?_, ?_, hkept, ?_, ?_, ?_, ?_⟩
+          · rw [expandRuns_true]; dsimp only [partitionInputRuns]; rw [hpart]
+          · simp [segTotal, sumLengths, htot]
+          · intro s hs
+            simp only [List.mem_cons] at hs
+            rcases hs with rfl | hm
+            · exact hc1
+            · exact hseg_pos s hm
+          · intro idx r salt hrm
+            have hbr := (parseRuns_revealed_spec ops resolve wideCover (pos + c) (expandRuns false rest)
+              seeds _ entries tail hrec).1 (idx, r, salt) hrm
+            have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by dsimp at hbr; omega
+            simp only [segKindAt, hnot, ↓reduceIte]
+            exact hrev_kind idx r salt hrm
+          · intro idx hlo hhi hsk
+            by_cases hin : pos ≤ idx ∧ idx < pos + c
+            · dsimp only [segKindAt] at hsk; simp only [hin, and_self, ↓reduceIte] at hsk; cases hsk
+            · simp only [segKindAt, hin, ↓reduceIte] at hsk
+              exact hfalse_rev idx (by omega) (by dsimp [sumLengths] at hhi; omega) hsk
+          · intro b x hm
+            rw [List.mem_append] at hm
+            rcases hm with hcur | htail_m
+            · left
+              have hb_cov : b ∈ cover pos c := (List.of_mem_zip hcur).1
+              have hbnd := ValidTiling.mem_bounds (cover_validTiling pos c) hb_cov
+              intro i hcont
+              dsimp [Peak.ContainsIndex] at hcont
+              have hin : pos ≤ i ∧ i < pos + c := by omega
+              simp [segKindAt, hin]
+            · rcases hblk_kind b x htail_m with hhid | hrev
+              · left
+                intro i hcont
+                have htTail := (parseRuns_validTiling ops resolve wideCover (pos + c)
+                  (expandRuns false rest) seeds _ entries tail hrec).1
+                have hbnd := ValidTiling.mem_bounds htTail (List.mem_map.mpr ⟨(b, x), htail_m, rfl⟩)
+                dsimp only [Peak.ContainsIndex] at hcont
+                have hbp : pos + c ≤ b.p := hbnd.2.1
+                have hnot : ¬ (pos ≤ i ∧ i < pos + c) := by omega
+                simp only [segKindAt, hnot, ↓reduceIte]
+                exact hhid i hcont
+              · right; exact hrev
+          · intro x c' hx hle hall b hb
+            by_cases hc'0 : c' = 0
+            · subst hc'0; simp [cover] at hb
+            · have hx_ge : pos + c ≤ x := by
+                refine Classical.byContradiction fun hlt => ?_
+                have h1 := hall x ⟨Nat.le_refl _, by omega⟩
+                have hin : pos ≤ x ∧ x < pos + c := by omega
+                simp [segKindAt, hin] at h1
+              apply hcov_sub x c' hx_ge (by dsimp [sumLengths] at hle; omega)
+              · intro i hi
+                have h1 := hall i hi
+                have hnot : ¬ (pos ≤ i ∧ i < pos + c) := by omega
+                simp only [segKindAt, hnot, ↓reduceIte] at h1
+                exact h1
+              · exact hb
     | false =>
-      dsimp [parseRuns, obtainBlockSeeds] at hp
-      split at hp; · cases hp
-      cases hrec : parseRuns ops resolve height start (some sRoot) (pos + c) rest seeds hashes
-          (entries.drop c) with
-      | none => simp [hrec] at hp
-      | some tail =>
-        simp only [hrec] at hp; injection hp with hres; subst hres
-        intro idx r salt hrm
-        rw [List.mem_append] at hrm
-        rcases hrm with hcur | htail_r
-        · rw [List.mem_map] at hcur
-          rcases hcur with ⟨⟨blk, pair⟩, hbm, heq⟩
-          simp only [Prod.mk.injEq] at heq
-          rcases heq with ⟨rfl, rfl, rfl⟩
-          rw [unitBlocks_mem_iff] at hbm
-          rcases hbm with ⟨i, hi, rfl, hp_i⟩
-          let bSeeds := (cover pos c).map (fun b =>
-            deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot b.h b.p)
-          have hcur_len : (entries.take c).length = c := by rw [List.length_take]; omega
-          have hbSeeds_len : bSeeds.length = (cover pos c).length := List.length_map ..
-          have hsalts_len := expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c
-            (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len
-          have hi_c : i < c := by
-            dsimp [bSeeds] at hsalts_len
-            rw [List.length_zip, hcur_len, hsalts_len] at hi; omega
-          have hsalt_eq : pair.2 = (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds))[i]'(by omega) := by
-            have := congrArg Prod.snd hp_i
-            simp only [List.getElem_zip] at this; exact this
-          rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight pos c
-            (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len i hi_c with
-            ⟨b₀, s₀, hb₀_mem, hcont₀, hget₀⟩
-          have hs₀_eq : s₀ = deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot b₀.h b₀.p := by
-            rcases List.getElem_of_mem hb₀_mem with ⟨j, hj, hpair_j⟩
-            simp only [List.getElem_zip, Prod.mk.injEq] at hpair_j
-            rcases hpair_j with ⟨hb_j, hs_j⟩
-            dsimp [bSeeds] at hs_j
-            rw [List.getElem_map] at hs_j
-            subst hb_j
-            exact hs_j.symm
-          have hb₀_in : b₀ ∈ cover pos c := by
-            have := List.mem_map_of_mem (f := Prod.fst) hb₀_mem
-            rw [List.map_fst_zip (by omega)] at this; exact this
-          rcases (cover_validTiling pos c).mem_bounds hb₀_in with ⟨hal_b₀, hlo_b₀, hhi_b₀⟩
-          have hsub_pk : Peak.SubsetOf b₀ ⟨height, start⟩ := by
-            dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hhi_b₀ hhi ⊢; omega
-          have hb₀_h_le : b₀.h ≤ height := by
-            refine Classical.byContradiction fun hgt => ?_
-            have := Nat.pow_le_pow_right (by omega : 1 ≤ 2) (by omega : height + 1 ≤ b₀.h)
-            rw [Nat.pow_succ] at this
-            dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hsub_pk; omega
-          have hsub_leaf : Peak.SubsetOf ⟨0, pos + i⟩ b₀ := by
-            dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl, Peak.size] at hcont₀ ⊢; omega
-          rw [hsalt_eq, hget₀, hs₀_eq]
-          exact deriveSubseed_trans ops.ggmLeft ops.ggmRight ⟨height, start⟩ b₀ ⟨0, pos + i⟩ sRoot
-            hP hal_b₀ (Nat.zero_le _) hb₀_h_le hsub_leaf hsub_pk
-        · exact ih (pos + c) seeds hashes (entries.drop c) tail
-            (by omega) (by dsimp at hhi; omega) hrec idx r salt htail_r
+      rw [expandRuns_false] at hp
+      dsimp only [parseRuns] at hp
+      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover (cover pos c) seeds with
+      | none => rw [hobs] at hp; cases hp
+      | some bsPair =>
+        rcases bsPair with ⟨bSeeds, remSeeds⟩
+        rw [hobs] at hp
+        dsimp only at hp
+        split at hp; · cases hp
+        · next hlenE =>
+          cases hrec : parseRuns ops resolve wideCover (pos + c) (expandRuns true rest) remSeeds
+              hashes (entries.drop c) with
+          | none => rw [hrec] at hp; cases hp
+          | some tail =>
+            rw [hrec] at hp; injection hp with hp; subst hp
+            rcases ih (pos + c) true remSeeds hashes (entries.drop c) tail hpos_rest hrec hremE with
+              ⟨segs, kept, hpart, htot, hseg_pos, hkept, hrev_kind, hfalse_rev, hblk_kind, hcov_sub⟩
+            have hcurE_len : (entries.take c).length = c := by rw [List.length_take]; omega
+            rcases partitionRevealedRun_spec keep pos (entries.take c) with
+              ⟨hcur_tot, hcur_pos, hcur_kind, hcur_kept⟩
+            rw [hcurE_len] at hcur_tot
+            have hbLen := obtainBlockSeeds_length ops.ggmLeft ops.ggmRight wideCover
+              (cover pos c) seeds bSeeds remSeeds hobs
+            have hsaltsLen : (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)).length = c :=
+              expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c (cover pos c) bSeeds
+                (cover_validTiling pos c) hbLen
+            refine ⟨(partitionRevealedRun keep pos (entries.take c)).1 ++ segs,
+                    (partitionRevealedRun keep pos (entries.take c)).2 ++ kept,
+                    ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+            · rw [expandRuns_false]; dsimp only [partitionInputRuns]
+              split
+              · omega
+              · rw [hpart]
+            · rw [segTotal_append, hcur_tot, htot]; rfl
+            · intro s hs; rw [List.mem_append] at hs; rcases hs with h1 | h2
+              · exact hcur_pos s h1
+              · exact hseg_pos s h2
+            · rw [List.filter_append, List.map_append, hkept]
+              congr 1; rw [hcur_kept]
+              have hfilt_zip : ∀ (p0 : Nat) (es : List DigestRef) (ss : List Seed),
+                  es.length = ss.length →
+                  (((unitBlocks p0 (es.zip ss)).map (fun x => (x.1.p, x.2.1, x.2.2))).filter
+                    (fun t => keep t.1)).map (fun t => t.2.1) =
+                  ((unitBlocks p0 es).filter (fun p => keep p.1.p)).map Prod.snd := by
+                intro p0 es ss hlen_eq
+                induction es generalizing p0 ss with
+                | nil => cases ss with | nil => rfl | cons _ _ => simp at hlen_eq
+                | cons e es' ihe =>
+                  cases ss with
+                  | nil => simp at hlen_eq
+                  | cons s ss' =>
+                    simp only [List.length_cons, Nat.add_right_cancel_iff] at hlen_eq
+                    simp only [List.zip_cons_cons, unitBlocks, List.map_cons, List.filter_cons]
+                    cases keep p0 <;> simp [ihe (p0 + 1) ss' hlen_eq]
+              exact (hfilt_zip pos (entries.take c)
+                (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds))
+                (by omega)).symm
+            · intro idx r salt hrm
+              rw [segKindAt_append, hcur_tot]
+              rw [List.mem_append] at hrm
+              rcases hrm with hcur | htail_m
+              · rw [List.mem_map] at hcur
+                rcases hcur with ⟨⟨b, rs⟩, hmem_ub, heq⟩
+                rw [unitBlocks_mem_iff] at hmem_ub
+                rcases hmem_ub with ⟨i, hi, rfl, _⟩
+                simp only [Prod.mk.injEq] at heq
+                rcases heq with ⟨rfl, _, _⟩
+                have hi_c : i < c := by rw [List.length_zip, hcurE_len, hsaltsLen, Nat.min_self] at hi; exact hi
+                have hin : pos ≤ pos + i ∧ pos + i < pos + c := by omega
+                simp only [hin, and_self, ↓reduceIte]
+                exact hcur_kind i (by omega)
+              · have hbr := (parseRuns_revealed_spec ops resolve wideCover (pos + c)
+                  (expandRuns true rest) remSeeds hashes (entries.drop c) tail hrec).1 (idx, r, salt) htail_m
+                have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by dsimp at hbr; omega
+                simp only [hnot, ↓reduceIte]
+                exact hrev_kind idx r salt htail_m
+            · intro idx hlo hhi hsk
+              rw [segKindAt_append, hcur_tot] at hsk
+              by_cases hin : pos ≤ idx ∧ idx < pos + c
+              · simp only [hin, and_self, ↓reduceIte] at hsk
+                have hk_eq := hcur_kind (idx - pos) (by omega)
+                rw [show pos + (idx - pos) = idx by omega, hsk] at hk_eq
+                have hkeep_t : keep idx = true := by cases hk : keep idx <;> simp [hk] at hk_eq ⊢
+                let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)
+                have hsaltsLen' : salts.length = c := hsaltsLen
+                have hi_s : idx - pos < salts.length := by omega
+                have hi_e : idx - pos < (entries.take c).length := by omega
+                refine ⟨(entries.take c)[idx - pos]'hi_e, salts[idx - pos]'hi_s,
+                  List.mem_append_left _ ?_, hkeep_t⟩
+                rw [List.mem_map]
+                refine ⟨(⟨0, idx⟩, ((entries.take c)[idx - pos]'hi_e, salts[idx - pos]'hi_s)), ?_, rfl⟩
+                rw [unitBlocks_mem_iff]
+                refine ⟨idx - pos, (by rw [List.length_zip, hcurE_len, hsaltsLen, Nat.min_self]; omega),
+                  (by congr 1; omega), (by rw [List.getElem_zip])⟩
+              · simp only [hin, ↓reduceIte] at hsk
+                rcases hfalse_rev idx (by omega) (by dsimp [sumLengths] at hhi; omega) hsk with ⟨r, s, hm, hk⟩
+                exact ⟨r, s, List.mem_append_right _ hm, hk⟩
+            · intro b x hm
+              rw [List.mem_append] at hm
+              rcases hm with hcur | htail_m
+              · rw [unitBlocks_mem_iff] at hcur
+                rcases hcur with ⟨i, hi, rfl, _⟩
+                rw [List.length_map, List.length_zip, hcurE_len, hsaltsLen, Nat.min_self] at hi
+                cases hk : keep (pos + i) with
+                | false =>
+                  left
+                  intro j hj
+                  have hjeq : j = pos + i := by dsimp [Peak.ContainsIndex, Peak.endExcl, Peak.size] at hj; omega
+                  subst hjeq
+                  rw [segKindAt_append, hcur_tot]
+                  have hin : pos ≤ pos + i ∧ pos + i < pos + c := by omega
+                  simp only [hin, and_self, ↓reduceIte]
+                  rw [hcur_kind i (by rw [hcurE_len]; exact hi), hk]; rfl
+                | true =>
+                  right
+                  let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)
+                  have hsaltsLen' : salts.length = c := hsaltsLen
+                  have hi_s : i < salts.length := by omega
+                  have hi_e : i < (entries.take c).length := by omega
+                  refine ⟨(entries.take c)[i]'hi_e, salts[i]'hi_s, rfl, ?_, (by simpa using hk)⟩
+                  apply List.mem_append_left
+                  rw [List.mem_map]
+                  refine ⟨(⟨0, pos + i⟩, ((entries.take c)[i]'hi_e, salts[i]'hi_s)), ?_, rfl⟩
+                  rw [unitBlocks_mem_iff]
+                  refine ⟨i, (by rw [List.length_zip, hcurE_len, hsaltsLen, Nat.min_self]; exact hi), rfl, ?_⟩
+                  rw [List.getElem_zip]
+              · rcases hblk_kind b x htail_m with hhid | hrev
+                · left
+                  intro j hj
+                  have htTail := (parseRuns_validTiling ops resolve wideCover (pos + c)
+                    (expandRuns true rest) remSeeds hashes (entries.drop c) tail hrec).1
+                  have hbnd := ValidTiling.mem_bounds htTail (List.mem_map.mpr ⟨(b, x), htail_m, rfl⟩)
+                  dsimp only [Peak.ContainsIndex] at hj
+                  have hbp : pos + c ≤ b.p := hbnd.2.1
+                  have hnot : ¬ (pos ≤ j ∧ j < pos + c) := by omega
+                  rw [segKindAt_append, hcur_tot]
+                  simp only [hnot, ↓reduceIte]
+                  exact hhid j hj
+                · right
+                  rcases hrev with ⟨r, salt, hbeq, hrm, hk⟩
+                  exact ⟨r, salt, hbeq, List.mem_append_right _ hrm, hk⟩
+            · intro x c' hx hle hall b hb
+              by_cases hc'0 : c' = 0
+              · subst hc'0; simp [cover] at hb
+              · by_cases hx_lt : x < pos + c
+                · have hend_le : x + c' ≤ pos + c := by
+                    cases rest with
+                    | nil => dsimp [sumLengths] at hle; omega
+                    | cons c₂ rest₂ =>
+                      have hc₂ : 1 ≤ c₂ := hpos_rest c₂ (List.mem_cons_self ..)
+                      have hsegs_head : ∃ segs₂, segs = (true, c₂) :: segs₂ := by
+                        dsimp [expandRuns, partitionInputRuns] at hpart
+                        cases hsub_p : partitionInputRuns keep (pos + c + c₂) (expandRuns false rest₂) (entries.drop c) with
+                        | none => simp [hsub_p] at hpart
+                        | some p2 =>
+                          simp only [hsub_p, Option.some.injEq, Prod.mk.injEq] at hpart
+                          exact ⟨p2.1, hpart.1.symm⟩
+                      rcases hsegs_head with ⟨segs₂, hsegs_eq⟩
+                      refine Classical.byContradiction fun hgt => ?_
+                      have h1 := hall (pos + c) ⟨by omega, by omega⟩
+                      rw [segKindAt_append, hcur_tot] at h1
+                      have hnot : ¬ (pos ≤ pos + c ∧ pos + c < pos + c) := by omega
+                      simp only [hnot, ↓reduceIte, hsegs_eq, segKindAt] at h1
+                      have hin₂ : pos + c ≤ pos + c ∧ pos + c < pos + c + c₂ := by omega
+                      simp [hin₂] at h1
+                  rcases cover_nested_subblock pos c x c' hx hend_le hb with ⟨anc, hanc_mem, hle_h, hsub_a⟩
+                  rcases List.mem_iff_getElem.mp hanc_mem with ⟨ia, hia, hg_a⟩
+                  refine ⟨anc, bSeeds[ia]'(by omega), List.mem_append_left _ ?_, hle_h, hsub_a⟩
+                  rw [List.mem_iff_getElem]
+                  refine ⟨ia, by rw [List.length_zip, hbLen, Nat.min_self]; exact hia, ?_⟩
+                  rw [List.getElem_zip, hg_a]
+                · have hx_ge : pos + c ≤ x := by omega
+                  rcases hcov_sub x c' hx_ge (by dsimp [sumLengths] at hle; omega) (by
+                    intro i hi
+                    have h1 := hall i hi
+                    rw [segKindAt_append, hcur_tot] at h1
+                    have hnot : ¬ (pos ≤ i ∧ i < pos + c) := by omega
+                    simp only [hnot, ↓reduceIte] at h1
+                    exact h1) b hb with ⟨anc, sAnc, hm_c, hle_h, hsub_a⟩
+                  exact ⟨anc, sAnc, List.mem_append_right _ hm_c, hle_h, hsub_a⟩
 
-private theorem buildSlicedRuns_and_parseRuns
+/-- Helper: `emitOutputRuns` succeeds and `parseRuns` over the emitted output reproduces `kept`
+    and only `et.Subtree` blocks! -/
+private theorem emitOutputRuns_and_parseRuns
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (resolve : DigestRef → Digest) (height start : Nat) (hP : 2 ^ height ∣ start)
-    (t : EvalTree Hash height start)
-    (recorded : List (Peak × Hash)) (hrec_eq : recorded = (feedBlocksTracked ops.hashNode [] [] t.blocks).2)
-    (revealedIn : List (Nat × DigestRef × Seed))
-    (hpw : revealedIn.Pairwise (fun a b => a.1 < b.1))
-    (hrev_in_blocks : ∀ idx r salt, (idx, r, salt) ∈ revealedIn → (⟨0, idx⟩, ops.hashLeaf (resolve r) salt) ∈ t.blocks)
-    (wideRootOut : Option Seed)
+    (resolve : DigestRef → Digest)
+    {height : Nat}
+    (et : EvalTree Hash height 0)
+    (recorded : List (Peak × Hash))
+    (hrec_sub : ∀ b x, (b, x) ∈ recorded → et.Subtree ops.hashNode b x)
+    (hrec_hid : ∀ b, b.Aligned → b.SubsetOf ⟨height, 0⟩ →
+      (∀ bh ∈ et.blocks, b.SubsetOf bh.1 → bh.1.h ≤ b.h) →
+      ∃ x, (b, x) ∈ recorded)
+    (revealed : List (Nat × DigestRef × Seed))
     (coverSeeds : List (Peak × Seed))
-    (hcover_aligned : ∀ bs ∈ coverSeeds, bs.1.Aligned)
-    (hcover_salt : ∀ idx r salt, (idx, r, salt) ∈ revealedIn →
-      ∀ b s, (b, s) ∈ coverSeeds → b.ContainsIndex idx →
-        deriveSubseed ops.ggmLeft ops.ggmRight b.h b.p s 0 idx = salt)
-    (hwide_salt : ∀ sRoot, wideRootOut = some sRoot →
-      ∀ idx r salt, (idx, r, salt) ∈ revealedIn →
-        deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot 0 idx = salt)
-    (outRuns : List (Bool × Nat)) (pos : Nat) (entriesOut : List DigestRef)
-    (hbounds : start ≤ pos ∧ pos + outRuns.foldr (fun rc acc => rc.2 + acc) 0 ≤ start + 2 ^ height)
-    (hstep3 : ∀ (x c : Nat),
-      (∀ i, x ≤ i → i < x + c → segKindAt pos i outRuns = some true) →
-      (x = pos ∨ segKindAt pos (x - 1) outRuns = some false) →
-      (x + c = pos + outRuns.foldr (fun rc acc => rc.2 + acc) 0 ∨ segKindAt pos (x + c) outRuns = some false) →
-      start ≤ x → x + c ≤ start + 2 ^ height →
-      ∀ target ∈ cover x c, ∃ h, lookupRecordedHash recorded target = some h)
-    (hstep4 : ∀ (x c : Nat), 1 ≤ c →
-      (∀ i, x ≤ i → i < x + c → segKindAt pos i outRuns = some false) →
-      wideRootOut = none →
-      ∀ target ∈ cover x c, ∃ s, deriveSeedFromCover ops.ggmLeft ops.ggmRight coverSeeds target = some s)
-    (hpos_out : ∀ r ∈ outRuns, 1 ≤ r.2)
-    (halt_out : ∀ (a b : Bool × Nat) (l₁ l₂ : List (Bool × Nat)),
-      outRuns = l₁ ++ a :: b :: l₂ → a.1 ≠ b.1)
-    (hentries_match :
-      let revInRange := revealedIn.filter (fun tr =>
-        decide (pos ≤ tr.1 ∧ tr.1 < pos + outRuns.foldr (fun rc acc => rc.2 + acc) 0) &&
-        (segKindAt pos tr.1 outRuns == some false))
-      entriesOut = revInRange.map (fun tr => tr.2.1) ∧
-      ∀ idx, segKindAt pos idx outRuns = some false →
-        ∃ r salt, (idx, r, salt) ∈ revInRange) :
-    ∃ hashesOut seedsOut revBlks,
-      buildSlicedRuns ops.ggmLeft ops.ggmRight recorded coverSeeds wideRootOut.isNone pos outRuns =
-        some (hashesOut, seedsOut, revBlks) ∧
-      ∃ parsedOut,
-        parseRuns ops resolve height start wideRootOut pos outRuns
-          (if wideRootOut.isSome then [] else seedsOut) hashesOut entriesOut = some parsedOut ∧
-        parsedOut.remSeeds = [] ∧
-        parsedOut.remHashes = [] ∧
-        parsedOut.remEntries = [] ∧
-        (∀ bh ∈ parsedOut.blocks, t.Subtree ops.hashNode bh.1 bh.2) ∧
-        parsedOut.revealed = revealedIn.filter (fun tr =>
-          decide (pos ≤ tr.1 ∧ tr.1 < pos + outRuns.foldr (fun rc acc => rc.2 + acc) 0) &&
-          (segKindAt pos tr.1 outRuns == some false)) := by
-  have mapM_of_forall : ∀ {α β : Type} (f : α → Option β) (xs : List α),
-      (∀ a ∈ xs, ∃ b, f a = some b) →
-      ∃ ys, ∃ hlen : ys.length = xs.length, xs.mapM f = some ys ∧
-        ∀ i (hi : i < xs.length), f xs[i] = some (ys[i]'(by rw [hlen]; exact hi)) := by
-    intro α β f xs hfa
-    induction xs with
-    | nil => exact ⟨[], rfl, rfl, fun _ h => by cases h⟩
-    | cons a as iha =>
-      rcases hfa a (List.mem_cons_self ..) with ⟨b, hb⟩
-      rcases iha (fun x hx => hfa x (List.mem_cons_of_mem _ hx)) with ⟨bs, hlen, hbs, hget⟩
-      refine ⟨b :: bs, by simp [hlen], ?_, ?_⟩
-      · simp [List.mapM_cons, hb, hbs]
-      · intro i hi
-        cases i with
-        | zero => exact hb
-        | succ j => exact hget j (by simp at hi; omega)
-  have block_subtree : ∀ bh ∈ t.blocks, t.Subtree ops.hashNode bh.1 bh.2 := by
-    clear hP hrec_eq hrev_in_blocks hstep3 hstep4 hentries_match hbounds hwide_salt
-    induction t with
-    | cut _ _ _ => intro bh hbh; simp [EvalTree.blocks] at hbh; rcases hbh with ⟨rfl, rfl⟩; exact ⟨rfl, rfl⟩
-    | node l r ihl ihr =>
-      intro bh hbh
-      simp [EvalTree.blocks] at hbh
-      rcases hbh with h1 | h2
-      · exact Or.inr (Or.inl (ihl bh h1))
-      · exact Or.inr (Or.inr (ihr bh h2))
-  induction outRuns generalizing pos entriesOut with
+    (wideCoverOut : Option (List (Peak × Seed)))
+    (redact : Bool)
+    (hmode_wc : redact = true → wideCoverOut = none)
+    (hmode_false : redact = false → ∃ wc, wideCoverOut = some wc)
+    (hcov_salt : ∀ anc sAnc, (anc, sAnc) ∈ coverSeeds →
+      anc.Aligned ∧
+      ∀ idx, anc.ContainsIndex idx →
+        ∃ r, (idx, r, deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc 0 idx) ∈ revealed)
+    (hwc_salt : ∀ wc, wideCoverOut = some wc →
+      ∀ b, b.Aligned →
+        (∃ anc sAnc, (anc, sAnc) ∈ coverSeeds ∧ b.h ≤ anc.h ∧ b.SubsetOf anc) →
+        ∃ s, deriveFromCover ops.ggmLeft ops.ggmRight wc b = some s ∧
+          ∀ idx, b.ContainsIndex idx →
+            ∃ r, (idx, r, deriveSubseed ops.ggmLeft ops.ggmRight b.h b.p s 0 idx) ∈ revealed)
+    (hrev_pw : revealed.Pairwise (fun a b => a.1 < b.1))
+    (hrev_sub : ∀ idx r salt, (idx, r, salt) ∈ revealed →
+      et.Subtree ops.hashNode ⟨0, idx⟩ (ops.hashLeaf (resolve r) salt))
+    (outRuns : List (Bool × Nat))
+    (hblk_keep : ∀ bh ∈ et.blocks,
+      (∀ i, bh.1.ContainsIndex i → segKindAt 0 i outRuns = some true) ∨
+      (bh.1.p ≥ segTotal outRuns) ∨
+      (∃ r salt, bh.1 = ⟨0, bh.1.p⟩ ∧ (bh.1.p, r, salt) ∈ revealed ∧
+        segKindAt 0 bh.1.p outRuns = some false))
+    (pos : Nat) (isHid : Bool) (runLens : List Nat)
+    (kept : List (Nat × DigestRef × Seed))
+    (hpos_runs : ∀ c ∈ runLens, 1 ≤ c)
+    (hruns_sub : ∀ i v, segKindAt pos i (expandRuns isHid runLens) = some v → segKindAt 0 i outRuns = some v)
+    (hprev_false : isHid = true → pos > 0 → segKindAt 0 (pos - 1) outRuns = some false)
+    (hruns_end : pos + sumLengths runLens = segTotal outRuns)
+    (hruns_le : segTotal outRuns ≤ 2 ^ height)
+    (hrev_cov : ∀ x c, pos ≤ x → x + c ≤ pos + sumLengths runLens →
+      (∀ i, x ≤ i ∧ i < x + c → segKindAt pos i (expandRuns isHid runLens) = some false) →
+      ∀ b ∈ cover x c, ∃ anc sAnc, (anc, sAnc) ∈ coverSeeds ∧ b.h ≤ anc.h ∧ b.SubsetOf anc)
+    (hkept_eq : kept = revealed.filter (fun t =>
+      match segKindAt pos t.1 (expandRuns isHid runLens) with | some false => true | _ => false)) :
+    ∃ outHashes derivedSeeds parsed,
+      emitOutputRuns ops.ggmLeft ops.ggmRight recorded coverSeeds redact pos (expandRuns isHid runLens) =
+        some (outHashes, derivedSeeds) ∧
+      parseRuns ops resolve wideCoverOut pos (expandRuns isHid runLens)
+        (if redact then derivedSeeds else []) outHashes (kept.map fun t => t.2.1) = some parsed ∧
+      parsed.remSeeds = [] ∧ parsed.remHashes = [] ∧ parsed.remEntries = [] ∧
+      parsed.revealed = kept ∧
+      (∀ bh ∈ parsed.blocks, et.Subtree ops.hashNode bh.1 bh.2) ∧
+      (redact = true → ∀ s ∈ derivedSeeds,
+        ∃ (b anc : Peak) (sAnc : Seed), b.Aligned ∧ (anc, sAnc) ∈ coverSeeds ∧ b.h ≤ anc.h ∧ b.SubsetOf anc ∧
+          s = deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc b.h b.p ∧
+          ∀ i, b.ContainsIndex i → segKindAt 0 i outRuns = some false) := by
+  induction runLens generalizing pos isHid kept with
   | nil =>
-    have hfilt_nil : revealedIn.filter (fun tr =>
-        decide (pos ≤ tr.1 ∧ tr.1 < pos + ([] : List (Bool × Nat)).foldr (fun rc acc => rc.2 + acc) 0) &&
-        (segKindAt pos tr.1 [] == some false)) = [] := by
-      apply List.filter_eq_nil_iff.mpr; intro tr _; simp [segKindAt]
-    have hent_nil : entriesOut = [] := by rw [hentries_match.1, hfilt_nil]; rfl
-    subst hent_nil
-    refine ⟨[], [], [], rfl, ⟨[], [], [], [], []⟩, ?_, rfl, rfl, rfl,
-      (by intro _ h; cases h), hfilt_nil.symm⟩
-    cases wideRootOut <;> rfl
-  | cons hd rest ih =>
-    rcases hd with ⟨isHid, c⟩
-    have hc : 1 ≤ c := hpos_out (isHid, c) (List.mem_cons_self ..)
-    have hpos_rest : ∀ r ∈ rest, 1 ≤ r.2 := fun r hr => hpos_out r (List.mem_cons_of_mem _ hr)
-    have halt_rest : ∀ (a b : Bool × Nat) (l₁ l₂ : List (Bool × Nat)),
-        rest = l₁ ++ a :: b :: l₂ → a.1 ≠ b.1 := fun a b l₁ l₂ heq =>
-      halt_out a b ((isHid, c) :: l₁) l₂ (by simp [heq])
-    have htot_eq : ((isHid, c) :: rest).foldr (fun rc acc => rc.2 + acc) 0 =
-        c + rest.foldr (fun rc acc => rc.2 + acc) 0 := rfl
-    have hstep4_rest : ∀ (x c' : Nat), 1 ≤ c' →
-        (∀ i, x ≤ i → i < x + c' → segKindAt (pos + c) i rest = some false) →
-        wideRootOut = none →
-        ∀ target ∈ cover x c', ∃ s, deriveSeedFromCover ops.ggmLeft ops.ggmRight coverSeeds target = some s := by
-      intro x c' hc' hsk hwn target htar
-      have hge_posc := (segKindAt_bounds (pos + c) x rest false (hsk x (Nat.le_refl _) (by omega))).1
-      apply hstep4 x c' hc' _ hwn target htar
-      intro i hi₁ hi₂
-      dsimp [segKindAt]
+    have hkept_nil : kept = [] := by rw [hkept_eq]; simp [expandRuns, segKindAt]
+    subst hkept_nil
+    refine ⟨[], [], ⟨[], [], [], [], [], []⟩, rfl, ?_, rfl, rfl, rfl, rfl,
+      (by intro _ hm; cases hm), (by intro _ _ hm; cases hm)⟩
+    cases redact <;> rfl
+  | cons c rest ih =>
+    have hc1 : 1 ≤ c := hpos_runs c (List.mem_cons_self ..)
+    have hpos_rest : ∀ c' ∈ rest, 1 ≤ c' := fun c' hc' => hpos_runs c' (List.mem_cons_of_mem _ hc')
+    have hsub_tl : ∀ i v, segKindAt (pos + c) i (expandRuns (!isHid) rest) = some v →
+        segKindAt 0 i outRuns = some v := by
+      intro i v hv
+      have hb := segKindAt_bounds (pos + c) i (expandRuns (!isHid) rest) v hv
+      apply hruns_sub i v
+      dsimp [expandRuns, segKindAt]
       have hnot : ¬ (pos ≤ i ∧ i < pos + c) := by omega
-      simp [hnot, hsk i hi₁ hi₂]
+      simp [hnot, hv]
+    have hcov_tl : ∀ x c', pos + c ≤ x → x + c' ≤ pos + c + sumLengths rest →
+        (∀ i, x ≤ i ∧ i < x + c' → segKindAt (pos + c) i (expandRuns (!isHid) rest) = some false) →
+        ∀ b ∈ cover x c', ∃ anc sAnc, (anc, sAnc) ∈ coverSeeds ∧ b.h ≤ anc.h ∧ b.SubsetOf anc := by
+      intro x c' hx hle hall b hb
+      apply hrev_cov x c' (by omega) (by dsimp [sumLengths]; omega) _ b hb
+      intro i hi
+      have hnot : ¬ (pos ≤ i ∧ i < pos + c) := by omega
+      simp [expandRuns, segKindAt, hnot, hall i hi]
     cases isHid with
     | true =>
-      have hcur_hidden : ∀ i, pos ≤ i → i < pos + c → segKindAt pos i ((true, c) :: rest) = some true := by
-        intro i hi₁ hi₂; dsimp [segKindAt]; simp [hi₁, hi₂]
-      have hright_bnd :
-          pos + c = pos + ((true, c) :: rest).foldr (fun rc acc => rc.2 + acc) 0 ∨
-          segKindAt pos (pos + c) ((true, c) :: rest) = some false := by
-        cases rest with
-        | nil => left; simp
-        | cons r₂ rest₂ =>
-          right
-          have hne : true ≠ r₂.1 := halt_out (true, c) r₂ [] rest₂ rfl
-          have hr2_f : r₂.1 = false := by cases hr : r₂.1 <;> simp_all
-          have hr2_pos : 1 ≤ r₂.2 := hpos_rest r₂ (List.mem_cons_self ..)
-          dsimp [segKindAt]
-          have h1 : ¬ (pos ≤ pos + c ∧ pos + c < pos + c) := by omega
-          have h2 : pos + c ≤ pos + c ∧ pos + c < pos + c + r₂.2 := by omega
-          simp [h2, hr2_f]
-      rcases mapM_of_forall (lookupRecordedHash recorded) (cover pos c)
-          (hstep3 pos c hcur_hidden (Or.inl rfl) hright_bnd hbounds.1 (by rw [htot_eq] at hbounds; omega)) with
-        ⟨curH, hcurH_len, hcurH_map, hcurH_get⟩
-      have hstep3_rest : ∀ (x c' : Nat),
-          (∀ i, x ≤ i → i < x + c' → segKindAt (pos + c) i rest = some true) →
-          (x = pos + c ∨ segKindAt (pos + c) (x - 1) rest = some false) →
-          (x + c' = pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0 ∨ segKindAt (pos + c) (x + c') rest = some false) →
-          start ≤ x → x + c' ≤ start + 2 ^ height →
-          ∀ target ∈ cover x c', ∃ h, lookupRecordedHash recorded target = some h := by
-        intro x c' hsk hlb hrb hlo_x hhi_x target htar
-        by_cases hcz : c' = 0
-        · subst hcz; rw [cover.eq_def] at htar; simp at htar
-        · have hge_posc := (segKindAt_bounds (pos + c) x rest true (hsk x (Nat.le_refl _) (by omega))).1
-          have hlb' : x = pos ∨ segKindAt pos (x - 1) ((true, c) :: rest) = some false := by
-            rcases hlb with rfl | hf
-            · -- Impossible: `rest` starts with `(false, _)` because `(true, c) :: rest` alternates!
-              exfalso
-              have hx_true := hsk (pos + c) (Nat.le_refl _) (by omega)
+      have hkept_tl : kept = revealed.filter (fun t =>
+          match segKindAt (pos + c) t.1 (expandRuns false rest) with | some false => true | _ => false) := by
+        rw [hkept_eq]
+        apply List.filter_congr
+        intro t _
+        rw [expandRuns_true]
+        dsimp only [segKindAt]
+        by_cases hin : pos ≤ t.1 ∧ t.1 < pos + c
+        · simp only [hin, and_self, ↓reduceIte]
+          have hnot_tl : segKindAt (pos + c) t.1 (expandRuns false rest) = none := by
+            cases h : segKindAt (pos + c) t.1 (expandRuns false rest) with
+            | none => rfl
+            | some v => have := segKindAt_bounds (pos + c) t.1 _ v h; omega
+          rw [hnot_tl]
+        · simp only [hin, ↓reduceIte]
+      rcases ih (pos + c) false kept hpos_rest hsub_tl (by intro h; cases h)
+          (by dsimp [sumLengths] at hruns_end; omega) hcov_tl hkept_tl with
+        ⟨tailH, tailS, tailP, hemitT, hparseT, hremST, hremHT, hremET, hrevT, hsubT, hsecT⟩
+      have hlook_all : ∀ b ∈ cover pos c, ∃ hVal, lookupRecorded recorded b = some hVal ∧
+          et.Subtree ops.hashNode b hVal := by
+        intro b hb
+        have hvt := cover_validTiling pos c
+        have hbal := validTiling_mem_aligned hvt hb
+        have hbnd := ValidTiling.mem_bounds hvt hb
+        have hsub_root : b.SubsetOf ⟨height, 0⟩ := by
+          dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size, sumLengths] at hbnd hruns_end hruns_le ⊢; omega
+        have hno_sup : ∀ bh ∈ et.blocks, b.SubsetOf bh.1 → bh.1.h ≤ b.h := by
+          intro bh hbh hsub_bh
+          rcases hblk_keep bh hbh with hhid | hge_tot | ⟨_, _, hbeq, _, _⟩
+          · have hbh_lo : pos ≤ bh.1.p := by
+              by_cases hp0 : pos = 0
+              · omega
+              · refine Classical.byContradiction fun hlt => ?_
+                have hprev_f := hprev_false rfl (by omega)
+                have hcont_pm1 : bh.1.ContainsIndex (pos - 1) := by
+                  have h1 := hbnd.2.1; have h2 := hsub_bh.1; have h3 := hsub_bh.2; have h4 := b.size_pos
+                  dsimp [Peak.ContainsIndex, Peak.endExcl] at h3 ⊢; omega
+                have := hhid (pos - 1) hcont_pm1
+                rw [hprev_f] at this; cases this
+            have hbh_hi : bh.1.endExcl ≤ pos + c := by
               cases rest with
-              | nil => cases hx_true
-              | cons r₂ rest₂ =>
-                have hne : true ≠ r₂.1 := halt_out (true, c) r₂ [] rest₂ rfl
-                have hr2_f : r₂.1 = false := by cases hr : r₂.1 <;> simp_all
-                have hr2_pos : 1 ≤ r₂.2 := hpos_rest r₂ (List.mem_cons_self ..)
-                dsimp [segKindAt] at hx_true
-                have h2 : pos + c ≤ pos + c ∧ pos + c < pos + c + r₂.2 := by omega
-                simp [h2, hr2_f] at hx_true
-            · right
-              have hge_xm1 := (segKindAt_bounds (pos + c) (x - 1) rest false hf).1
-              dsimp [segKindAt]
-              have hnot : ¬ (pos ≤ x - 1 ∧ x - 1 < pos + c) := by omega
-              simp [hnot, hf]
-          have hrb' : x + c' = pos + ((true, c) :: rest).foldr (fun rc acc => rc.2 + acc) 0 ∨
-              segKindAt pos (x + c') ((true, c) :: rest) = some false := by
-            rcases hrb with heq | hf
-            · left; rw [htot_eq]; omega
-            · right; dsimp [segKindAt]; have hnot : ¬ (pos ≤ x + c' ∧ x + c' < pos + c) := by omega
-              simp [hnot, hf]
-          apply hstep3 x c' _ hlb' hrb' hlo_x hhi_x target htar
-          intro i hi₁ hi₂
-          dsimp [segKindAt]
-          have hnot : ¬ (pos ≤ i ∧ i < pos + c) := by omega
-          simp [hnot, hsk i hi₁ hi₂]
-      have hfilt_eq :
-          revealedIn.filter (fun tr =>
-            decide (pos + c ≤ tr.1 ∧ tr.1 < pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0) &&
-            (segKindAt (pos + c) tr.1 rest == some false)) =
-          revealedIn.filter (fun tr =>
-            decide (pos ≤ tr.1 ∧ tr.1 < pos + ((true, c) :: rest).foldr (fun rc acc => rc.2 + acc) 0) &&
-            (segKindAt pos tr.1 ((true, c) :: rest) == some false)) := by
-        apply List.filter_congr
-        intro tr _
-        dsimp [segKindAt]
-        by_cases h1 : pos ≤ tr.1 ∧ tr.1 < pos + c
-        · have hnot : ¬ (pos + c ≤ tr.1 ∧ tr.1 < pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0) := by omega
-          simp [h1, hnot]
-        · have hiff : (pos + c ≤ tr.1 ∧ tr.1 < pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0) ↔
-              (pos ≤ tr.1 ∧ tr.1 < pos + (c + rest.foldr (fun rc acc => rc.2 + acc) 0)) := by
-            constructor <;> intro h <;> omega
-          simp only [h1, ↓reduceIte]
-          congr 1
-          exact decide_eq_decide.mpr hiff
-      have hent_rest :
-          let revInRest := revealedIn.filter (fun tr =>
-            decide (pos + c ≤ tr.1 ∧ tr.1 < pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0) &&
-            (segKindAt (pos + c) tr.1 rest == some false))
-          entriesOut = revInRest.map (fun tr => tr.2.1) ∧
-          ∀ idx, segKindAt (pos + c) idx rest = some false →
-            ∃ r salt, (idx, r, salt) ∈ revInRest := by
-        refine ⟨by rw [hfilt_eq]; exact hentries_match.1, ?_⟩
-        intro idx hsf
-        rw [hfilt_eq]
-        have hge_posc := (segKindAt_bounds (pos + c) idx rest false hsf).1
-        apply hentries_match.2 idx
-        dsimp [segKindAt]
-        have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by omega
-        simp [hnot, hsf]
-      rcases ih (pos + c) entriesOut ⟨by omega, by rw [htot_eq] at hbounds; omega⟩
-          hstep3_rest hstep4_rest hpos_rest halt_rest hent_rest with
-        ⟨tailH, tailS, tailB, hbuild_t, parsedT, hparse_t, hremS, hremH, hremE, hsub_t, hrev_t⟩
-      refine ⟨curH ++ tailH, tailS, tailB, ?_, ⟨(cover pos c).zip curH ++ parsedT.blocks,
-        parsedT.revealed, parsedT.remSeeds, parsedT.remHashes, parsedT.remEntries⟩, ?_,
-        hremS, hremH, hremE, ?_, by rw [hrev_t, hfilt_eq]⟩
-      · dsimp [buildSlicedRuns]; rw [hcurH_map, hbuild_t]
-      · dsimp [parseRuns]
-        have hnot_lt : ¬ ((curH ++ tailH).length < (cover pos c).length) := by
-          rw [List.length_append, hcurH_len]; omega
-        simp only [hnot_lt, ↓reduceIte]
-        have htake : (curH ++ tailH).take (cover pos c).length = curH := by
-          rw [← hcurH_len]; exact List.take_left
-        have hdrop : (curH ++ tailH).drop (cover pos c).length = tailH := by
-          rw [← hcurH_len]; exact List.drop_left
-        rw [htake, hdrop, hparse_t]
-      · intro bh hbh
-        rw [List.mem_append] at hbh
-        rcases hbh with hcur | htail_b
-        · rcases List.getElem_of_mem hcur with ⟨j, hj, hpair⟩
-          simp only [List.getElem_zip] at hpair
-          have hj_cov : j < (cover pos c).length := by simp [hcurH_len] at hj; exact hj
-          have hlook := hcurH_get j hj_cov
-          unfold lookupRecordedHash at hlook
-          cases hfind : recorded.find? (fun p => p.1 == (cover pos c)[j]) with
-          | none => simp [hfind] at hlook
-          | some found =>
-            simp only [hfind, Option.some.injEq] at hlook
-            have hmem_rec := List.mem_of_find?_eq_some hfind
-            have hpred := List.find?_some hfind
-            simp only [beq_iff_eq] at hpred
-            rw [← hpair, ← hlook, ← hpred]
-            rw [hrec_eq] at hmem_rec
-            exact feedBlocksTracked_only_subtrees ops.hashNode t hmem_rec
-        · exact hsub_t bh htail_b
-    | false =>
-      have hcur_rev : ∀ i, pos ≤ i → i < pos + c → segKindAt pos i ((false, c) :: rest) = some false := by
-        intro i hi₁ hi₂; dsimp [segKindAt]; simp [hi₁, hi₂]
-      have hstep3_rest : ∀ (x c' : Nat),
-          (∀ i, x ≤ i → i < x + c' → segKindAt (pos + c) i rest = some true) →
-          (x = pos + c ∨ segKindAt (pos + c) (x - 1) rest = some false) →
-          (x + c' = pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0 ∨ segKindAt (pos + c) (x + c') rest = some false) →
-          start ≤ x → x + c' ≤ start + 2 ^ height →
-          ∀ target ∈ cover x c', ∃ h, lookupRecordedHash recorded target = some h := by
-        intro x c' hsk hlb hrb hlo_x hhi_x target htar
-        by_cases hcz : c' = 0
-        · subst hcz; rw [cover.eq_def] at htar; simp at htar
-        · have hge_posc := (segKindAt_bounds (pos + c) x rest true (hsk x (Nat.le_refl _) (by omega))).1
-          have hlb' : x = pos ∨ segKindAt pos (x - 1) ((false, c) :: rest) = some false := by
-            right
-            rcases hlb with rfl | hf
-            · dsimp [segKindAt]
-              have h1 : pos ≤ pos + c - 1 ∧ pos + c - 1 < pos + c := by omega
-              simp [h1]
-            · have hge_xm1 := (segKindAt_bounds (pos + c) (x - 1) rest false hf).1
-              dsimp [segKindAt]
-              have hnot : ¬ (pos ≤ x - 1 ∧ x - 1 < pos + c) := by omega
-              simp [hnot, hf]
-          have hrb' : x + c' = pos + ((false, c) :: rest).foldr (fun rc acc => rc.2 + acc) 0 ∨
-              segKindAt pos (x + c') ((false, c) :: rest) = some false := by
-            rcases hrb with heq | hf
-            · left; rw [htot_eq]; omega
-            · right; dsimp [segKindAt]; have hnot : ¬ (pos ≤ x + c' ∧ x + c' < pos + c) := by omega
-              simp [hnot, hf]
-          apply hstep3 x c' _ hlb' hrb' hlo_x hhi_x target htar
-          intro i hi₁ hi₂
-          dsimp [segKindAt]
-          have hnot : ¬ (pos ≤ i ∧ i < pos + c) := by omega
-          simp [hnot, hsk i hi₁ hi₂]
-      have hcur_seeds_ex : ∃ curS,
-          (if wideRootOut.isNone then
-            (cover pos c).mapM (deriveSeedFromCover ops.ggmLeft ops.ggmRight coverSeeds)
-          else some []) = some curS ∧
-          (wideRootOut = none → ∃ hlen : curS.length = (cover pos c).length,
-            ∀ i (hi : i < (cover pos c).length),
-              deriveSeedFromCover ops.ggmLeft ops.ggmRight coverSeeds (cover pos c)[i] =
-                some (curS[i]'(hlen ▸ hi))) := by
-        cases hwr : wideRootOut with
-        | some sRoot => exact ⟨[], rfl, fun h => by cases h⟩
-        | none =>
-          rcases mapM_of_forall (deriveSeedFromCover ops.ggmLeft ops.ggmRight coverSeeds)
-              (cover pos c) (hstep4 pos c hc hcur_rev hwr) with ⟨curS, hl, hm, hg⟩
-          exact ⟨curS, hm, fun _ => ⟨hl, hg⟩⟩
-      rcases hcur_seeds_ex with ⟨curS, hcurS_eq, hcurS_props⟩
-      let pCur : (Nat × DigestRef × Seed) → Bool := fun tr => decide (pos ≤ tr.1 ∧ tr.1 < pos + c)
-      let pRest : (Nat × DigestRef × Seed) → Bool := fun tr =>
-        decide (pos + c ≤ tr.1 ∧ tr.1 < pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0) &&
-        (segKindAt (pos + c) tr.1 rest == some false)
-      have hfilt_or :
-          revealedIn.filter (fun tr =>
-            decide (pos ≤ tr.1 ∧ tr.1 < pos + ((false, c) :: rest).foldr (fun rc acc => rc.2 + acc) 0) &&
-            (segKindAt pos tr.1 ((false, c) :: rest) == some false)) =
-          revealedIn.filter (fun tr => pCur tr || pRest tr) := by
-        apply List.filter_congr
-        intro tr _
-        dsimp [pCur, pRest, segKindAt]
-        by_cases h1 : pos ≤ tr.1 ∧ tr.1 < pos + c
-        · have h1' : pos ≤ tr.1 ∧ tr.1 < pos + (c + rest.foldr (fun rc acc => rc.2 + acc) 0) := by omega
-          simp [h1, h1']
-        · have hiff : (pos + c ≤ tr.1 ∧ tr.1 < pos + c + rest.foldr (fun rc acc => rc.2 + acc) 0) ↔
-              (pos ≤ tr.1 ∧ tr.1 < pos + (c + rest.foldr (fun rc acc => rc.2 + acc) 0)) := by
-            constructor <;> intro h <;> omega
-          simp only [h1, ↓reduceIte, decide_false, Bool.false_or]
-          congr 1
-          exact (decide_eq_decide.mpr hiff).symm
-      have hsplit : revealedIn.filter (fun tr => pCur tr || pRest tr) =
-          revealedIn.filter pCur ++ revealedIn.filter pRest :=
-        pairwise_filter_split Prod.fst (pos + c) pCur pRest revealedIn hpw
-          (fun x _ hpx => by dsimp [pCur] at hpx; simp at hpx; exact hpx.2)
-          (fun x _ hqx => by dsimp [pRest] at hqx; simp at hqx; exact hqx.1.1)
-      let revCur := revealedIn.filter pCur
-      let revRest := revealedIn.filter pRest
-      have hrevCur_fst : revCur.map Prod.fst = (List.range c).map (fun i => pos + i) := by
-        apply pairwise_exact_range Prod.fst pos c revCur (hpw.filter pCur)
-        · intro a ha
-          have hp_a := (List.mem_filter.mp ha).2
-          dsimp [pCur] at hp_a; simp at hp_a; exact hp_a
-        · intro i hi
-          rcases hentries_match.2 (pos + i) (hcur_rev (pos + i) (by omega) (by omega)) with ⟨r, salt, hm⟩
-          have hm_in := (List.mem_filter.mp hm).1
-          refine ⟨(pos + i, r, salt), List.mem_filter.mpr ⟨hm_in, ?_⟩, rfl⟩
-          dsimp [pCur]; simp; omega
-      have hrevCur_len : revCur.length = c := by
-        have := congrArg List.length hrevCur_fst; simp at this; exact this
-      have hent_split : entriesOut = revCur.map (fun tr => tr.2.1) ++ revRest.map (fun tr => tr.2.1) := by
-        rw [hentries_match.1, hfilt_or, hsplit, List.map_append]
-      have hent_rest :
-          entriesOut.drop c = revRest.map (fun tr => tr.2.1) ∧
-          ∀ idx, segKindAt (pos + c) idx rest = some false →
-            ∃ r salt, (idx, r, salt) ∈ revRest := by
-        refine ⟨?_, ?_⟩
-        · rw [hent_split, List.drop_append_of_le_length (by simp [hrevCur_len])]
-          simp [hrevCur_len]
-        · intro idx hsf
-          have hge_posc := (segKindAt_bounds (pos + c) idx rest false hsf).1
-          have hnot : ¬ (pos ≤ idx ∧ idx < pos + c) := by omega
-          rcases hentries_match.2 idx (by dsimp [segKindAt]; simp [hnot, hsf]) with ⟨r, salt, hm⟩
-          rw [hfilt_or, hsplit, List.mem_append] at hm
-          rcases hm with h1 | h2
-          · have hp1 := (List.mem_filter.mp h1).2
-            dsimp [pCur] at hp1; simp at hp1; omega
-          · exact ⟨r, salt, h2⟩
-      rcases ih (pos + c) (entriesOut.drop c) ⟨by omega, by rw [htot_eq] at hbounds; omega⟩
-          hstep3_rest hstep4_rest hpos_rest halt_rest hent_rest with
-        ⟨tailH, tailS, tailB, hbuild_t, parsedT, hparse_t, hremS, hremH, hremE, hsub_t, hrev_t⟩
-      have hobs_res : ∃ bSeeds, ∃ hbLen : bSeeds.length = (cover pos c).length,
-          obtainBlockSeeds ops.ggmLeft ops.ggmRight height start wideRootOut (cover pos c)
-            (if wideRootOut.isSome then [] else curS ++ tailS) =
-              some (bSeeds, if wideRootOut.isSome then [] else tailS) ∧
-          ∀ j (hj : j < (cover pos c).length) (i : Nat),
-            i < c → (cover pos c)[j].ContainsIndex (pos + i) →
-              ∀ r salt, (pos + i, r, salt) ∈ revealedIn →
-                deriveSubseed ops.ggmLeft ops.ggmRight (cover pos c)[j].h (cover pos c)[j].p
-                  (bSeeds[j]'(hbLen ▸ hj)) 0 (pos + i) = salt := by
-        cases hwr : wideRootOut with
-        | some sRoot =>
-          let bSeeds := (cover pos c).map (fun b =>
-            deriveSubseed ops.ggmLeft ops.ggmRight height start sRoot b.h b.p)
-          refine ⟨bSeeds, List.length_map .., rfl, ?_⟩
-          intro j hj i hi hcont r salt hrm
-          dsimp [bSeeds]
-          rw [List.getElem_map]
-          have hb_mem : (cover pos c)[j] ∈ cover pos c := List.getElem_mem hj
-          rcases (cover_validTiling pos c).mem_bounds hb_mem with ⟨hal_b, hlo_b, hhi_b⟩
-          have hsub_pk : Peak.SubsetOf (cover pos c)[j] ⟨height, start⟩ := by
-            dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hlo_b hhi_b ⊢
-            have hb1 := hbounds.1
-            have hb2 := hbounds.2
-            rw [htot_eq] at hb2
-            omega
-          have hbh_le : (cover pos c)[j].h ≤ height := by
-            refine Classical.byContradiction fun hgt => ?_
-            have := Nat.pow_le_pow_right (by omega : 1 ≤ 2) (by omega : height + 1 ≤ (cover pos c)[j].h)
-            rw [Nat.pow_succ] at this
-            dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hsub_pk; omega
-          have hsub_leaf : Peak.SubsetOf ⟨0, pos + i⟩ (cover pos c)[j] := by
-            dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl, Peak.size] at hcont ⊢; omega
-          rw [deriveSubseed_trans ops.ggmLeft ops.ggmRight ⟨height, start⟩ (cover pos c)[j]
-            ⟨0, pos + i⟩ sRoot hP hal_b (Nat.zero_le _) hbh_le hsub_leaf hsub_pk]
-          exact hwide_salt sRoot hwr (pos + i) r salt hrm
-        | none =>
-          rcases hcurS_props hwr with ⟨hcurS_len, hcurS_get⟩
-          refine ⟨curS, hcurS_len, ?_, ?_⟩
-          · dsimp [obtainBlockSeeds]
-            have hnot : ¬ ((curS ++ tailS).length < (cover pos c).length) := by
-              rw [List.length_append, hcurS_len]; omega
-            simp only [hnot, ↓reduceIte]
-            have ht : (curS ++ tailS).take (cover pos c).length = curS := by
-              rw [← hcurS_len]; exact List.take_left
-            have hd : (curS ++ tailS).drop (cover pos c).length = tailS := by
-              rw [← hcurS_len]; exact List.drop_left
-            rw [ht, hd]
-          · intro j hj i hi hcont r salt hrm
-            have hder := hcurS_get j hj
-            dsimp only [deriveSeedFromCover] at hder
-            split at hder
-            · cases hder
-            · next anc sAnc hfind =>
-              injection hder with hder_eq
-              have hanc_mem := List.mem_of_find?_eq_some hfind
-              have hanc_al := hcover_aligned (anc, sAnc) hanc_mem
-              have hpred := List.find?_some hfind
-              simp only [decide_eq_true_eq] at hpred
-              have hb_mem : (cover pos c)[j] ∈ cover pos c := List.getElem_mem hj
-              have hal_b := (cover_validTiling pos c).mem_bounds hb_mem |>.1
-              have hsub_anc : Peak.SubsetOf (cover pos c)[j] anc := hpred
-              have hbh_le : (cover pos c)[j].h ≤ anc.h := by
+              | nil =>
+                dsimp [sumLengths] at hruns_end
                 refine Classical.byContradiction fun hgt => ?_
-                have := Nat.pow_le_pow_right (by omega : 1 ≤ 2) (by omega : anc.h + 1 ≤ (cover pos c)[j].h)
-                rw [Nat.pow_succ] at this
-                have hsz := anc.size_pos
-                dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hsub_anc hsz; omega
-              have hsub_leaf : Peak.SubsetOf ⟨0, pos + i⟩ (cover pos c)[j] := by
-                dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl, Peak.size] at hcont ⊢; omega
-              have hanc_cont : anc.ContainsIndex (pos + i) := by
-                dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl] at hcont hsub_anc ⊢; omega
-              rw [← hder_eq, deriveSubseed_trans ops.ggmLeft ops.ggmRight anc (cover pos c)[j]
-                ⟨0, pos + i⟩ sAnc hanc_al hal_b (Nat.zero_le _) hbh_le hsub_leaf hsub_anc]
-              exact hcover_salt (pos + i) r salt hrm anc sAnc hanc_mem hanc_cont
-      rcases hobs_res with ⟨bSeeds, hbSeeds_len, hobs_eq, hbSeeds_salt⟩
-      let curEntries := entriesOut.take c
-      have hcurE_eq : curEntries = revCur.map (fun tr => tr.2.1) := by
-        dsimp [curEntries]; rw [hent_split, List.take_append_of_le_length (by simp [hrevCur_len])]
-        rw [List.take_of_length_le (by simp [hrevCur_len])]
-      let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)
-      have hsalts_len : salts.length = c :=
-        expandBlockSeeds_length _ _ pos c (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len
-      have hcurRev_eq :
-          (unitBlocks pos (curEntries.zip salts)).map (fun x => (x.1.p, x.2.1, x.2.2)) = revCur := by
-        apply List.ext_getElem
-        · simp [unitBlocks_length, hcurE_eq, hrevCur_len, hsalts_len]
-        · intro i hi₁ hi₂
-          have hi_c : i < c := by omega
-          have hpair_len : (curEntries.zip salts).length = c := by simp [hcurE_eq, hrevCur_len, hsalts_len]
-          simp only [List.getElem_map]
-          rw [unitBlocks_getElem pos (curEntries.zip salts) i (by omega)]
-          simp only [List.getElem_zip]
-          have hfst_i : revCur[i].1 = pos + i := by
-            have h := congrArg (fun l => l[i]?) hrevCur_fst
-            simp [hi₂, hi_c] at h; exact h
-          have hmem_in : revCur[i] ∈ revealedIn := (List.mem_filter.mp (List.getElem_mem hi₂)).1
-          rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight pos c
-            (cover pos c) bSeeds (cover_validTiling pos c) hbSeeds_len i hi_c with
-            ⟨b₀, s₀, hb₀_mem, hcont₀, hget₀⟩
-          rcases List.getElem_of_mem hb₀_mem with ⟨j, hj, hpair_j⟩
-          simp only [List.getElem_zip, Prod.mk.injEq] at hpair_j
-          rcases hpair_j with ⟨hb_j, hs_j⟩
-          have hj_cov : j < (cover pos c).length := by simp [hbSeeds_len] at hj; exact hj
-          have hsalt_match : salts[i]'(by omega) = revCur[i].2.2 := by
-            dsimp [salts]
-            rw [hget₀, ← hb_j, ← hs_j]
-            have htri : (pos + i, revCur[i].2.1, revCur[i].2.2) ∈ revealedIn := by
-              rw [← hfst_i]; exact hmem_in
-            exact hbSeeds_salt j hj_cov i hi_c (hb_j ▸ hcont₀) revCur[i].2.1 revCur[i].2.2 htri
-          have href_match : curEntries[i]'(by simp [hcurE_eq, hrevCur_len]; exact hi_c) = revCur[i].2.1 := by
-            simp [hcurE_eq]
-          cases htr : revCur[i] with
-          | mk idx' rest' =>
-            cases rest' with
-            | mk ref' salt' =>
-              simp only [htr] at hfst_i href_match hsalt_match
-              simp only [Prod.mk.injEq]
-              exact ⟨hfst_i.symm, href_match, hsalt_match⟩
-      refine ⟨tailH, curS ++ tailS, cover pos c ++ tailB, ?_,
-        ⟨unitBlocks pos ((curEntries.zip salts).map (fun rs => ops.hashLeaf (resolve rs.1) rs.2)) ++ parsedT.blocks,
-          (unitBlocks pos (curEntries.zip salts)).map (fun x => (x.1.p, x.2.1, x.2.2)) ++ parsedT.revealed,
-          parsedT.remSeeds, parsedT.remHashes, parsedT.remEntries⟩, ?_,
-        hremS, hremH, hremE, ?_, ?_⟩
-      · dsimp [buildSlicedRuns]; rw [hcurS_eq, hbuild_t]
-      · dsimp [parseRuns]
-        rw [hobs_eq]
-        have hnot_lt : ¬ (entriesOut.length < c) := by rw [hent_split]; simp [hrevCur_len]
-        simp only [hnot_lt, ↓reduceIte]
-        rw [hparse_t]
+                have hcont_e : bh.1.ContainsIndex (pos + c) := by
+                  have h1 := hbnd.2.2; have h2 := hsub_bh.1; have h3 := b.size_pos
+                  dsimp [Peak.ContainsIndex, Peak.endExcl] at h1 hgt ⊢; omega
+                have h1 := segKindAt_bounds 0 (pos + c) outRuns true (hhid (pos + c) hcont_e)
+                omega
+              | cons c₂ rest₂ =>
+                have hc₂ : 1 ≤ c₂ := hpos_rest c₂ (List.mem_cons_self ..)
+                have hnext_f : segKindAt 0 (pos + c) outRuns = some false := by
+                  apply hsub_tl (pos + c) false
+                  dsimp [expandRuns, segKindAt]
+                  have hin : pos + c ≤ pos + c ∧ pos + c < pos + c + c₂ := by omega
+                  simp [hin]
+                refine Classical.byContradiction fun hgt => ?_
+                have hcont_e : bh.1.ContainsIndex (pos + c) := by
+                  have h1 := hbnd.2.2; have h2 := hsub_bh.1; have h3 := b.size_pos
+                  dsimp [Peak.ContainsIndex, Peak.endExcl] at h1 hgt ⊢; omega
+                have := hhid (pos + c) hcont_e
+                rw [hnext_f] at this; cases this
+            have hbh_al : bh.1.Aligned :=
+              validTiling_mem_aligned (et.tilingEval ops.hashNode |>.validTiling (Nat.dvd_zero _))
+                (List.mem_map.mpr ⟨bh, hbh, rfl⟩)
+            exact cover_block_maximal pos c hb bh.1 hbh_al hbh_lo hbh_hi hsub_bh
+          · dsimp [Peak.SubsetOf, Peak.endExcl, sumLengths] at hsub_bh hbnd hruns_end
+            have := b.size_pos; have := hbnd.2.2; omega
+          · rw [hbeq]; exact Nat.zero_le _
+        rcases hrec_hid b hbal hsub_root hno_sup with ⟨x0, hm0⟩
+        rcases lookupRecorded_some_of_mem recorded b x0 hm0 with ⟨x', hlk, hm'⟩
+        exact ⟨x', hlk, hrec_sub b x' hm'⟩
+      rcases mapOption_some_of_forall (lookupRecorded recorded) (cover pos c)
+          (fun b hb => let ⟨v, hv, _⟩ := hlook_all b hb; ⟨v, hv⟩) with ⟨hs, hmap_hs⟩
+      have hlen_hs : hs.length = (cover pos c).length := mapOption_length _ _ _ hmap_hs
+      refine ⟨hs ++ tailH, tailS, { tailP with blocks := (cover pos c).zip hs ++ tailP.blocks },
+        ?_, ?_, hremST, hremHT, hremET, hrevT, ?_, hsecT⟩
+      · rw [expandRuns_true]; dsimp only [emitOutputRuns]; rw [hmap_hs, hemitT]
+      · rw [expandRuns_true]; dsimp only [parseRuns]
+        have hnotlt : ¬ ((hs ++ tailH).length < (cover pos c).length) := by rw [List.length_append, hlen_hs]; omega
+        simp only [hnotlt, ↓reduceIte, show (hs ++ tailH).take (cover pos c).length = hs by
+          rw [← hlen_hs, List.take_left], show (hs ++ tailH).drop (cover pos c).length = tailH by
+          rw [← hlen_hs, List.drop_left]]
+        rw [hparseT]
       · intro bh hbh
         rw [List.mem_append] at hbh
-        rcases hbh with hcur | htail_b
-        · rcases bh with ⟨b_blk, b_hash⟩
-          rw [unitBlocks_mem_iff] at hcur
-          rcases hcur with ⟨i, hi, rfl, hval⟩
-          have hi_c : i < c := by simp [hcurE_eq, hrevCur_len, hsalts_len] at hi; exact hi
-          have hpair_eq : (curEntries.zip salts)[i]'(by simp [hcurE_eq, hrevCur_len, hsalts_len]; exact hi_c) =
-              (revCur[i]'(by omega) |>.2) := by
-            have hulen : (unitBlocks pos (curEntries.zip salts)).length = c := by
-              rw [unitBlocks_length]; simp [hcurE_eq, hrevCur_len, hsalts_len]
-            have hget_map := congrArg (fun l => l[i]?) hcurRev_eq
-            rw [List.getElem?_eq_getElem (by rw [List.length_map, hulen]; exact hi_c),
-                List.getElem?_eq_getElem (by rw [hrevCur_len]; exact hi_c)] at hget_map
-            injection hget_map with hval_eq
-            rw [List.getElem_map,
-                unitBlocks_getElem pos (curEntries.zip salts) i (by simp [hcurE_eq, hrevCur_len, hsalts_len]; exact hi_c)] at hval_eq
-            rcases htr : revCur[i]'(by omega) with ⟨idx', ref', salt'⟩
-            rw [htr] at hval_eq
-            simp only [Prod.mk.injEq] at hval_eq
-            rcases hval_eq with ⟨_, h1, h2⟩
-            exact Prod.ext h1 h2
-          have hfst_i : (revCur[i]'(by omega)).1 = pos + i := by
-            have h := congrArg (fun l => l[i]?) hrevCur_fst
-            simp [hrevCur_len, hi_c] at h; exact h
-          have hmem_in : (pos + i, (revCur[i]'(by omega)).2.1, (revCur[i]'(by omega)).2.2) ∈ revealedIn := by
-            rw [← hfst_i]; exact (List.mem_filter.mp (List.getElem_mem (by omega : i < revCur.length))).1
-          have hblk_in := hrev_in_blocks (pos + i) _ _ hmem_in
-          simp only [List.getElem_map] at hval
-          rw [hpair_eq] at hval
-          rw [hval]
-          exact block_subtree _ hblk_in
-        · exact hsub_t bh htail_b
-      · rw [hcurRev_eq, hrev_t, hfilt_or, hsplit]
+        rcases hbh with hcur | htl_m
+        · rcases List.mem_iff_getElem.mp hcur with ⟨i, hi, heq⟩
+          rw [List.length_zip, hlen_hs, Nat.min_self] at hi
+          rw [List.getElem_zip] at heq
+          have hlk_i := mapOption_getElem (lookupRecorded recorded) (cover pos c) hs hmap_hs i hi
+          rcases hlook_all (cover pos c)[i] (List.getElem_mem hi) with ⟨v, hv, hsub_v⟩
+          rw [hv] at hlk_i; injection hlk_i with hveq
+          rw [← heq, ← hveq]; exact hsub_v
+        · exact hsubT bh htl_m
+    | false =>
+      have hprev_next : ∀ (_ : true = true), pos + c > 0 → segKindAt 0 (pos + c - 1) outRuns = some false := by
+        intro _ _
+        apply hruns_sub (pos + c - 1) false
+        dsimp [expandRuns, segKindAt]
+        have hin : pos ≤ pos + c - 1 ∧ pos + c - 1 < pos + c := by omega
+        simp [hin]
+      let keptTail := revealed.filter (fun t =>
+        match segKindAt (pos + c) t.1 (expandRuns true rest) with | some false => true | _ => false)
+      rcases ih (pos + c) true keptTail hpos_rest hsub_tl hprev_next
+          (by dsimp [sumLengths] at hruns_end; omega) hcov_tl rfl with
+        ⟨tailH, tailS, tailP, hemitT, hparseT, hremST, hremHT, hremET, hrevT, hsubT, hsecT⟩
+      -- Every `b ∈ cover pos c` is contained in some `(anc, sAnc) ∈ coverSeeds`!
+      have hcur_cov : ∀ b ∈ cover pos c,
+          ∃ anc sAnc, (anc, sAnc) ∈ coverSeeds ∧ b.h ≤ anc.h ∧ b.SubsetOf anc := by
+        apply hrev_cov pos c (Nat.le_refl _) (by dsimp [sumLengths]; omega)
+        intro i hi; dsimp [expandRuns, segKindAt]; simp [hi]
+      -- Compute the derived block seeds `ss` for `cover pos c` (under `redact = true` or `wideCoverOut = some wc`)!
+      have hcur_seeds_spec : ∃ ss,
+          (redact = true → mapOption (deriveFromCover ops.ggmLeft ops.ggmRight coverSeeds) (cover pos c) = some ss) ∧
+          (∀ wc, wideCoverOut = some wc → mapOption (deriveFromCover ops.ggmLeft ops.ggmRight wc) (cover pos c) = some ss) ∧
+          ss.length = (cover pos c).length ∧
+          (∀ b s, (b, s) ∈ (cover pos c).zip ss →
+            ∀ idx, b.ContainsIndex idx →
+              ∃ r, (idx, r, deriveSubseed ops.ggmLeft ops.ggmRight b.h b.p s 0 idx) ∈ revealed) ∧
+          (redact = true → ∀ s ∈ ss,
+            ∃ (b anc : Peak) (sAnc : Seed), b.Aligned ∧ (anc, sAnc) ∈ coverSeeds ∧ b.h ≤ anc.h ∧ b.SubsetOf anc ∧
+              s = deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc b.h b.p ∧
+              ∀ i, b.ContainsIndex i → segKindAt 0 i outRuns = some false) := by
+        cases hred : redact with
+        | true =>
+          have hwc_none : wideCoverOut = none := hmode_wc hred
+          have hder_each : ∀ b ∈ cover pos c,
+              ∃ s anc sAnc, (anc, sAnc) ∈ coverSeeds ∧ b.h ≤ anc.h ∧ b.SubsetOf anc ∧
+                deriveFromCover ops.ggmLeft ops.ggmRight coverSeeds b = some s ∧
+                s = deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc b.h b.p := by
+            intro b hb
+            rcases hcur_cov b hb with ⟨anc, sAnc, hm, hle, hsub⟩
+            rcases deriveFromCover_some_of_mem ops.ggmLeft ops.ggmRight coverSeeds b anc sAnc hm hle hsub with
+              ⟨anc', sAnc', hm', hle', hsub', heq⟩
+            exact ⟨_, anc', sAnc', hm', hle', hsub', heq, rfl⟩
+          rcases mapOption_some_of_forall (deriveFromCover ops.ggmLeft ops.ggmRight coverSeeds) (cover pos c)
+              (fun b hb => let ⟨s, _, _, _, _, _, heq, _⟩ := hder_each b hb; ⟨s, heq⟩) with ⟨ss, hmap_ss⟩
+          have hlen_ss := mapOption_length _ _ _ hmap_ss
+          refine ⟨ss, (fun _ => hmap_ss), (fun wc hwc => by rw [hwc_none] at hwc; cases hwc), hlen_ss, ?_, ?_⟩
+          · intro b s hmem_z idx hcont
+            rcases List.mem_iff_getElem.mp hmem_z with ⟨i, hi, heq⟩
+            rw [List.length_zip, hlen_ss, Nat.min_self] at hi
+            rw [List.getElem_zip] at heq
+            have hb_eq : b = (cover pos c)[i] := congrArg Prod.fst heq.symm
+            have hder_i := mapOption_getElem (deriveFromCover ops.ggmLeft ops.ggmRight coverSeeds) (cover pos c) ss hmap_ss i hi
+            rcases hder_each (cover pos c)[i] (List.getElem_mem hi) with ⟨s', anc, sAnc, hm, hle, hsub, hder', hs'⟩
+            rw [hder'] at hder_i; injection hder_i with hs_eq
+            have hs_eq2 : s = s' := (congrArg Prod.snd heq.symm).trans hs_eq.symm
+            subst hb_eq; subst hs_eq2; rw [hs']
+            rcases hcov_salt anc sAnc hm with ⟨hal_anc, hidx_anc⟩
+            have hal_b := validTiling_mem_aligned (cover_validTiling pos c) (List.getElem_mem hi)
+            have hleaf_sub : (Peak.mk 0 idx).SubsetOf (cover pos c)[i] := by
+              dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl, Peak.size] at hcont ⊢; omega
+            rw [deriveSubseed_trans ops.ggmLeft ops.ggmRight anc (cover pos c)[i] ⟨0, idx⟩ sAnc
+                hal_anc hal_b (Nat.zero_le _) hle hleaf_sub hsub]
+            exact hidx_anc idx ⟨by dsimp [Peak.ContainsIndex, Peak.SubsetOf] at hcont hsub; omega,
+                                by dsimp [Peak.ContainsIndex, Peak.SubsetOf] at hcont hsub; omega⟩
+          · intro _ s hs_mem
+            rcases List.mem_iff_getElem.mp hs_mem with ⟨i, hi, heq⟩
+            have hi_b : i < (cover pos c).length := by omega
+            have hder_i := mapOption_getElem (deriveFromCover ops.ggmLeft ops.ggmRight coverSeeds) (cover pos c) ss hmap_ss i hi_b
+            rcases hder_each (cover pos c)[i] (List.getElem_mem hi_b) with ⟨s', anc, sAnc, hm, hle, hsub, hder', hs'⟩
+            rw [hder'] at hder_i; injection hder_i with hs_eq
+            have hal_b := validTiling_mem_aligned (cover_validTiling pos c) (List.getElem_mem hi_b)
+            have hbnd_b := ValidTiling.mem_bounds (cover_validTiling pos c) (List.getElem_mem hi_b)
+            refine ⟨(cover pos c)[i], anc, sAnc, hal_b, hm, hle, hsub, ?_, ?_⟩
+            · rw [← heq, ← hs_eq, hs']
+            · intro j hj
+              apply hruns_sub j false
+              dsimp [expandRuns, segKindAt]
+              dsimp [Peak.ContainsIndex] at hj
+              have hin : pos ≤ j ∧ j < pos + c := by omega
+              simp [hin]
+        | false =>
+          cases hwc : wideCoverOut with
+          | none => rcases hmode_false hred with ⟨_, h⟩; rw [hwc] at h; cases h
+          | some wc =>
+            have hder_each : ∀ b ∈ cover pos c,
+                ∃ s, deriveFromCover ops.ggmLeft ops.ggmRight wc b = some s ∧
+                  ∀ idx, b.ContainsIndex idx →
+                    ∃ r, (idx, r, deriveSubseed ops.ggmLeft ops.ggmRight b.h b.p s 0 idx) ∈ revealed := by
+              intro b hb
+              exact hwc_salt wc hwc b (validTiling_mem_aligned (cover_validTiling pos c) hb) (hcur_cov b hb)
+            rcases mapOption_some_of_forall (deriveFromCover ops.ggmLeft ops.ggmRight wc) (cover pos c)
+                (fun b hb => let ⟨s, hs, _⟩ := hder_each b hb; ⟨s, hs⟩) with ⟨ss, hmap_ss⟩
+            have hlen_ss := mapOption_length _ _ _ hmap_ss
+            refine ⟨ss, (by intro h; cases h), (fun wc' hwc' => by injection hwc' with h'; subst h'; exact hmap_ss),
+              hlen_ss, ?_, (by intro h; cases h)⟩
+            intro b s hmem_z idx hcont
+            rcases List.mem_iff_getElem.mp hmem_z with ⟨i, hi, heq⟩
+            rw [List.length_zip, hlen_ss, Nat.min_self] at hi
+            rw [List.getElem_zip] at heq
+            have hder_i := mapOption_getElem (deriveFromCover ops.ggmLeft ops.ggmRight wc) (cover pos c) ss hmap_ss i hi
+            rcases hder_each (cover pos c)[i] (List.getElem_mem hi) with ⟨s', hs', hidx'⟩
+            rw [hs'] at hder_i; injection hder_i with hs_eq
+            have hb_eq : b = (cover pos c)[i] := congrArg Prod.fst heq.symm
+            have hs_eq2 : s = s' := (congrArg Prod.snd heq.symm).trans hs_eq.symm
+            subst hb_eq; subst hs_eq2
+            exact hidx' idx hcont
+      rcases hcur_seeds_spec with ⟨ss, hss_red, hss_wc, hlen_ss, hss_salt, hss_sec⟩
+      -- Show `kept = keptCur ++ keptTail` where `keptCur` has length `c` and matches `expandBlockSeeds ((cover pos c).zip ss)`!
+      let keptCur := revealed.filter (fun t => decide (pos ≤ t.1 ∧ t.1 < pos + c))
+      have hall_cur : ∀ i, i < c → ∃ r s, (pos + i, r, s) ∈ revealed := by
+        intro i hi
+        rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight pos c (cover pos c) ss
+            (cover_validTiling pos c) hlen_ss i hi with ⟨b, s, hmz, hcb, _⟩
+        rcases hss_salt b s hmz (pos + i) hcb with ⟨r, hr⟩
+        exact ⟨r, _, hr⟩
+      rcases pairwise_filter_range revealed hrev_pw pos c hall_cur with ⟨hlen_cur, hget_cur⟩
+      have hkept_split : kept = keptCur ++ keptTail := by
+        rw [hkept_eq]
+        have hpart_f : ∀ (xs : List (Nat × DigestRef × Seed)),
+            xs.Pairwise (fun a b => a.1 < b.1) →
+            xs.filter (fun t => match segKindAt pos t.1 (expandRuns false (c :: rest)) with | some false => true | _ => false) =
+              xs.filter (fun t => decide (pos ≤ t.1 ∧ t.1 < pos + c)) ++
+              xs.filter (fun t => match segKindAt (pos + c) t.1 (expandRuns true rest) with | some false => true | _ => false) := by
+          intro xs hpw
+          induction hpw with
+          | nil => rfl
+          | @cons hd tl hrel _ ihp =>
+            simp only [List.filter_cons]
+            by_cases hin : pos ≤ hd.1 ∧ hd.1 < pos + c
+            · have hsk_hd : segKindAt pos hd.1 (expandRuns false (c :: rest)) = some false := by
+                simp [expandRuns, segKindAt, hin]
+              have hsk_tl : segKindAt (pos + c) hd.1 (expandRuns true rest) = none := by
+                cases h : segKindAt (pos + c) hd.1 (expandRuns true rest) with
+                | none => rfl
+                | some v => have := segKindAt_bounds (pos + c) hd.1 _ v h; omega
+              simp only [hsk_hd, hin, and_self, decide_true, hsk_tl, List.cons_append]
+              exact congrArg (hd :: ·) ihp
+            · have hdec_f : decide (pos ≤ hd.1 ∧ hd.1 < pos + c) = false := decide_eq_false hin
+              have hsk_eq : segKindAt pos hd.1 (expandRuns false (c :: rest)) =
+                  segKindAt (pos + c) hd.1 (expandRuns true rest) := by
+                simp [expandRuns, segKindAt, hin]
+              simp only [hdec_f, hsk_eq]
+              cases hst : segKindAt (pos + c) hd.1 (expandRuns true rest) with
+              | none => exact ihp
+              | some b =>
+                cases b with
+                | true => exact ihp
+                | false =>
+                  have hgt_tl : tl.filter (fun t => decide (pos ≤ t.1 ∧ t.1 < pos + c)) = [] := by
+                    rw [List.filter_eq_nil_iff]
+                    intro t ht
+                    have h1 := hrel t ht
+                    have h2 := segKindAt_bounds (pos + c) hd.1 _ false hst
+                    simp; omega
+                  rw [ihp, hgt_tl, List.nil_append]
+                  rfl
+        exact hpart_f revealed hrev_pw
+      -- Now match `expandBlockSeeds ((cover pos c).zip ss)` with `keptCur.map (·.2.2)`!
+      let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip ss)
+      have hsalts_len : salts.length = c :=
+        expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c (cover pos c) ss
+          (cover_validTiling pos c) hlen_ss
+      have hcur_rev_eq :
+          (unitBlocks pos ((keptCur.map fun t => t.2.1).zip salts)).map (fun x => (x.1.p, x.2.1, x.2.2)) =
+            keptCur := by
+        apply List.ext_getElem
+        · rw [List.length_map, unitBlocks_length, List.length_zip, List.length_map, hlen_cur, hsalts_len, Nat.min_self]
+        · intro i hi₁ hi₂
+          have hic : i < c := by rw [← hlen_cur]; exact hi₂
+          rcases hget_cur i hic with ⟨hidx_i, hmem_i⟩
+          rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight pos c (cover pos c) ss
+              (cover_validTiling pos c) hlen_ss i hic with ⟨b, s, hmz, hcb, hget_s⟩
+          rcases hss_salt b s hmz (pos + i) hcb with ⟨r', hr'⟩
+          have huniq := pairwise_unique_idx hrev_pw
+            (show (pos + i, (keptCur[i]'hi₂).2.1, (keptCur[i]'hi₂).2.2) ∈ revealed by
+              rw [← hidx_i]; exact hmem_i) hr'
+          simp only [List.getElem_map]
+          have hsalts_i : i < salts.length := by rw [hsalts_len]; exact hic
+          have hub_i : (unitBlocks pos ((keptCur.map fun t => t.2.1).zip salts))[i]'(by
+              rw [unitBlocks_length, List.length_zip, List.length_map, hlen_cur, hsalts_len, Nat.min_self]; exact hic) =
+              (⟨0, pos + i⟩, ((keptCur[i]'hi₂).2.1, salts[i]'hsalts_i)) := by
+            have hget_ub : ∀ {α : Type} (p0 : Nat) (xs : List α) (k : Nat) (hk : k < xs.length),
+                (unitBlocks p0 xs)[k]'(by rw [unitBlocks_length]; exact hk) = (⟨0, p0 + k⟩, xs[k]) := by
+              intro α p0 xs
+              induction xs generalizing p0 with
+              | nil => intro _ hk; cases hk
+              | cons _ tl ihu =>
+                intro k hk
+                cases k with
+                | zero => rfl
+                | succ j =>
+                  simp only [unitBlocks, List.getElem_cons_succ]
+                  rw [ihu (p0 + 1) j (Nat.lt_of_succ_lt_succ hk)]
+                  exact Prod.ext (congrArg (Peak.mk 0) (by omega)) rfl
+            rw [hget_ub pos ((keptCur.map fun t => t.2.1).zip salts) i
+              (by rw [List.length_zip, List.length_map, hlen_cur, hsalts_len, Nat.min_self]; exact hic)]
+            simp only [List.getElem_zip, List.getElem_map]
+          rw [hub_i]
+          ext
+          · exact hidx_i.symm
+          · rfl
+          · dsimp only [salts]; rw [hget_s, ← huniq.2]
+      refine ⟨tailH, if redact then ss ++ tailS else tailS,
+        { tailP with
+          blocks := unitBlocks pos (((keptCur.map fun t => t.2.1).zip salts).map
+              fun rs => ops.hashLeaf (resolve rs.1) rs.2) ++ tailP.blocks
+          revealed := keptCur ++ tailP.revealed
+          revealedCover := (cover pos c).zip ss ++ tailP.revealedCover },
+        ?_, ?_, hremST, hremHT, hremET, ?_, ?_, ?_⟩
+      · rw [expandRuns_false]; dsimp only [emitOutputRuns]; rw [hemitT]
+        cases hred : redact with
+        | true => simp [hss_red hred]
+        | false => rfl
+      · rw [expandRuns_false]; dsimp only [parseRuns]
+        rw [hkept_split, List.map_append]
+        have hobs_out :
+            obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCoverOut (cover pos c)
+              (if redact then (if redact then ss ++ tailS else tailS) else []) =
+            some (ss, if redact then tailS else []) := by
+          cases hred : redact with
+          | true =>
+            rw [hmode_wc hred]; dsimp [obtainBlockSeeds]
+            have hnotlt : ¬ ((ss ++ tailS).length < (cover pos c).length) := by rw [List.length_append, hlen_ss]; omega
+            simp only [hnotlt, ↓reduceIte,
+              show (ss ++ tailS).take (cover pos c).length = ss by rw [← hlen_ss, List.take_left],
+              show (ss ++ tailS).drop (cover pos c).length = tailS by rw [← hlen_ss, List.drop_left]]
+          | false =>
+            cases hwc : wideCoverOut with
+            | none => rcases hmode_false hred with ⟨_, h⟩; rw [hwc] at h; cases h
+            | some wc =>
+              dsimp [obtainBlockSeeds]
+              rw [hss_wc wc hwc]
+        rw [hobs_out]
+        have hlen_ent : ¬ ((keptCur.map (fun t => t.2.1) ++ keptTail.map (fun t => t.2.1)).length < c) := by
+          rw [List.length_append, List.length_map, hlen_cur]; omega
+        simp only [hlen_ent, ↓reduceIte,
+          show (keptCur.map (fun t => t.2.1) ++ keptTail.map (fun t => t.2.1)).take c = keptCur.map (fun t => t.2.1) by
+            rw [show c = (keptCur.map fun t => t.2.1).length by rw [List.length_map, hlen_cur], List.take_left],
+          show (keptCur.map (fun t => t.2.1) ++ keptTail.map (fun t => t.2.1)).drop c = keptTail.map (fun t => t.2.1) by
+            rw [show c = (keptCur.map fun t => t.2.1).length by rw [List.length_map, hlen_cur], List.drop_left]]
+        rw [hparseT, hcur_rev_eq]
+      · rw [hkept_split, hrevT]
+      · intro bh hbh
+        rcases bh with ⟨b₀, x₀⟩
+        rw [List.mem_append] at hbh
+        rcases hbh with hcur_b | htl_b
+        · rw [unitBlocks_mem_iff] at hcur_b
+          rcases hcur_b with ⟨i, hi, rfl, hx⟩
+          rw [List.length_map, List.length_zip, List.length_map, hlen_cur, hsalts_len, Nat.min_self] at hi
+          simp only [List.getElem_map, List.getElem_zip] at hx
+          rcases hget_cur i hi with ⟨hidx_i, hmem_i⟩
+          rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight pos c (cover pos c) ss
+              (cover_validTiling pos c) hlen_ss i hi with ⟨b, s, hmz, hcb, hget_s⟩
+          rcases hss_salt b s hmz (pos + i) hcb with ⟨r', hr'⟩
+          have hi_k : i < keptCur.length := by rw [hlen_cur]; exact hi
+          have huniq := pairwise_unique_idx hrev_pw
+            (show (pos + i, (keptCur[i]'hi_k).2.1, (keptCur[i]'hi_k).2.2) ∈ revealed by
+              rw [← hidx_i]; exact hmem_i) hr'
+          rw [hx]; dsimp only [salts]; rw [hget_s, ← huniq.2]
+          exact hrev_sub (pos + i) (keptCur[i]'hi_k).2.1 (keptCur[i]'hi_k).2.2
+            (by rw [← hidx_i]; exact hmem_i)
+        · exact hsubT (b₀, x₀) htl_b
+      · intro hred s hs_m
+        simp only [hred, ↓reduceIte, List.mem_append] at hs_m
+        rcases hs_m with hcur_s | htl_s
+        · exact hss_sec hred s hcur_s
+        · exact hsecT hred s htl_s
 
-/-- **End-to-End Slicing Completeness Theorem (§8.1):**
-    For *any* verified `PeakProof` (whether full, loose, boundary-sliced, or already redacted)
-    and *any* predicate `keepIdx` retaining at least one revealed leaf, `sliceProof` ALWAYS
-    succeeds in `O(|entries| + |hashes| + height)`, and the resulting sliced proof passes
-    `verifyProofDetail` with the **exact same Merkle root** and the exact filtered revealed
-    triples! -/
+/-- **§8.1 Empty-Slice Theorem:**
+    Slicing a verified proof by `keep` returns `none` whenever zero revealed leaves satisfy `keep`. -/
+theorem sliceProof_empty
+    {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (domain : Domain)
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (resolve : DigestRef → Digest)
+    (keep : Nat → Bool) (redact : Bool)
+    (root : Hash) (revealed : List (Nat × DigestRef × Seed))
+    (hver : verifyProofDetail ops domain proof resolve = some (root, revealed))
+    (hempty : revealed.filter (fun t => keep t.1) = []) :
+    sliceProof ops proof resolve keep redact = none := by
+  unfold verifyProofDetail at hver
+  unfold sliceProof
+  cases hhdr : headerChecksOk ops proof with
+  | false => simp [hhdr]
+  | true =>
+    simp only [hhdr, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hver ⊢
+    rcases headerChecksOk_unpack ops proof hhdr with ⟨_, _, _, _, hpos_rl, _, _⟩
+    by_cases hskip : (!redact && !(match proof.seedMode with
+        | .prefix => true | .looseStep => 2 ^ proof.height - proof.unwritten == 1 | .revealed => false)) = true
+    · simp only [hskip, ↓reduceIte]
+    · simp only [hskip, ↓reduceIte]
+      cases hwc : wideCoverForProof proof with
+      | none => simp [hwc]
+      | some wcPair =>
+        rcases wcPair with ⟨wideCover, initSeeds⟩
+        simp only [hwc] at hver ⊢
+        cases hpr : parseRuns ops resolve wideCover 0
+            (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries with
+        | none => simp [hpr]
+        | some parsed =>
+          simp only [hpr] at hver ⊢
+          by_cases hrem : (!parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty) = true
+          · simp [hrem] at hver
+          · simp only [hrem, ↓reduceIte] at hver ⊢
+            have hremE : parsed.remEntries = [] := by
+              simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hrem
+              exact Classical.byContradiction fun hne => hrem (Or.inr hne)
+            have hrev_eq : parsed.revealed = revealed := by
+              cases hstk : feedBlocks ops.hashNode []
+                  ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                    fun bh => (bh.1.h, bh.2)) with
+              | nil => rw [hstk] at hver; cases hver
+              | cons hd tl =>
+                cases tl with
+                | cons _ _ => rw [hstk] at hver; cases hver
+                | nil =>
+                  rw [hstk] at hver; dsimp only at hver
+                  rcases hd with ⟨topH, r⟩
+                  by_cases hc : (topH == proof.height &&
+                      ops.verify proof.author (ops.hashSign domain r proof.seqId proof.height) proof.signature) = true
+                  · simp only [hc, ↓reduceIte] at hver
+                    injection hver with hpair
+                    exact congrArg Prod.snd hpair
+                  · simp only [hc, ↓reduceIte] at hver; cases hver
+            rcases partitionInputRuns_of_parseRuns ops resolve wideCover keep 0
+                proof.firstHidden proof.runLengths initSeeds proof.hashes proof.entries parsed
+                hpos_rl hpr hremE with ⟨segs0, outE, hpart, _, _, hout_eq, _, _, _, _⟩
+            rw [hpart]
+            have hout_nil : outE = [] := by rw [hout_eq, hrev_eq, hempty]; rfl
+            simp [hout_nil]
+
+/-- **§8.1 End-to-End Slicing Completeness & Seed Confinement Theorem:**
+    For any verified `PeakProof` and any non-empty kept subset of its revealed leaves
+    (requiring `redact = true` or `proof.seedMode = .prefix` or `LooseStep` with `n = 1`),
+    `sliceProof` succeeds, returns a proof verifying to the **exact same root** and **exact
+    filtered revealed triples**, and when `redact = true` sets `seedMode = .revealed`,
+    `unwritten = 0`, and confines every output seed to blocks disjoint from all hidden leaves! -/
 theorem sliceProof_verifies
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (domain : Domain)
     (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
     (resolve : DigestRef → Digest)
+    (keep : Nat → Bool) (redact : Bool)
     (root : Hash) (revealed : List (Nat × DigestRef × Seed))
-    (hv : verifyProofDetail ops domain proof resolve = some (root, revealed))
-    (keepIdx : Nat → Bool) (redact : Bool)
-    (hnonempty : (revealed.filter (fun tr => keepIdx tr.1)).isEmpty = false) :
-    ∃ out revBlocks,
-      sliceProof ops proof resolve keepIdx redact = some (out, revBlocks) ∧
-      verifyProofDetail ops domain out resolve = some (root, revealed.filter (fun tr => keepIdx tr.1)) := by
-  unfold verifyProofDetail at hv
-  split at hv; · cases hv
-  next hnot_hdr =>
-  have hhdr : headerChecksOk ops proof = true := by
-    cases hb : headerChecksOk ops proof <;> simp [hb] at hnot_hdr <;> rfl
-  rcases headerChecksOk_unpack ops proof hhdr with ⟨hpub_ok, hh_lt, hdvd, hub, hsum⟩
-  have hrun_props : !proof.runLengths.isEmpty = true ∧ ∀ c ∈ proof.runLengths, 1 ≤ c := by
-    unfold headerChecksOk at hhdr
-    simp only [Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hhdr
-    exact ⟨hhdr.1.1.1.2, hhdr.1.1.2⟩
-  dsimp only at hv
-  split at hv; · cases hv
-  next _ wideRoot initSeeds hopt =>
-    let inRuns := expandRuns proof.firstHidden proof.runLengths
-    cases hp : parseRuns ops resolve proof.height proof.start wideRoot
-        proof.start inRuns initSeeds proof.hashes proof.entries with
-    | none =>
-      dsimp only [inRuns] at hp
-      rw [hp] at hv; cases hv
-    | some parsed =>
-      dsimp only [inRuns] at hp
-      rw [hp] at hv
-      dsimp only at hv
-      split at hv; · cases hv
-      have hvt_in := (parseRuns_validTiling ops resolve proof.height proof.start wideRoot
-        proof.start inRuns initSeeds proof.hashes proof.entries parsed hp).1
-      have hrev_in_blks := (parseRuns_validTiling ops resolve proof.height proof.start wideRoot
-        proof.start inRuns initSeeds proof.hashes proof.entries parsed hp).2
-      rw [sumLengths_expandRuns, hsum] at hvt_in
-      rcases validTiling_exists_evalTree proof.height proof.start hdvd parsed.blocks hvt_in with ⟨t, ht_eq⟩
-      have hfeed_eq : feedBlocks ops.hashNode [] (parsed.blocks.map fun bh => (bh.1.h, bh.2)) =
-          [(proof.height, t.root ops.hashNode)] := by
-        rw [← ht_eq, (t.tilingEval ops.hashNode).feedBlocks_eq ops.hashNode [] (by intro _ h; cases h)]
-        rfl
-      simp only [hfeed_eq] at hv
-      by_cases hsig_check : (proof.height == proof.height &&
-          ops.verify proof.author
-            (ops.hashSign domain (t.root ops.hashNode) proof.seqId proof.height proof.start)
-            proof.signature) = true
-      rotate_left
-      · simp only [hsig_check] at hv; cases hv
-      simp only [hsig_check, ↓reduceIte] at hv
-      injection hv with hpair
-      rcases Prod.mk.inj hpair with ⟨hroot_eq, hrev_eq⟩
-      subst hroot_eq hrev_eq
-      simp only [Bool.and_eq_true, beq_iff_eq] at hsig_check
-      have hsig_ok := hsig_check.2
-      have hpos_inRuns : ∀ r ∈ inRuns, 1 ≤ r.2 := by
-        have hgo : ∀ (b : Bool) (ls : List Nat), (∀ c ∈ ls, 1 ≤ c) → ∀ r ∈ expandRuns b ls, 1 ≤ r.2 := by
-          intro b ls hls
-          induction ls generalizing b with
-          | nil => intro _ h; cases h
-          | cons c cs ih =>
-            intro r hr; simp only [expandRuns, List.mem_cons] at hr
-            rcases hr with rfl | ht
-            · exact hls c (List.mem_cons_self ..)
-            · exact ih (!b) (fun x hx => hls x (List.mem_cons_of_mem _ hx)) r ht
-        exact hgo proof.firstHidden proof.runLengths hrun_props.2
-      rcases sliceRunsRaw_of_parseRuns ops resolve proof.height proof.start wideRoot
-          keepIdx proof.start inRuns initSeeds proof.hashes proof.entries parsed hpos_inRuns hp with
-        ⟨rawSegs, entries', hraw, hseg_tot, hseg_pos, hseg_ne, hent_eq, hblks_in, hfalse_in, hrevk_in⟩
-      have hinRuns_ne : inRuns ≠ [] := by
-        cases hl : proof.runLengths with
-        | nil => rw [hl] at hrun_props; simp at hrun_props
-        | cons _ _ => simp [inRuns, hl, expandRuns]
-      rcases coalesceSegments_spec rawSegs (hseg_ne hinRuns_ne) hseg_pos with
-        ⟨firstHidden', runLengths', hcoal, hrl_ne, hrl_pos, hrl_sum, hkind_eq⟩
-      have hent_ne : entries'.isEmpty = false := by
-        rw [hent_eq]; cases hf : parsed.revealed.filter (fun tr => keepIdx tr.1) with
-        | nil => rw [hf] at hnonempty; simp at hnonempty
-        | cons _ _ => rfl
-      let outRuns := expandRuns firstHidden' runLengths'
-      let wideSeeds' := !redact && proof.wideSeeds
-      let wideRootOut : Option Seed := if wideSeeds' then wideRoot else none
-      let coverSeeds : List (Peak × Seed) :=
-        wideRoot.elim
-          (collectProofSeeds ops.ggmLeft ops.ggmRight proof.height proof.start none
-            proof.start inRuns initSeeds)
-          (fun sRoot => [(⟨proof.height, proof.start⟩, sRoot)])
-      have hpw_in := (parseRuns_revealed_pairwise ops resolve proof.height proof.start wideRoot
-        proof.start inRuns initSeeds proof.hashes proof.entries parsed hp).1
-      have hbnd_in := (parseRuns_revealed_pairwise ops resolve proof.height proof.start wideRoot
-        proof.start inRuns initSeeds proof.hashes proof.entries parsed hp).2
-      rw [sumLengths_expandRuns, hsum] at hbnd_in
-      have hout_tot : outRuns.foldr (fun rc acc => rc.2 + acc) 0 = 2 ^ proof.height := by
-        dsimp [outRuns]; rw [sumLengths_expandRuns, hrl_sum, hseg_tot, sumLengths_expandRuns, hsum]
-      have hpos_out : ∀ r ∈ outRuns, 1 ≤ r.2 := by
-        have hgo : ∀ (b : Bool) (ls : List Nat), (∀ c ∈ ls, 1 ≤ c) → ∀ r ∈ expandRuns b ls, 1 ≤ r.2 := by
-          intro b ls hls
-          induction ls generalizing b with
-          | nil => intro _ h; cases h
-          | cons c cs ih =>
-            intro r hr; simp only [expandRuns, List.mem_cons] at hr
-            rcases hr with rfl | ht
-            · exact hls c (List.mem_cons_self ..)
-            · exact ih (!b) (fun x hx => hls x (List.mem_cons_of_mem _ hx)) r ht
-        exact hgo firstHidden' runLengths' hrl_pos
-      have halt_out : ∀ (a b : Bool × Nat) (l₁ l₂ : List (Bool × Nat)),
-          outRuns = l₁ ++ a :: b :: l₂ → a.1 ≠ b.1 := by
-        have hgo : ∀ (fh : Bool) (ls : List Nat) (a b : Bool × Nat) (l₁ l₂ : List (Bool × Nat)),
-            expandRuns fh ls = l₁ ++ a :: b :: l₂ → a.1 ≠ b.1 := by
-          intro fh ls
-          induction ls generalizing fh with
-          | nil => intro _ _ l₁ _ h; cases l₁ <;> simp [expandRuns] at h
-          | cons c cs ih =>
-            intro a b l₁ l₂ h
-            cases l₁ with
+    (hver : verifyProofDetail ops domain proof resolve = some (root, revealed))
+    (hne : revealed.filter (fun t => keep t.1) ≠ [])
+    (hmode_ok : redact = true ∨ proof.seedMode = .prefix ∨
+      (proof.seedMode = .looseStep ∧ 2 ^ proof.height - proof.unwritten = 1)) :
+    ∃ sliced,
+      sliceProof ops proof resolve keep redact = some (sliced, revealed.filter (fun t => keep t.1)) ∧
+      verifyProofDetail ops domain sliced resolve = some (root, revealed.filter (fun t => keep t.1)) ∧
+      (redact = true →
+        sliced.seedMode = .revealed ∧
+        sliced.unwritten = 0 ∧
+        ∀ s ∈ sliced.seeds,
+          ∃ (b anc : Peak) (sAnc : Seed), b.Aligned ∧ b.h ≤ anc.h ∧ b.SubsetOf anc ∧
+            s = deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc b.h b.p ∧
+            (∀ idx, anc.ContainsIndex idx → ∃ r, (idx, r, deriveSubseed ops.ggmLeft ops.ggmRight anc.h anc.p sAnc 0 idx) ∈ revealed) ∧
+            (∀ i, b.ContainsIndex i → ∃ r s', (i, r, s') ∈ revealed ∧ keep i = true)) := by
+  unfold verifyProofDetail at hver
+  cases hhdr : headerChecksOk ops proof with
+  | false => simp [hhdr] at hver
+  | true =>
+    simp only [hhdr, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hver
+    rcases headerChecksOk_unpack ops proof hhdr with ⟨hpub, hh64, huw, hrl_ne, hpos_rl, hsum_rl, _⟩
+    let n := 2 ^ proof.height - proof.unwritten
+    have hn1 : 1 ≤ n := by dsimp [n]; omega
+    cases hwc : wideCoverForProof proof with
+    | none => simp [hwc] at hver
+    | some wcPair =>
+      rcases wcPair with ⟨wideCover, initSeeds⟩
+      simp only [hwc] at hver
+      cases hpr : parseRuns ops resolve wideCover 0
+          (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries with
+      | none => simp [hpr] at hver
+      | some parsed =>
+        simp only [hpr] at hver
+        by_cases hrem : (!parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty) = true
+        · simp [hrem] at hver
+        · simp only [hrem] at hver
+          have hremS : parsed.remSeeds = [] := by
+            simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hrem
+            exact Classical.byContradiction fun hne' => hrem (Or.inl (Or.inl hne'))
+          have hremH : parsed.remHashes = [] := by
+            simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hrem
+            exact Classical.byContradiction fun hne' => hrem (Or.inl (Or.inr hne'))
+          have hremE : parsed.remEntries = [] := by
+            simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hrem
+            exact Classical.byContradiction fun hne' => hrem (Or.inr hne')
+          let allBlocks := parsed.blocks ++ unwrittenBlocks ops n proof.unwritten
+          -- Unpack `feedBlocks` and Ed25519 signature check from `hver`:
+          cases hstk : feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) with
+          | nil => change (match feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) with | _ => _) = _ at hver; rw [hstk] at hver; cases hver
+          | cons hd tl =>
+            cases tl with
+            | cons _ _ => change (match feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) with | _ => _) = _ at hver; rw [hstk] at hver; cases hver
             | nil =>
-              cases cs with
-              | nil => simp [expandRuns] at h
-              | cons c₂ cs₂ =>
-                simp [expandRuns] at h
-                rcases h with ⟨rfl, rfl, _⟩
-                cases fh <;> simp
-            | cons x l₁' =>
-              simp [expandRuns] at h
-              exact ih (!fh) a b l₁' l₂ h.2
-        exact hgo firstHidden' runLengths'
-      have hcover_al : ∀ bs ∈ coverSeeds, bs.1.Aligned := by
-        dsimp [coverSeeds]
-        cases hwr : wideRoot with
-        | some sRoot => intro bs hbs; simp at hbs; rw [hbs]; exact hdvd
-        | none =>
-          rw [hwr] at hp
-          exact (collectProofSeeds_sound ops resolve proof.height proof.start none proof.start
-            proof.firstHidden proof.runLengths hrun_props.2 initSeeds proof.hashes proof.entries parsed hp).1
-      have hcover_salt : ∀ idx r salt, (idx, r, salt) ∈ parsed.revealed →
-          ∀ b s, (b, s) ∈ coverSeeds → b.ContainsIndex idx →
-            deriveSubseed ops.ggmLeft ops.ggmRight b.h b.p s 0 idx = salt := by
-        dsimp [coverSeeds]
-        cases hwr : wideRoot with
-        | some sRoot =>
-          rw [hwr] at hp
-          intro idx r salt hrm b s hbs _
-          simp at hbs; rcases hbs with ⟨rfl, rfl⟩
-          exact (parseRuns_wideRoot_salt ops resolve proof.height proof.start hdvd s
-            proof.start inRuns initSeeds proof.hashes proof.entries parsed
-            (Nat.le_refl _) (by rw [sumLengths_expandRuns, hsum]; exact Nat.le_refl _) hp idx r salt hrm).symm
-        | none =>
-          rw [hwr] at hp
-          exact (collectProofSeeds_sound ops resolve proof.height proof.start none proof.start
-            proof.firstHidden proof.runLengths hrun_props.2 initSeeds proof.hashes proof.entries parsed hp).2.2
-      have hwide_salt : ∀ sRoot, wideRootOut = some sRoot →
-          ∀ idx r salt, (idx, r, salt) ∈ parsed.revealed →
-            deriveSubseed ops.ggmLeft ops.ggmRight proof.height proof.start sRoot 0 idx = salt := by
-        intro sRoot hwr idx r salt hrm
-        have hwr_in : wideRoot = some sRoot := by
-          dsimp [wideRootOut] at hwr; split at hwr; exact hwr; cases hwr
-        rw [hwr_in] at hp
-        exact (parseRuns_wideRoot_salt ops resolve proof.height proof.start hdvd sRoot
-          proof.start inRuns initSeeds proof.hashes proof.entries parsed
-          (Nat.le_refl _) (by rw [sumLengths_expandRuns, hsum]; exact Nat.le_refl _) hp idx r salt hrm).symm
-      have hstep3 : ∀ (x c : Nat),
-          (∀ i, x ≤ i → i < x + c → segKindAt proof.start i outRuns = some true) →
-          (x = proof.start ∨ segKindAt proof.start (x - 1) outRuns = some false) →
-          (x + c = proof.start + outRuns.foldr (fun rc acc => rc.2 + acc) 0 ∨
-            segKindAt proof.start (x + c) outRuns = some false) →
-          proof.start ≤ x → x + c ≤ proof.start + 2 ^ proof.height →
-          ∀ target ∈ cover x c, ∃ h, lookupRecordedHash (feedBlocksTracked ops.hashNode [] [] t.blocks).2 target = some h := by
-        intro x c _ hlb hrb hlo_x hhi_x target htar
-        rw [ht_eq]
-        apply step3_lookup_always_succeeds ops.hashNode proof.height proof.start hdvd
-          parsed.blocks hvt_in x c ⟨hlo_x, hhi_x⟩ _ target htar
-        intro bh hbh hov₁ hov₂
-        rcases hblks_in bh hbh with ⟨hh0, _, _, _⟩ | hall_hid
-        · dsimp [Peak.endExcl, Peak.size] at hov₂ ⊢; rw [hh0] at hov₂ ⊢; simp at hov₂ ⊢; omega
-        · have hbnd_bh := hvt_in.mem_bounds (List.mem_map_of_mem (f := Prod.fst) hbh)
-          constructor
-          · refine Classical.byContradiction fun hlt => ?_
-            rcases hlb with rfl | hxm1
-            · omega
-            · have hcont : bh.1.ContainsIndex (x - 1) := by
-                dsimp [Peak.ContainsIndex]; omega
-              have htrue := hall_hid (x - 1) hcont
-              rw [hkind_eq proof.start (x - 1)] at hxm1
-              rw [htrue] at hxm1; cases hxm1
-          · refine Classical.byContradiction fun hgt => ?_
-            rcases hrb with heq | hxc
-            · rw [hout_tot] at heq; omega
-            · have hcont : bh.1.ContainsIndex (x + c) := by
-                dsimp [Peak.ContainsIndex]; omega
-              have htrue := hall_hid (x + c) hcont
-              rw [hkind_eq proof.start (x + c)] at hxc
-              rw [htrue] at hxc; cases hxc
-      have hstep4 : ∀ (x c : Nat), 1 ≤ c →
-          (∀ i, x ≤ i → i < x + c → segKindAt proof.start i outRuns = some false) →
-          wideRootOut = none →
-          ∀ target ∈ cover x c, ∃ s, deriveSeedFromCover ops.ggmLeft ops.ggmRight coverSeeds target = some s := by
-        intro x c hc hsk _ target htar
-        have hrev_all : ∀ i, x ≤ i → i < x + c → ∃ r salt, (i, r, salt) ∈ parsed.revealed := by
-          intro i hi₁ hi₂
-          have hsf := hsk i hi₁ hi₂
-          rw [hkind_eq proof.start i] at hsf
-          rcases hfalse_in i hsf with ⟨r, salt, hrm, _⟩
-          exact ⟨r, salt, hrm⟩
-        dsimp [coverSeeds]
-        cases hwr : wideRoot with
-        | some sRoot =>
-          have hlo_x := (segKindAt_bounds proof.start x outRuns false (hsk x (Nat.le_refl _) (by omega))).1
-          have hhi_x : x + c ≤ proof.start + 2 ^ proof.height := by
-            have := (segKindAt_bounds proof.start (x + c - 1) outRuns false (hsk (x + c - 1) (by omega) (by omega))).2
-            have htot_seg : segTotal outRuns = 2 ^ proof.height := by
-              have hst : ∀ (rs : List (Bool × Nat)), segTotal rs = rs.foldr (fun rc acc => rc.2 + acc) 0 := by
-                intro rs; induction rs with | nil => rfl | cons _ _ ihr => simp [segTotal, ihr]
-              rw [hst, hout_tot]
-            omega
-          have hcov_pk : cover proof.start (2 ^ proof.height) = [⟨proof.height, proof.start⟩] :=
-            cover_aligned_block ⟨proof.height, proof.start⟩ hdvd
-          exact deriveSeedFromCover_always_succeeds ops.ggmLeft ops.ggmRight
-            [(⟨proof.height, proof.start⟩, sRoot)] proof.start (2 ^ proof.height) x c
-            hlo_x hhi_x (by rw [hcov_pk]; intro b hb; simp at hb; subst hb; exact ⟨sRoot, List.mem_singleton.mpr rfl⟩)
-            target htar
-        | none =>
-          rw [hwr] at hp
-          rcases (collectProofSeeds_sound ops resolve proof.height proof.start none proof.start
-            proof.firstHidden proof.runLengths hrun_props.2 initSeeds proof.hashes proof.entries parsed hp).2.1
-            x c hc hrev_all with ⟨xIn, cIn, hsub_in, hcov_in⟩
-          exact deriveSeedFromCover_always_succeeds ops.ggmLeft ops.ggmRight _ xIn cIn x c
-            hsub_in.1 hsub_in.2 hcov_in target htar
-      have hfilt_keep :
-          parsed.revealed.filter (fun tr =>
-            decide (proof.start ≤ tr.1 ∧ tr.1 < proof.start + outRuns.foldr (fun rc acc => rc.2 + acc) 0) &&
-            (segKindAt proof.start tr.1 outRuns == some false)) =
-          parsed.revealed.filter (fun tr => keepIdx tr.1) := by
-        apply List.filter_congr
-        intro tr htr
-        have hb := hbnd_in tr htr
-        rw [hout_tot]
-        have h1 : decide (proof.start ≤ tr.1 ∧ tr.1 < proof.start + 2 ^ proof.height) = true :=
-          decide_eq_true hb
-        have h2 : segKindAt proof.start tr.1 outRuns = some (!keepIdx tr.1) := by
-          rw [hkind_eq proof.start tr.1]
-          exact hrevk_in tr.1 tr.2.1 tr.2.2 htr
-        rw [h1, h2]
-        cases keepIdx tr.1 <;> rfl
-      have hentries_match :
-          let revInRange := parsed.revealed.filter (fun tr =>
-            decide (proof.start ≤ tr.1 ∧ tr.1 < proof.start + outRuns.foldr (fun rc acc => rc.2 + acc) 0) &&
-            (segKindAt proof.start tr.1 outRuns == some false))
-          entries' = revInRange.map (fun tr => tr.2.1) ∧
-          ∀ idx, segKindAt proof.start idx outRuns = some false →
-            ∃ r salt, (idx, r, salt) ∈ revInRange := by
-        refine ⟨by rw [hfilt_keep, hent_eq], ?_⟩
-        intro idx hsf
-        rw [hfilt_keep]
-        rw [hkind_eq proof.start idx] at hsf
-        rcases hfalse_in idx hsf with ⟨r, salt, hrm, hkeep⟩
-        exact ⟨r, salt, List.mem_filter.mpr ⟨hrm, hkeep⟩⟩
-      have hwide_isNone : wideRootOut.isNone = !wideSeeds' := by
-        dsimp [wideRootOut, wideSeeds']
-        cases redact
-        · by_cases hws : proof.wideSeeds = true
-          · simp only [hws, ↓reduceIte] at hopt ⊢
-            cases hsd : proof.seeds with
-            | nil => rw [hsd] at hopt; cases hopt
-            | cons s0 ts =>
-              cases ts with
-              | cons _ _ => rw [hsd] at hopt; cases hopt
-              | nil =>
-                rw [hsd] at hopt; injection hopt with hp_eq
-                rcases Prod.mk.inj hp_eq with ⟨rfl, _⟩; rfl
-          · have hwsf : proof.wideSeeds = false := by cases hb : proof.wideSeeds <;> simp_all
-            simp [hwsf]
-        · simp
-      rcases buildSlicedRuns_and_parseRuns ops resolve proof.height proof.start hdvd t
-          (feedBlocksTracked ops.hashNode [] [] t.blocks).2 rfl
-          parsed.revealed hpw_in (fun idx r salt hrm => ht_eq ▸ hrev_in_blks idx r salt hrm)
-          wideRootOut coverSeeds hcover_al hcover_salt hwide_salt
-          outRuns proof.start entries' ⟨Nat.le_refl _, by rw [hout_tot]; exact Nat.le_refl _⟩
-          hstep3 hstep4 hpos_out halt_out hentries_match with
-        ⟨hashes', subSeeds, revBlks, hbuild, parsedOut, hparseOut, hremS, hremH, hremE, hsub_out, hrev_out⟩
-      let seeds' := if wideSeeds' then proof.seeds else subSeeds
-      let out : PeakProof PubKey SeqId Seed Hash DigestRef Sig := {
-        author      := proof.author
-        seqId       := proof.seqId
-        height      := proof.height
-        start       := proof.start
-        firstHidden := firstHidden'
-        runLengths  := runLengths'
-        wideSeeds   := wideSeeds'
-        seeds       := seeds'
-        hashes      := hashes'
-        entries     := entries'
-        signature   := proof.signature
-      }
-      refine ⟨out, revBlks, ?_, ?_⟩
-      · unfold sliceProof
-        dsimp only
-        have hopt_slice : (if proof.wideSeeds then
-            match proof.seeds with | [sRoot] => some (some sRoot, ([] : List Seed)) | _ => none
-          else some (none, proof.seeds)) = some (wideRoot, initSeeds) := by
-          by_cases hws : proof.wideSeeds = true
-          · simp only [hws, ↓reduceIte] at hopt ⊢
-            cases hsd : proof.seeds with
-            | nil => rw [hsd] at hopt; cases hopt
-            | cons s0 ts =>
-              cases ts with
-              | cons _ _ => rw [hsd] at hopt; cases hopt
-              | nil => rw [hsd] at hopt; exact hopt
-          · have hwsf : proof.wideSeeds = false := by cases hb : proof.wideSeeds <;> simp_all
-            simp only [hwsf, Bool.false_eq_true, ↓reduceIte] at hopt ⊢
-            exact hopt
-        split
-        · next hnone => rw [hopt_slice] at hnone; cases hnone
-        · next _ wr' is' hsome =>
-          rw [hopt_slice] at hsome
-          injection hsome with hpair_wi
-          rcases Prod.mk.inj hpair_wi with ⟨rfl, rfl⟩
-          rw [hp]; dsimp only
-          rw [← ht_eq, hraw]; dsimp only
-          rw [hent_ne]; simp only [Bool.false_eq_true, ↓reduceIte]
-          rw [hcoal]; dsimp only
-          dsimp only [outRuns, wideSeeds', coverSeeds] at hbuild hwide_isNone ⊢
-          rw [← hwide_isNone]
-          cases wideRoot <;> (dsimp only [Option.elim] at hbuild; rw [hbuild])
-      · unfold verifyProofDetail
-        have hhdr_out : headerChecksOk ops out = true := by
-          unfold headerChecksOk
-          have hmod : proof.start % (2 ^ proof.height) = 0 := Nat.mod_eq_zero_of_dvd hdvd
-          have hub' : proof.start + 2 ^ proof.height < maxLeafBound := by rw [maxLeafBound_eq]; exact hub
-          have hne_rl : (!runLengths'.isEmpty) = true := by cases runLengths' <;> simp at hrl_ne ⊢
-          have hall_rl : runLengths'.all (fun c => decide (1 ≤ c)) = true :=
-            List.all_eq_true.mpr (fun c hc => decide_eq_true (hrl_pos c hc))
-          have hsum_rl : sumLengths runLengths' = 2 ^ proof.height := by
-            rw [hrl_sum, hseg_tot, sumLengths_expandRuns, hsum]
-          dsimp only [out]
-          simp only [hpub_ok, hh_lt, decide_true, hmod, beq_self_eq_true, hub', hne_rl, hall_rl,
-            hsum_rl, hent_ne, Bool.not_false, Bool.and_self]
-        rw [hhdr_out]
-        simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
-        split
-        · next _ hnone =>
-          exfalso
-          dsimp only [out, seeds', wideSeeds'] at hnone
-          cases redact
-          · by_cases hws : proof.wideSeeds = true
-            · simp only [hws, ↓reduceIte] at hopt hnone
-              cases hsd : proof.seeds with
-              | nil => rw [hsd] at hopt; cases hopt
-              | cons s0 ts =>
-                cases ts with
-                | cons _ _ => rw [hsd] at hopt; cases hopt
-                | nil => rw [hsd] at hnone; cases hnone
-            · have hwsf : proof.wideSeeds = false := by cases hb : proof.wideSeeds <;> simp_all
-              simp [hwsf] at hnone
-          · simp at hnone
-        · next _ wro' iso' hsome =>
-          have hpair_wo : wro' = wideRootOut ∧ iso' = (if wideRootOut.isSome then [] else subSeeds) := by
-            dsimp only [out, seeds', wideRootOut, wideSeeds'] at hsome ⊢
-            cases redact
-            · by_cases hws : proof.wideSeeds = true
-              · simp only [hws, ↓reduceIte] at hopt hsome ⊢
-                cases hsd : proof.seeds with
-                | nil => rw [hsd] at hopt; cases hopt
-                | cons s0 ts =>
-                  cases ts with
-                  | cons _ _ => rw [hsd] at hopt; cases hopt
-                  | nil =>
-                    rw [hsd] at hopt hsome
-                    injection hopt with hp1; rcases Prod.mk.inj hp1 with ⟨rfl, _⟩
-                    injection hsome with hp2; rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩
-                    exact ⟨rfl, rfl⟩
-              · have hwsf : proof.wideSeeds = false := by cases hb : proof.wideSeeds <;> simp_all
-                simp only [hwsf, Bool.false_eq_true, Bool.and_false, ↓reduceIte] at hsome ⊢
-                injection hsome with hp2; rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩
-                exact ⟨rfl, rfl⟩
-            · simp only [Bool.not_true, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hsome ⊢
-              injection hsome with hp2; rcases Prod.mk.inj hp2 with ⟨rfl, rfl⟩
-              exact ⟨rfl, rfl⟩
-          rcases hpair_wo with ⟨rfl, rfl⟩
-          dsimp only [out]
-          rw [hparseOut]
-          simp only [hremS, hremH, hremE, List.isEmpty_nil, Bool.not_true, Bool.or_self,
-            Bool.false_eq_true, ↓reduceIte]
-          have hvt_out := (parseRuns_validTiling ops resolve proof.height proof.start wideRootOut
-            proof.start outRuns (if wideRootOut.isSome then [] else subSeeds) hashes' entries'
-            parsedOut hparseOut).1
-          rw [hout_tot] at hvt_out
-          have hev_out := tilingEval_of_subtrees ops.hashNode t hdvd hvt_out hsub_out
-          rw [hev_out.feedBlocks_eq ops.hashNode [] (by intro _ h; cases h)]
-          dsimp [pushAndMerge]
-          simp only [beq_self_eq_true, Bool.true_and, hsig_ok, ↓reduceIte, hrev_out, hfilt_keep]
+              rcases hd with ⟨topH, r⟩
+              change (match feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) with | _ => _) = _ at hver
+              rw [hstk] at hver
+              dsimp only at hver
+              by_cases hcond : (topH == proof.height &&
+                  ops.verify proof.author (ops.hashSign domain r proof.seqId proof.height) proof.signature) = true
+              · simp only [hcond, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hver
+                rcases hver with ⟨rfl, rfl⟩
+                simp only [Bool.and_eq_true, beq_iff_eq] at hcond
+                rcases hcond with ⟨rfl, hsig_ok⟩
+                -- Build `EvalTree` for `allBlocks` and link `feedBlocksTracked`!
+                rcases parseRuns_validTiling ops resolve wideCover 0
+                    (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries
+                    parsed hpr with ⟨htParsed, hrevMem⟩
+                rw [sumLengths_expandRuns, hsum_rl] at htParsed
+                have htAll : ValidTiling 0 (2 ^ proof.height) (allBlocks.map Prod.fst) := by
+                  have htU : ValidTiling (0 + n) proof.unwritten ((unwrittenBlocks ops n proof.unwritten).map Prod.fst) := by
+                    simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops n proof.unwritten
+                  have htApp := ValidTiling.append htParsed htU
+                  have heqSize : n + proof.unwritten = 2 ^ proof.height := by dsimp [n]; omega
+                  rw [heqSize] at htApp
+                  simpa [allBlocks, List.map_append] using htApp
+                rcases validTiling_exists_evalTree proof.height 0 (Nat.dvd_zero _) allBlocks htAll with
+                  ⟨et, het_blocks⟩
+                have het_root : et.root ops.hashNode = root := by
+                  have hte := et.tilingEval ops.hashNode
+                  have hfb_et := hte.feedBlocks_eq ops.hashNode [] (by intro _ hm; cases hm)
+                  rw [het_blocks, hstk] at hfb_et
+                  injection hfb_et with heq
+                  injection heq with _ hr
+                  exact hr.symm
+                let tracked := feedBlocksTracked ops.hashNode [] [] allBlocks
+                have hrec_sub : ∀ b x, (b, x) ∈ tracked.2 → et.Subtree ops.hashNode b x := by
+                  intro b x hm
+                  exact feedBlocksTracked_only_subtrees ops.hashNode et (by rwa [het_blocks])
+                have hrec_hid : ∀ b, b.Aligned → b.SubsetOf ⟨proof.height, 0⟩ →
+                    (∀ bh ∈ et.blocks, b.SubsetOf bh.1 → bh.1.h ≤ b.h) →
+                    ∃ x, (b, x) ∈ tracked.2 := by
+                  intro b hbal hsub hnosup
+                  rcases slicing_records_maximal_subblock ops.hashNode et (Nat.dvd_zero _) [] []
+                      (by intro _ h; cases h) b hbal hsub hnosup with ⟨x, hxm, _⟩
+                  rw [het_blocks] at hxm
+                  exact ⟨x, hxm⟩
+                have hmem_sub : ∀ {h' P' : Nat} (t' : EvalTree Hash h' P') (bh : Peak × Hash),
+                    bh ∈ t'.blocks → t'.Subtree ops.hashNode bh.1 bh.2 := by
+                  intro h' P' t'
+                  induction t' with
+                  | cut _ _ _ =>
+                    intro bh hbm'
+                    simp only [EvalTree.blocks, List.mem_singleton] at hbm'
+                    subst hbm'; exact ⟨rfl, rfl⟩
+                  | node l r ihl ihr =>
+                    intro bh hbm'
+                    simp only [EvalTree.blocks, List.mem_append] at hbm'
+                    rcases hbm' with hl | hr
+                    · exact Or.inr (Or.inl (ihl bh hl))
+                    · exact Or.inr (Or.inr (ihr bh hr))
+                have hrev_sub : ∀ idx ref salt, (idx, ref, salt) ∈ parsed.revealed →
+                    et.Subtree ops.hashNode ⟨0, idx⟩ (ops.hashLeaf (resolve ref) salt) := by
+                  intro idx ref salt hrm
+                  have hbm : (⟨0, idx⟩, ops.hashLeaf (resolve ref) salt) ∈ et.blocks := by
+                    rw [het_blocks]; exact List.mem_append_left _ (hrevMem idx ref salt hrm)
+                  exact hmem_sub et _ hbm
+                -- Partition input runs and coalesce!
+                rcases parseRuns_revealed_spec ops resolve wideCover 0
+                    (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries
+                    parsed hpr with ⟨hrev_bnd, hrev_pw, hcov_salt⟩
+                rcases partitionInputRuns_of_parseRuns ops resolve wideCover keep 0
+                    proof.firstHidden proof.runLengths initSeeds proof.hashes proof.entries parsed
+                    hpos_rl hpr hremE with
+                  ⟨segs0, outE, hpart, htot0, hpos0, hout_eq, hrev_kind, hfalse_rev, hblk_kind, hcov_sub⟩
+                have hout_ne : outE ≠ [] := by
+                  rw [hout_eq]; intro hnil; exact hne (List.map_eq_nil_iff.mp hnil)
+                let segs := if redact && proof.unwritten > 0 then segs0 ++ [(true, proof.unwritten)] else segs0
+                have hsegs_ne : segs ≠ [] := by
+                  intro hnil
+                  have htot_s : segTotal segs = 0 := by rw [hnil]; rfl
+                  dsimp only [segs] at htot_s
+                  by_cases hru : redact = true ∧ proof.unwritten > 0
+                  · simp only [hru.1, decide_eq_true hru.2, Bool.and_true, ↓reduceIte, segTotal_append,
+                      segTotal, htot0, hsum_rl] at htot_s
+                    omega
+                  · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
+                      cases redact <;> simp at hru ⊢; omega
+                    simp only [hbf, Bool.false_eq_true, ↓reduceIte, htot0, hsum_rl] at htot_s
+                    omega
+                have hsegs_pos : ∀ s ∈ segs, 1 ≤ s.2 := by
+                  intro s hs
+                  dsimp only [segs] at hs
+                  by_cases hru : redact = true ∧ proof.unwritten > 0
+                  · simp only [hru.1, decide_eq_true hru.2, Bool.and_true, ↓reduceIte, List.mem_append,
+                      List.mem_singleton] at hs
+                    rcases hs with h1 | rfl
+                    · exact hpos0 s h1
+                    · exact hru.2
+                  · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
+                      cases redact <;> simp at hru ⊢; omega
+                    simp only [hbf, Bool.false_eq_true, ↓reduceIte] at hs
+                    exact hpos0 s hs
+                rcases coalesceSegments_spec segs hsegs_ne hsegs_pos with
+                  ⟨outFirstHid, outRunLengths, hcoal, hout_rl_ne, hout_rl_pos, hout_sum, hout_kind⟩
+                let outRuns := expandRuns outFirstHid outRunLengths
+                have hout_tot : segTotal outRuns = if redact then 2 ^ proof.height else n := by
+                  rw [segTotal_expandRuns, hout_sum]
+                  dsimp only [segs]
+                  cases redact with
+                  | false => simp [htot0, hsum_rl, n]
+                  | true =>
+                    by_cases hu0 : proof.unwritten > 0
+                    · simp [hu0, segTotal_append, segTotal, htot0, hsum_rl, n]; omega
+                    · simp [hu0, htot0, hsum_rl, n]; omega
+                -- Build `wideCoverOut` matching `wideCoverForProof sliced`!
+                let outUnwritten := if redact then 0 else proof.unwritten
+                let outSeedMode := if redact then SeedMode.revealed else SeedMode.prefix
+                let wideCoverOut : Option (List (Peak × Seed)) :=
+                  if redact then none else some ((peaks n).zip proof.seeds)
+                have hcan_preserve : redact = false → (match proof.seedMode with
+                    | .prefix => true | .looseStep => n == 1 | .revealed => false) = true := by
+                  intro hrf
+                  rcases hmode_ok with hrt | hpfx | ⟨hls, hn_eq1⟩
+                  · rw [hrf] at hrt; cases hrt
+                  · simp [hpfx]
+                  · simp [hls, n, hn_eq1]
+                -- When `redact = false`, `wideCover` in `hpr` ALREADY equals `some ((peaks n).zip proof.seeds)`!
+                have hwc_eq_out : redact = false → wideCover = some ((peaks n).zip proof.seeds) ∧
+                    proof.seeds.length = (peaks n).length := by
+                  intro hrf
+                  rcases hmode_ok with hrt | hpfx | ⟨hls, hn_eq1⟩
+                  · rw [hrf] at hrt; cases hrt
+                  · unfold wideCoverForProof at hwc
+                    rw [hpfx] at hwc
+                    by_cases hlen_s : (proof.seeds.length == (peaks n).length) = true
+                    · simp only [n, hlen_s, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hwc
+                      exact ⟨hwc.1.symm, beq_iff_eq.mp hlen_s⟩
+                    · simp only [n, hlen_s, ↓reduceIte] at hwc; cases hwc
+                  · unfold wideCoverForProof at hwc
+                    rw [hls] at hwc
+                    cases hss : proof.seeds with
+                    | nil => simp [hss] at hwc
+                    | cons s0 restS =>
+                      cases restS with
+                      | cons _ _ => simp [hss] at hwc
+                      | nil =>
+                        simp only [hss] at hwc
+                        by_cases hcs : (proof.height == treeHeight n && proof.entries.length == 1 &&
+                            (if n == 1 then !proof.firstHidden && proof.runLengths == [1] && proof.hashes.isEmpty
+                             else proof.firstHidden && proof.runLengths == [n - 1, 1])) = true
+                        · simp only [n, hcs, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hwc
+                          have hpk1 : peaks n = [stepBlock n] := by
+                            have hn1' : n = 1 := hn_eq1
+                            rw [hn1']
+                            have hp1 : peaks 1 = [⟨0, 0⟩] := peaks_pow2 0
+                            have hs1 : stepBlock 1 = ⟨0, 0⟩ := by unfold stepBlock; rw [stepHeight.eq_def]; simp
+                            rw [hp1, hs1]
+                          rw [hpk1, ← hwc.1]; simp [hss, n, List.zip_cons_cons]
+                        · simp only [n, hcs, ↓reduceIte] at hwc; cases hwc
+                -- Now establish `hwc_salt` for `redact = false`: every `b ⊆ anc ∈ parsed.revealedCover`
+                -- inside `[0, n)` derives the exact same salt from `(peaks n).zip proof.seeds`!
+                have hwc_salt : ∀ wc, wideCoverOut = some wc →
+                    ∀ b, b.Aligned →
+                      (∃ anc sAnc, (anc, sAnc) ∈ parsed.revealedCover ∧ b.h ≤ anc.h ∧ b.SubsetOf anc) →
+                      ∃ s, deriveFromCover ops.ggmLeft ops.ggmRight wc b = some s ∧
+                        ∀ idx, b.ContainsIndex idx →
+                          ∃ r, (idx, r, deriveSubseed ops.ggmLeft ops.ggmRight b.h b.p s 0 idx) ∈ parsed.revealed := by
+                  intro wc hwc_o b hbal ⟨anc, sAnc, hm_rc, hle_ba, hsub_ba⟩
+                  have hrf : redact = false := by cases redact <;> simp [wideCoverOut] at hwc_o ⊢
+                  rcases hwc_eq_out hrf with ⟨hwc_in, hlen_ps⟩
+                  simp only [wideCoverOut, hrf, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hwc_o
+                  subst hwc_o
+                  -- `anc ∈ parsed.revealedCover` came from `obtainBlockSeeds (some ((peaks n).zip proof.seeds))`!
+                  -- Therefore `sAnc = deriveFromCover ((peaks n).zip proof.seeds) anc` for some `(pAnc, sP) ∈ (peaks n).zip proof.seeds`!
+                  have hrc_from_wc : ∀ pos0 isH0 lens0 s0 h0 e0 res0,
+                      parseRuns ops resolve (some ((peaks n).zip proof.seeds)) pos0 (expandRuns isH0 lens0) s0 h0 e0 = some res0 →
+                      ∀ a sa, (a, sa) ∈ res0.revealedCover →
+                        ∃ pa spa, (pa, spa) ∈ (peaks n).zip proof.seeds ∧ a.h ≤ pa.h ∧ a.SubsetOf pa ∧
+                          sa = deriveSubseed ops.ggmLeft ops.ggmRight pa.h pa.p spa a.h a.p := by
+                    intro pos0 isH0 lens0
+                    induction lens0 generalizing pos0 isH0 with
+                    | nil => intro _ _ _ _ hp' _ _ hm'; dsimp [expandRuns, parseRuns] at hp'; injection hp' with hp'; subst hp'; cases hm'
+                    | cons c0 rest0 ihr =>
+                      intro s0 h0 e0 res0 hp' a sa hm'
+                      cases isH0 with
+                      | true =>
+                        rw [expandRuns_true] at hp'; dsimp only [parseRuns] at hp'
+                        split at hp'; · cases hp'
+                        · cases h1 : parseRuns ops resolve (some ((peaks n).zip proof.seeds)) (pos0 + c0) (expandRuns false rest0) s0 _ e0 with
+                          | none => rw [h1] at hp'; cases hp'
+                          | some t0 => rw [h1] at hp'; injection hp' with hp'; subst hp'; exact ihr (pos0 + c0) false _ _ _ _ h1 a sa hm'
+                      | false =>
+                        rw [expandRuns_false] at hp'; dsimp only [parseRuns] at hp'
+                        cases ho : obtainBlockSeeds ops.ggmLeft ops.ggmRight (some ((peaks n).zip proof.seeds)) (cover pos0 c0) s0 with
+                        | none => rw [ho] at hp'; cases hp'
+                        | some bp =>
+                          rw [ho] at hp'; dsimp only at hp'; split at hp'; · cases hp'
+                          · cases h1 : parseRuns ops resolve (some ((peaks n).zip proof.seeds)) (pos0 + c0) (expandRuns true rest0) bp.2 h0 _ with
+                            | none => rw [h1] at hp'; cases hp'
+                            | some t0 =>
+                              rw [h1] at hp'; injection hp' with hp'; subst hp'
+                              rw [List.mem_append] at hm'
+                              rcases hm' with hcur_m | htl_m
+                              · unfold obtainBlockSeeds at ho
+                                cases hmo : mapOption (deriveFromCover ops.ggmLeft ops.ggmRight ((peaks n).zip proof.seeds)) (cover pos0 c0) with
+                                | none => simp [hmo] at ho
+                                | some bss =>
+                                  simp only [hmo, Option.some.injEq] at ho; rw [← ho] at hcur_m
+                                  have hlb := mapOption_length _ _ _ hmo
+                                  rcases List.mem_iff_getElem.mp hcur_m with ⟨i0, hi0, hg0⟩
+                                  rw [List.length_zip, hlb, Nat.min_self] at hi0
+                                  rw [List.getElem_zip] at hg0
+                                  have hget_m := mapOption_getElem _ _ _ hmo i0 hi0
+                                  have ha_eq : a = (cover pos0 c0)[i0] := congrArg Prod.fst hg0.symm
+                                  have hsa_eq : sa = bss[i0]'(by omega) := congrArg Prod.snd hg0.symm
+                                  rw [← ha_eq, ← hsa_eq] at hget_m
+                                  unfold deriveFromCover at hget_m
+                                  cases hfd : ((peaks n).zip proof.seeds).find?
+                                      (fun bs : Peak × Seed => decide (a.h ≤ bs.1.h ∧ bs.1.p ≤ a.p ∧ a.endExcl ≤ bs.1.endExcl)) with
+                                  | none => rw [hfd] at hget_m; cases hget_m
+                                  | some pr =>
+                                    rw [hfd] at hget_m; injection hget_m with hs_eq'
+                                    have hpm := List.mem_of_find?_eq_some hfd
+                                    have hpc := of_decide_eq_true (List.find?_some (p := fun bs : Peak × Seed =>
+                                      decide (a.h ≤ bs.1.h ∧ bs.1.p ≤ a.p ∧ a.endExcl ≤ bs.1.endExcl)) hfd)
+                                    exact ⟨pr.1, pr.2, hpm, hpc.1, ⟨hpc.2.1, hpc.2.2⟩, hs_eq'.symm⟩
+                              · exact ihr (pos0 + c0) true _ _ _ _ h1 a sa htl_m
+                  rw [hwc_in] at hpr
+                  rcases hrc_from_wc 0 proof.firstHidden proof.runLengths initSeeds proof.hashes proof.entries
+                      parsed hpr anc sAnc hm_rc with ⟨pa, spa, hpa_mem, hle_ap, hsub_ap, hsanc_eq⟩
+                  have hle_bp : b.h ≤ pa.h := Nat.le_trans hle_ba hle_ap
+                  have hsub_bp : b.SubsetOf pa := ⟨Nat.le_trans hsub_ap.1 hsub_ba.1, Nat.le_trans hsub_ba.2 hsub_ap.2⟩
+                  rcases deriveFromCover_some_of_mem ops.ggmLeft ops.ggmRight ((peaks n).zip proof.seeds) b pa spa
+                      hpa_mem hle_bp hsub_bp with ⟨pa', spa', hpa'_mem, _, hsub_bp', hder_eq⟩
+                  -- Because `peaks n` is a `ValidTiling 0 n`, `pa` and `pa'` both contain `b.p`, so `(pa, spa) = (pa', spa')`!
+                  have heq_pa : (pa, spa) = (pa', spa') := by
+                    rcases List.mem_iff_getElem.mp hpa_mem with ⟨i₁, hi₁, hg₁⟩
+                    rcases List.mem_iff_getElem.mp hpa'_mem with ⟨i₂, hi₂, hg₂⟩
+                    rw [List.length_zip, hlen_ps, Nat.min_self] at hi₁ hi₂
+                    have hp₁ : pa = (peaks n)[i₁] := by rw [List.getElem_zip] at hg₁; exact congrArg Prod.fst hg₁.symm
+                    have hp₂ : pa' = (peaks n)[i₂] := by rw [List.getElem_zip] at hg₂; exact congrArg Prod.fst hg₂.symm
+                    have hvt_n := cover_validTiling 0 n
+                    have hdisj : ∀ {p0 r0 : Nat} {bs0 : List Peak}, ValidTiling p0 r0 bs0 →
+                        ∀ (a b0 : Nat) (ha : a < bs0.length) (hb0 : b0 < bs0.length),
+                          bs0[a].ContainsIndex b.p → bs0[b0].ContainsIndex b.p → a = b0 := by
+                      intro p0 r0 bs0 ht0
+                      induction ht0 with
+                      | nil _ => intro _ _ ha; cases ha
+                      | @cons p1 r1 b0 rest0 hp0 _ _ htail0 iht =>
+                        intro a b1 ha hb1 hca hcb
+                        cases a with
+                        | zero =>
+                          cases b1 with
+                          | zero => rfl
+                          | succ b1' =>
+                            have hbnd' := ValidTiling.mem_bounds htail0 (List.getElem_mem (Nat.lt_of_succ_lt_succ hb1))
+                            dsimp [Peak.ContainsIndex, Peak.endExcl] at hca hcb hbnd'; omega
+                        | succ a' =>
+                          cases b1 with
+                          | zero =>
+                            have hbnd' := ValidTiling.mem_bounds htail0 (List.getElem_mem (Nat.lt_of_succ_lt_succ ha))
+                            dsimp [Peak.ContainsIndex, Peak.endExcl] at hca hcb hbnd'; omega
+                          | succ b1' => exact congrArg Nat.succ (iht a' b1' (Nat.lt_of_succ_lt_succ ha) (Nat.lt_of_succ_lt_succ hb1) hca hcb)
+                    have hcb1 : pa.ContainsIndex b.p := by
+                      have := b.size_pos; dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl] at hsub_bp ⊢; omega
+                    have hcb2 : pa'.ContainsIndex b.p := by
+                      have := b.size_pos; dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl] at hsub_bp' ⊢; omega
+                    have hi_eq := hdisj hvt_n i₁ i₂ hi₁ hi₂ (hp₁ ▸ hcb1) (hp₂ ▸ hcb2)
+                    subst hi_eq; rw [← hg₁, hg₂]
+                  injection heq_pa with hpa_eq hspa_eq
+                  subst hpa_eq; subst hspa_eq
+                  refine ⟨deriveSubseed ops.ggmLeft ops.ggmRight pa.h pa.p spa b.h b.p, hder_eq, ?_⟩
+                  intro idx hcont_b
+                  have hpa_al := validTiling_mem_aligned (cover_validTiling 0 n) (List.of_mem_zip hpa_mem).1
+                  rcases hcov_salt anc sAnc hm_rc with ⟨hanc_al, hidx_anc⟩
+                  have hleaf_sub_b : (Peak.mk 0 idx).SubsetOf b := by
+                    dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl, Peak.size] at hcont_b ⊢; omega
+                  have hleaf_sub_a : (Peak.mk 0 idx).SubsetOf anc :=
+                    ⟨Nat.le_trans hsub_ba.1 hleaf_sub_b.1, Nat.le_trans hleaf_sub_b.2 hsub_ba.2⟩
+                  rw [deriveSubseed_trans ops.ggmLeft ops.ggmRight pa b ⟨0, idx⟩ spa
+                      hpa_al hbal (Nat.zero_le _) hle_bp hleaf_sub_b hsub_bp]
+                  rw [← deriveSubseed_trans ops.ggmLeft ops.ggmRight pa anc ⟨0, idx⟩ spa
+                      hpa_al hanc_al (Nat.zero_le _) hle_ap hleaf_sub_a hsub_ap, ← hsanc_eq]
+                  exact hidx_anc idx ⟨hleaf_sub_a.1, by have h2 := hleaf_sub_a.2; dsimp [Peak.endExcl, Peak.size] at h2 ⊢; omega⟩
+                -- Establish `hblk_keep` on `et.blocks = parsed.blocks ++ unwrittenBlocks`:
+                have hblk_keep : ∀ bh ∈ et.blocks,
+                    (∀ i, bh.1.ContainsIndex i → segKindAt 0 i outRuns = some true) ∨
+                    (bh.1.p ≥ segTotal outRuns) ∨
+                    (∃ r salt, bh.1 = ⟨0, bh.1.p⟩ ∧ (bh.1.p, r, salt) ∈ parsed.revealed ∧
+                      segKindAt 0 bh.1.p outRuns = some false) := by
+                  intro bh hbh
+                  rw [het_blocks, List.mem_append] at hbh
+                  rcases hbh with hp_b | hu_b
+                  · rcases hblk_kind bh.1 bh.2 hp_b with hhid | ⟨r', s', hbeq, hrm, hk⟩
+                    · left
+                      intro i hi
+                      rw [hout_kind 0 i]
+                      dsimp only [segs]
+                      have h1 := hhid i hi
+                      have hb1 := segKindAt_bounds 0 i segs0 true h1
+                      by_cases hru : redact = true ∧ proof.unwritten > 0
+                      · simp only [hru.1, decide_eq_true hru.2, Bool.and_true, ↓reduceIte, segKindAt_append]
+                        simp only [hb1, and_self, ↓reduceIte]; exact h1
+                      · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
+                          cases redact <;> simp at hru ⊢; omega
+                        simp only [hbf, Bool.false_eq_true, ↓reduceIte]; exact h1
+                    · right; right
+                      refine ⟨r', s', hbeq, hrm, ?_⟩
+                      rw [hout_kind 0 bh.1.p]
+                      have h1 := hrev_kind bh.1.p r' s' hrm
+                      rw [hk] at h1
+                      have hb1 := segKindAt_bounds 0 bh.1.p segs0 false h1
+                      dsimp only [segs]
+                      by_cases hru : redact = true ∧ proof.unwritten > 0
+                      · simp only [hru.1, decide_eq_true hru.2, Bool.and_true, ↓reduceIte, segKindAt_append]
+                        simp only [hb1, and_self, ↓reduceIte]; exact h1
+                      · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
+                          cases redact <;> simp at hru ⊢; omega
+                        simp only [hbf, Bool.false_eq_true, ↓reduceIte]; exact h1
+                  · dsimp [unwrittenBlocks] at hu_b
+                    rw [List.mem_map] at hu_b
+                    rcases hu_b with ⟨b', hb', rfl⟩
+                    have hbnd := ValidTiling.mem_bounds (cover_validTiling n proof.unwritten) hb'
+                    cases hred : redact with
+                    | false =>
+                      right; left; rw [hout_tot]; simp only [hred, Bool.false_eq_true, ↓reduceIte]; exact hbnd.2.1
+                    | true =>
+                      left
+                      intro i hi
+                      have hupos : proof.unwritten > 0 := by
+                        dsimp [Peak.ContainsIndex, Peak.endExcl] at hi hbnd; omega
+                      rw [hout_kind 0 i]
+                      dsimp only [segs]
+                      simp only [hred, decide_eq_true hupos, Bool.and_true, ↓reduceIte, segKindAt_append,
+                        htot0, hsum_rl, Nat.zero_add]
+                      dsimp [Peak.ContainsIndex, Peak.endExcl] at hi hbnd
+                      have hnot : ¬ (0 ≤ i ∧ i < 2 ^ proof.height - proof.unwritten) := by dsimp [n] at hbnd; omega
+                      have hin : 2 ^ proof.height - proof.unwritten ≤ i ∧ i < 2 ^ proof.height - proof.unwritten + proof.unwritten := by
+                        dsimp [n] at hbnd; omega
+                      simp only [hnot, ↓reduceIte, segKindAt, hin, and_self]
+                -- Establish `hkept_eq` and `hrev_cov` for `outRuns`:
+                let keptList := parsed.revealed.filter (fun t => keep t.1)
+                have hkept_eq : keptList = parsed.revealed.filter (fun t =>
+                    match segKindAt 0 t.1 outRuns with | some false => true | _ => false) := by
+                  apply List.filter_congr
+                  intro t ht
+                  rw [hout_kind 0 t.1]
+                  have h1 := hrev_kind t.1 t.2.1 t.2.2 ht
+                  have hb1 := segKindAt_bounds 0 t.1 segs0 (!keep t.1) h1
+                  dsimp only [segs]
+                  have hsk_s : segKindAt 0 t.1 segs = some (!keep t.1) := by
+                    by_cases hru : redact = true ∧ proof.unwritten > 0
+                    · simp only [segs, hru.1, decide_eq_true hru.2, Bool.and_true, ↓reduceIte,
+                        segKindAt_append, hb1, and_self, ↓reduceIte, h1]
+                    · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
+                        cases redact <;> simp at hru ⊢; omega
+                      simp [segs, hbf, h1]
+                  rw [hsk_s]
+                  cases keep t.1 <;> rfl
+                have hrev_cov : ∀ x c, 0 ≤ x → x + c ≤ 0 + sumLengths outRunLengths →
+                    (∀ i, x ≤ i ∧ i < x + c → segKindAt 0 i outRuns = some false) →
+                    ∀ b ∈ cover x c, ∃ anc sAnc, (anc, sAnc) ∈ parsed.revealedCover ∧ b.h ≤ anc.h ∧ b.SubsetOf anc := by
+                  intro x c hx hle hall b hb
+                  by_cases hc0 : c = 0
+                  · subst hc0; simp [cover] at hb
+                  · have hle_n : x + c ≤ n := by
+                      refine Classical.byContradiction fun hgt => ?_
+                      have h1 := hall (x + c - 1) ⟨by omega, by omega⟩
+                      rw [hout_kind 0 (x + c - 1)] at h1
+                      dsimp only [segs] at h1
+                      by_cases hru : redact = true ∧ proof.unwritten > 0
+                      · simp only [hru.1, decide_eq_true hru.2, Bool.and_true, ↓reduceIte, segKindAt_append,
+                          htot0, hsum_rl, Nat.zero_add] at h1
+                        have hnot : ¬ (0 ≤ x + c - 1 ∧ x + c - 1 < 2 ^ proof.height - proof.unwritten) := by dsimp [n] at hgt; omega
+                        simp only [hnot, ↓reduceIte, segKindAt] at h1
+                        by_cases hin2 : 2 ^ proof.height - proof.unwritten ≤ x + c - 1 ∧
+                            x + c - 1 < 2 ^ proof.height - proof.unwritten + proof.unwritten
+                        · simp only [hin2, and_self, ↓reduceIte] at h1; cases h1
+                        · simp only [hin2, ↓reduceIte] at h1; cases h1
+                      · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
+                          cases redact <;> simp at hru ⊢; omega
+                        simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h1
+                        have hb1 := segKindAt_bounds 0 (x + c - 1) segs0 false h1
+                        rw [htot0, hsum_rl] at hb1; omega
+                    apply hcov_sub x c hx (by omega) _ b hb
+                    intro i hi
+                    have h1 := hall i hi
+                    rw [hout_kind 0 i] at h1
+                    dsimp only [segs] at h1
+                    by_cases hru : redact = true ∧ proof.unwritten > 0
+                    · simp only [hru.1, decide_eq_true hru.2, Bool.and_true, ↓reduceIte, segKindAt_append,
+                        htot0, hsum_rl, Nat.zero_add] at h1
+                      have hin : 0 ≤ i ∧ i < 2 ^ proof.height - proof.unwritten := by dsimp [n] at hle_n; omega
+                      simp only [hin, and_self, ↓reduceIte] at h1
+                      exact h1
+                    · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
+                        cases redact <;> simp at hru ⊢; omega
+                      simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h1
+                      exact h1
+                -- Invoke `emitOutputRuns_and_parseRuns`!
+                rcases emitOutputRuns_and_parseRuns ops resolve et tracked.2 hrec_sub hrec_hid
+                    parsed.revealed parsed.revealedCover wideCoverOut redact
+                    (fun hr => by simp [wideCoverOut, hr])
+                    (fun hrf => ⟨(peaks n).zip proof.seeds, by simp [wideCoverOut, hrf]⟩)
+                    hcov_salt hwc_salt hrev_pw hrev_sub outRuns hblk_keep
+                    0 outFirstHid outRunLengths keptList hout_rl_pos
+                    (fun _ _ hv => hv) (by intro _ h; omega)
+                    (by rw [Nat.zero_add, segTotal_expandRuns])
+                    (by rw [hout_tot]; cases redact <;> dsimp [n] <;> omega)
+                    hrev_cov hkept_eq with
+                  ⟨outHashes, derivedSeeds, outParsed, hemit, hparse_out, hremSO, hremHO, hremEO, hrevO, hsubO, hsecO⟩
+                let outSeeds := if redact then derivedSeeds else proof.seeds
+                let sliced : PeakProof PubKey SeqId Seed Hash DigestRef Sig := {
+                  author      := proof.author
+                  seqId       := proof.seqId
+                  height      := proof.height
+                  unwritten   := outUnwritten
+                  firstHidden := outFirstHid
+                  runLengths  := outRunLengths
+                  seedMode    := outSeedMode
+                  seeds       := outSeeds
+                  hashes      := outHashes
+                  entries     := outE
+                  signature   := proof.signature
+                }
+                refine ⟨sliced, ?_, ?_, ?_⟩
+                · -- `sliceProof` evaluates to `some (sliced, keptList)`!
+                  unfold sliceProof
+                  rw [hhdr]
+                  have hcan_ok : (!redact && !(match proof.seedMode with
+                      | .prefix => true | .looseStep => 2 ^ proof.height - proof.unwritten == 1 | .revealed => false)) = false := by
+                    cases hred : redact with
+                    | true => rfl
+                    | false => simp [hcan_preserve hred, n]
+                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, hcan_ok, hwc, hpr, hrem]
+                  rw [hpart]
+                  have hout_ne_b : outE.isEmpty = false := List.isEmpty_eq_false_iff.mpr hout_ne
+                  simp only [hout_ne_b, Bool.false_eq_true, ↓reduceIte]
+                  change (match coalesceSegments segs with | _ => _) = _
+                  rw [hcoal]
+                  dsimp only
+                  change (match emitOutputRuns ops.ggmLeft ops.ggmRight tracked.2 parsed.revealedCover redact 0 outRuns with | _ => _) = _
+                  rw [hemit]
+                · -- `verifyProofDetail` evaluates to `some (root, keptList)`!
+                  have hout_hdr : headerChecksOk ops sliced = true := by
+                    unfold headerChecksOk
+                    have huw_o : outUnwritten < 2 ^ proof.height := by
+                      dsimp [outUnwritten]; cases redact with | true => exact Nat.two_pow_pos _ | false => exact huw
+                    have hsum_o : sumLengths outRunLengths = 2 ^ proof.height - outUnwritten := by
+                      have h1 := hout_tot
+                      rw [segTotal_expandRuns] at h1
+                      rw [h1]; dsimp [outUnwritten, n]; cases redact with
+                      | true => simp
+                      | false => simp
+                    have hne_rl : outRunLengths.isEmpty = false := List.isEmpty_eq_false_iff.mpr hout_rl_ne
+                    have hne_e : outE.isEmpty = false := List.isEmpty_eq_false_iff.mpr hout_ne
+                    have hall_rl : outRunLengths.all (fun c => decide (1 ≤ c)) = true :=
+                      List.all_eq_true.mpr (fun c hc => decide_eq_true (hout_rl_pos c hc))
+                    dsimp only [sliced]
+                    simp [hpub, hh64, huw_o, hne_rl, hall_rl, hsum_o, hne_e]
+                  have hout_wc : wideCoverForProof sliced = some (wideCoverOut, if redact then derivedSeeds else []) := by
+                    cases redact with
+                    | true => rfl
+                    | false =>
+                      have hlen_ps := (hwc_eq_out rfl).2
+                      unfold wideCoverForProof
+                      dsimp only [sliced, outSeedMode, outUnwritten, outSeeds, wideCoverOut]
+                      simp [n, hlen_ps]
+                  unfold verifyProofDetail
+                  rw [hout_hdr, hout_wc]
+                  simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+                  dsimp only [sliced]
+                  rw [hout_eq]
+                  change (match parseRuns ops resolve wideCoverOut 0 outRuns
+                      (if redact then derivedSeeds else []) outHashes (keptList.map fun t => t.2.1) with | _ => _) = _
+                  rw [hparse_out]
+                  simp only [hremSO, hremHO, hremEO, List.isEmpty_nil, Bool.not_true, Bool.or_self,
+                    Bool.false_eq_true, ↓reduceIte]
+                  let nOut := 2 ^ proof.height - outUnwritten
+                  let outAllBlocks := outParsed.blocks ++ unwrittenBlocks ops nOut outUnwritten
+                  have htOutP := (parseRuns_validTiling ops resolve wideCoverOut 0 outRuns
+                      (if redact then derivedSeeds else []) outHashes (keptList.map fun t => t.2.1)
+                      outParsed hparse_out).1
+                  have hsum_o : outRuns.foldr (fun rc acc => rc.2 + acc) 0 = nOut := by
+                    rw [sumLengths_expandRuns]
+                    have h1 := hout_tot; rw [segTotal_expandRuns] at h1
+                    rw [h1]; dsimp [nOut, outUnwritten, n]; cases redact with
+                    | true => simp
+                    | false => simp
+                  rw [hsum_o] at htOutP
+                  have htOutAll : ValidTiling 0 (2 ^ proof.height) (outAllBlocks.map Prod.fst) := by
+                    have htU : ValidTiling (0 + nOut) outUnwritten ((unwrittenBlocks ops nOut outUnwritten).map Prod.fst) := by
+                      simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops nOut outUnwritten
+                    have htApp := ValidTiling.append htOutP htU
+                    have heqSize : nOut + outUnwritten = 2 ^ proof.height := by
+                      dsimp [nOut, outUnwritten]; cases redact with
+                      | true => simp
+                      | false => dsimp; omega
+                    rw [heqSize] at htApp
+                    simpa [outAllBlocks, List.map_append] using htApp
+                  have hsub_all : ∀ bh ∈ outAllBlocks, et.Subtree ops.hashNode bh.1 bh.2 := by
+                    intro bh hbh
+                    rw [List.mem_append] at hbh
+                    rcases hbh with h1 | h2
+                    · exact hsubO bh h1
+                    · cases hred : redact with
+                      | true => simp [outUnwritten, hred, unwrittenBlocks, cover] at h2
+                      | false =>
+                        have hbm : bh ∈ et.blocks := by
+                          rw [het_blocks]; apply List.mem_append_right
+                          simpa [nOut, outUnwritten, hred, n] using h2
+                        exact hmem_sub et bh hbm
+                  have hte_out := tilingEval_of_subtrees ops.hashNode et (Nat.dvd_zero _) htOutAll hsub_all
+                  have hfb_out := hte_out.feedBlocks_eq ops.hashNode [] (by intro _ hm; cases hm)
+                  dsimp only [pushAndMerge] at hfb_out
+                  rw [het_root] at hfb_out
+                  change (match feedBlocks ops.hashNode [] (outAllBlocks.map fun bh => (bh.1.h, bh.2)) with
+                    | [(topH, r)] => if topH == proof.height && ops.verify proof.author (ops.hashSign domain r proof.seqId proof.height) proof.signature then some (r, outParsed.revealed) else none
+                    | _ => none) = _
+                  rw [hfb_out]
+                  simp [hsig_ok, hrevO, keptList]
+                · intro hred
+                  refine ⟨by simp [sliced, outSeedMode, hred], by simp [sliced, outUnwritten, hred], ?_⟩
+                  intro s hs
+                  dsimp only [sliced, outSeeds] at hs
+                  simp only [hred, ↓reduceIte] at hs
+                  rcases hsecO hred s hs with ⟨b, anc, sAnc, hbal, hm_rc, hle_ba, hsub_ba, hs_eq, hall_f⟩
+                  rcases hcov_salt anc sAnc hm_rc with ⟨_, hidx_anc⟩
+                  refine ⟨b, anc, sAnc, hbal, hle_ba, hsub_ba, hs_eq, hidx_anc, ?_⟩
+                  intro i hi
+                  have h1 := hall_f i hi
+                  rw [hout_kind 0 i] at h1
+                  dsimp only [segs] at h1
+                  have hi_lt_n : i < n := by
+                    by_cases hup : proof.unwritten > 0
+                    · simp only [hred, decide_eq_true hup, Bool.and_true, ↓reduceIte, segKindAt_append, htot0, hsum_rl, Nat.zero_add] at h1
+                      by_cases hin : 0 ≤ i ∧ i < 2 ^ proof.height - proof.unwritten
+                      · dsimp [n]; omega
+                      · simp only [hin, ↓reduceIte, segKindAt] at h1
+                        by_cases hin2 : 2 ^ proof.height - proof.unwritten ≤ i ∧
+                            i < 2 ^ proof.height - proof.unwritten + proof.unwritten
+                        · simp only [hin2, and_self, ↓reduceIte] at h1; cases h1
+                        · simp only [hin2, ↓reduceIte] at h1; cases h1
+                    · have hb1 := segKindAt_bounds 0 i segs0 false (by
+                        simp only [hred, decide_eq_false hup, Bool.and_false, Bool.false_eq_true, ↓reduceIte] at h1; exact h1)
+                      rw [htot0, hsum_rl] at hb1; omega
+                  have hsk0 : segKindAt 0 i segs0 = some false := by
+                    by_cases hup : proof.unwritten > 0
+                    · simp only [hred, decide_eq_true hup, Bool.and_true, ↓reduceIte, segKindAt_append, htot0, hsum_rl, Nat.zero_add] at h1
+                      have hin : 0 ≤ i ∧ i < 2 ^ proof.height - proof.unwritten := by dsimp [n] at hi_lt_n; omega
+                      simp only [hin, and_self, ↓reduceIte] at h1; exact h1
+                    · simp only [hred, decide_eq_false hup, Bool.and_false, Bool.false_eq_true, ↓reduceIte] at h1; exact h1
+                  exact hfalse_rev i (Nat.zero_le _) (by omega) hsk0
+              · simp [hcond] at hver
 
 end TwinPeaks
-

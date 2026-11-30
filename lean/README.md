@@ -22,9 +22,10 @@ being guaranteed, while Lean checks all proofs behind the scenes.
      rather than cluttering `Spec.lean`.
    - **§3 Security & Correctness Laws** (`SatisfiesSpec`) — unforgeability &
      domain separation, incremental signing, in-order streaming & non-blocking
-     out-of-order ingestion, keyless `O(log N)` compaction (and `1` proof at
-     `N = 2^h`), keyless subset slicing, redaction irreversibility &
-     blinding-secret confidentiality, and boundary-split reunification.
+     out-of-order ingestion, keyless single-signature compaction (`compact_single`:
+     **1 proof** for any non-empty session length $N \in [1, 2^{63}]$), keyless
+     subset slicing, redaction irreversibility & blinding-secret confidentiality,
+     and boundary-split reunification.
    - **§4 End-to-End Commit-Graph Forking** (`AuthenticatesGraph`,
      `ForkRedactionSafe`) — keylessly forking an authenticated commit graph
      with `forkProofs` authenticates `history.filter inFork`, locks every
@@ -64,10 +65,10 @@ and contains **zero `sorry`s and zero custom axioms**.
 | --- | --- |
 | [`TwinPeaks/Spec.lean`](TwinPeaks/Spec.lean) | Proof-free commit-graph problem & specification (`CommitGraph`, `Scheme`, `SatisfiesSpec`, `AuthenticatesGraph`, `ForkRedactionSafe`) |
 | [`Impl/Refinement.lean`](TwinPeaks/Impl/Refinement.lean) | Dependent refinement wrappers (`ValidWriter`, `ValidTracker`), `twinPeaksScheme`, and end-to-end proofs of `ForkCutsChainCleanly`, `SatisfiesSpec`, and `ForkRedactionSafe` |
-| [`Impl/Blocks.lean`](TwinPeaks/Impl/Blocks.lean) | Dyadic intervals (`Peak`), greedy minimal aligned covers (`cover`, `peaks`), `peaks_length_le_log2`, `peaks_pow2_length` |
+| [`Impl/Blocks.lean`](TwinPeaks/Impl/Blocks.lean) | Dyadic intervals (`Peak`), greedy minimal aligned covers (`cover`, `peaks`), `treeHeight`, `stepBlock`, `peaks_length_le_log2`, `peaks_pow2_length` |
 | [`Impl/GGM.lean`](TwinPeaks/Impl/GGM.lean) | GGM binary seed tree (`deriveSubseed`, `streamBlockSalts`, `deriveSubseed_trans`) and symbolic PRF confidentiality (`SymSeed`, `redacted_salt_not_derivable`) |
 | [`Impl/Merkle.lean`](TwinPeaks/Impl/Merkle.lean) | `DyadicTree`, single-pass `pushAndMerge` stack machine, `<= height + 1` stack bound, `tilingEval_sound_against_tree`, `tilingEval_of_subtrees` |
-| [`Impl/Proof.lean`](TwinPeaks/Impl/Proof.lean) | `PeakProof`, domain-separated stateless `verifyProofDetail`, EUF-CMA + collision-resistant `verifyProof_sound`, `mkFullPeakProof_verifies_of_sig` |
-| [`Impl/Slicing.lean`](TwinPeaks/Impl/Slicing.lean) | `O(|entries| + |hashes| + height)` run-interval `sliceProof`, nested seed/hash cover totality, `sliceProof_verifies` |
-| [`Impl/Protocol.lean`](TwinPeaks/Impl/Protocol.lean) | Multi-writer adoption sequences (`ValidSequence`, `s2_anc_closed_prefix`, `s2_fragment_own_leaves_convex`), incremental `WriterState`, and multi-leaf `admitStepModel_sound` |
-| [`Impl/Examples.lean`](TwinPeaks/Impl/Examples.lean) | Compile-time `#guard` tests of `Spec.Scheme` (`streamSession`, `compact`, `slice` + `reunite`, `forkProofs`), two-tab adoption, fallback, and height-62 sparse slicing |
+| [`Impl/Proof.lean`](TwinPeaks/Impl/Proof.lean) | Plain binary Merkle tree (`TreeLeaf`, `unwrittenHash`, `SeedMode`), `PeakProof`, domain-separated stateless `verifyProofDetail`, EUF-CMA + collision-resistant `verifyProof_sound`, `fullTree_verifies`, `looseTree_verifies`, `convertLooseToFallback_verifies` |
+| [`Impl/Slicing.lean`](TwinPeaks/Impl/Slicing.lean) | `O(\|entries\| + \|hashes\| + height)` run-interval `sliceProof` (coalescing unwritten padding on `redact = true`), nested seed/hash cover totality, `sliceProof_verifies` |
+| [`Impl/Protocol.lean`](TwinPeaks/Impl/Protocol.lean) | Multi-writer adoption sequences (`ValidSequence`, `s2_anc_closed_prefix`, `s2_fragment_own_leaves_convex`), incremental `WriterState` (`writerSignStep_verifies`), receiver `TrackerState` (`tryAdvanceFrontier`, `ingestProof`, `compactTracker`, `reuniteSlices`) |
+| [`Impl/Examples.lean`](TwinPeaks/Impl/Examples.lean) | Compile-time `#guard` tests of `Spec.Scheme` (`streamSession`, `compact`, `slice` + `reunite`, `forkProofs`) for both non-power-of-two (`n = 5`) and power-of-two (`n = 8`) sessions, two-tab adoption, fallback, and height-62 sparse slicing |

@@ -584,4 +584,95 @@ theorem peaks_length_le_log2 (n : Nat) (hn : n ≠ 0) :
       have hlen := hdec.length_le
       omega
 
+/-- Smallest tree height `H` such that `n ≤ 2 ^ H` (for `n ≥ 1`; `0` for `n ≤ 1`). -/
+def treeHeight (n : Nat) : Nat :=
+  if n ≤ 1 then 0 else 1 + treeHeight ((n + 1) / 2)
+termination_by n
+decreasing_by omega
+
+theorem treeHeight_le_pow2 (n : Nat) (hn : 1 ≤ n) : n ≤ 2 ^ treeHeight n := by
+  induction n using Nat.strongRecOn with
+  | _ n ih =>
+    unfold treeHeight
+    split
+    · omega
+    · next hgt =>
+      have h1 : 1 ≤ (n + 1) / 2 := by omega
+      have hlt : (n + 1) / 2 < n := by omega
+      have hrec := ih ((n + 1) / 2) hlt h1
+      rw [Nat.pow_add, Nat.pow_one]
+      omega
+
+theorem treeHeight_lt_64 (n : Nat) (hn : 1 ≤ n) (hmax : n ≤ 2 ^ 63) : treeHeight n < 64 := by
+  have haux : ∀ k m, 1 ≤ m → m ≤ 2 ^ k → treeHeight m ≤ k := by
+    intro k
+    induction k with
+    | zero =>
+      intro m hm hle
+      have : m = 1 := by omega
+      subst this; unfold treeHeight; simp
+    | succ k ih =>
+      intro m hm hle
+      unfold treeHeight
+      split
+      · omega
+      · next hgt =>
+        have h1 : 1 ≤ (m + 1) / 2 := by omega
+        have h2 : (m + 1) / 2 ≤ 2 ^ k := by rw [Nat.pow_succ] at hle; omega
+        have := ih ((m + 1) / 2) h1 h2
+        omega
+  have := haux 63 n hn hmax
+  omega
+
+theorem treeHeight_pow2 (h : Nat) : treeHeight (2 ^ h) = h := by
+  induction h with
+  | zero => unfold treeHeight; simp
+  | succ k ih =>
+    unfold treeHeight
+    have hpos : 1 ≤ 2 ^ k := Nat.one_le_pow k 2 (by omega)
+    have hgt : ¬ (2 ^ (k + 1) ≤ 1) := by rw [Nat.pow_succ]; omega
+    simp only [hgt, ↓reduceIte]
+    have hdiv : (2 ^ (k + 1) + 1) / 2 = 2 ^ k := by rw [Nat.pow_succ]; omega
+    rw [hdiv, ih]
+    omega
+
+/-- Newly completed aligned dyadic block ending at `n`: `(ctz(n), n - 2^ctz(n))` (for `n ≥ 1`). -/
+def stepBlock (n : Nat) : Peak :=
+  let h := stepHeight n n
+  ⟨h, n - 2 ^ h⟩
+
+theorem stepBlock_aligned (n : Nat) (hn : 1 ≤ n) : (stepBlock n).Aligned := by
+  dsimp [stepBlock, Peak.Aligned, Peak.size]
+  have hdiv : 2 ^ stepHeight n n ∣ n := stepHeight_dvd n n
+  have hle : 2 ^ stepHeight n n ≤ n := stepHeight_pow_le n n hn
+  rcases hdiv with ⟨q, hq⟩
+  have hq1 : 1 ≤ q := by
+    cases q with
+    | zero => simp at hq; omega
+    | succ q' => omega
+  refine ⟨q - 1, ?_⟩
+  have : 2 ^ stepHeight n n * (q - 1) + 2 ^ stepHeight n n = 2 ^ stepHeight n n * q := by
+    cases q with
+    | zero => omega
+    | succ q' => simp [Nat.mul_succ]
+  omega
+
+theorem stepBlock_endExcl (n : Nat) (hn : 1 ≤ n) : (stepBlock n).endExcl = n := by
+  dsimp [stepBlock, Peak.endExcl, Peak.size]
+  have hle : 2 ^ stepHeight n n ≤ n := stepHeight_pow_le n n hn
+  omega
+
+theorem stepBlock_contains_last (n : Nat) (hn : 1 ≤ n) :
+    (Peak.mk 0 (n - 1)).SubsetOf (stepBlock n) := by
+  have hend := stepBlock_endExcl n hn
+  have hpos := (stepBlock n).size_pos
+  dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hend hpos ⊢
+  omega
+
+/-- Every block in `cover pos c` with `pos + c ≤ n` is a subset of a block in `peaks n = cover 0 n`! -/
+theorem cover_subset_of_peaks (n pos c : Nat) (hbound : pos + c ≤ n)
+    {b : Peak} (hb : b ∈ cover pos c) :
+    ∃ anc ∈ peaks n, b.h ≤ anc.h ∧ b.SubsetOf anc :=
+  cover_nested_subblock 0 n pos c (Nat.zero_le _) (by omega) hb
+
 end TwinPeaks

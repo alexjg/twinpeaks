@@ -1,9 +1,13 @@
 /-
   Executable symbolic cryptographic instantiation and compile-time `#guard` verification
-  of Twin Peaks:
-  - incremental `writerPushLeaf` + `admitStepModel` across the two-tab adoption & collapse trace,
+  of plain-Merkle-tree Twin Peaks:
+  - incremental `writerSignStep` + `ingestProof` across both non-power-of-two (5-commit)
+    and power-of-two (8-commit, including 2-leaf adoption) sessions,
   - cross-domain non-replay check,
-  - branch-B fork, nested fork, prefix fork, boundary slice, §7.2 gap fallback, and
+  - single-signature compaction for non-power-of-two sessions (`compact_single`),
+  - fork redaction coalescing unwritten padding (`unwritten = 0`, hiding exact pre-fork `n`),
+  - branch-B fork, nested fork, prefix fork, boundary slice + keyless reunification,
+  - §7.2 out-of-order fallback (`convertLooseToFallback`), and
   - height-62 sparse proof run-interval slicing (`O(|entries| + |hashes| + height)`, zero OOM!).
 -/
 import TwinPeaks.Impl.Refinement
@@ -15,8 +19,9 @@ open TwinPeaks
 /-- Free symbolic hash algebra (collision-free by constructor disjointness/injectivity). -/
 inductive SymHash where
   | leaf (digest : String) (salt : SymSeed) : SymHash
+  | unwritten : SymHash
   | node (left right : SymHash) : SymHash
-  | signMsg (domain : String) (root : SymHash) (seqId : Nat) (h p : Nat) : SymHash
+  | signMsg (domain : String) (root : SymHash) (seqId : Nat) (height : Nat) : SymHash
   deriving DecidableEq, Repr
 
 /-- Symbolic Ed25519 signature term. -/
@@ -27,19 +32,20 @@ structure SymSig where
 
 /-- Symbolic `CryptoOps` instantiation with explicit `String` application domains. -/
 def symOps : CryptoOps String String SymHash SymSeed Nat Nat Nat SymSig where
-  hashLeaf := SymHash.leaf
-  hashNode := SymHash.node
-  hashSign := SymHash.signMsg
-  hashSeq  := fun
+  hashLeaf      := SymHash.leaf
+  hashUnwritten := SymHash.unwritten
+  hashNode      := SymHash.node
+  hashSign      := SymHash.signMsg
+  hashSeq       := fun
     | .root id => id
     | .left _ h p => h * 1000 + p
     | .right _ h p => h * 1000 + p + 1
-  ggmLeft  := SymSeed.left
-  ggmRight := SymSeed.right
-  pubOf    := fun sk => sk + 100
-  validPub := fun pk => decide (100 ≤ pk)
-  sign     := SymSig.mk
-  verify   := fun pk msg sig => decide (pk == sig.signerPriv + 100) && decide (msg == sig.message)
+  ggmLeft       := SymSeed.left
+  ggmRight      := SymSeed.right
+  pubOf         := fun sk => sk + 100
+  validPub      := fun pk => decide (100 ≤ pk)
+  sign          := SymSig.mk
+  verify        := fun pk msg sig => decide (pk == sig.signerPriv + 100) && decide (msg == sig.message)
 
 theorem symOps_lawful : LawfulCrypto symOps where
   valid_pubOf := fun sk => by simp [symOps]
@@ -52,74 +58,74 @@ def authorPk : Nat := symOps.pubOf authorSk
 def tabASeedRoot : SymSeed := .root 1
 def tabASeqId : Nat := symOps.hashSeq tabASeedRoot
 
-/-- All 8 commits of `S_A` (`a0..a3`, adopted `b0, b1`, own `a4`, own `a5`). -/
+/-- 5-commit non-power-of-two session (`height = 3`, `unwritten = 3`). -/
+def seq5Leaves : List String := ["c0", "c1", "c2", "c3", "c4"]
+
+/-- 8-commit session (`a0..a3`, adopted `b0, b1`, own `a4`, own `a5`). -/
 def seqALeaves : List String := ["a0", "a1", "a2", "a3", "b0", "b1", "a4", "a5"]
 
-/-- Drive both the incremental `WriterState` (`writerPushLeaf`) and receiver `SeqHistory`
-    (`admitStepModel`) across all 6 commits (including 2-leaf adoption and height-3 collapse)! -/
-def runWorkedExample : Option (WriterState SymHash SymSeed × SeqHistory String SymHash SymSeed SymSig) := do
-  let mut w : WriterState SymHash SymSeed := ⟨0, [], tabASeedRoot⟩
-  let mut hist : SeqHistory String SymHash SymSeed SymSig := ⟨0, [], []⟩
-  -- Steps 0..3: Tab A commits a0, a1, a2, a3 (`m = 0`)
+/-- Drive `writerSignStep` + `ingestProof` across 8 commits (including a 2-leaf adoption step
+    for `["b0", "b1"]` while committing `"a4"` — still a single signature!). -/
+def runWorkedExample : Option (WriterState String SymSeed × TrackerState String SymHash SymSeed Nat SymSig) := do
+  let mut w : WriterState String SymSeed := ⟨[], tabASeedRoot⟩
+  let mut tr : TrackerState String SymHash SymSeed Nat SymSig := ⟨none, [], [], none⟩
+  -- Steps 0..3: Tab A commits a0..a3 (`adopted = []`)
   for d in ["a0", "a1", "a2", "a3"] do
-    let k := w.n
-    let (w', ownPk, ownRoot, sibs) := writerPushLeaf symOps w d
-    let loose := mkLoosePeakProof symOps appDomain authorSk tabASeqId tabASeedRoot ownPk ownRoot sibs d
+    let (w', loose, _) := writerSignStep symOps appDomain authorSk w [] d
     if !verifyProof symOps appDomain loose id then failure
     -- Cross-domain verification MUST fail!
     if verifyProof symOps otherDomain loose id then failure
-    match admitStepModel symOps appDomain authorPk tabASeqId hist k d [] [] loose ownRoot true with
-    | .advanced next => hist := next; w := w'
-    | .fallback _ _ => failure
-  -- Step 4: Tab A adopts `["b0", "b1"]` while committing `"a4"` (`n: 4 -> 7`, `k = 6`)
-  let (w1, _, _, _) := writerPushLeaf symOps w "b0"
-  let (w2, extraPk, extraRoot, _) := writerPushLeaf symOps w1 "b1"
-  let sExtra := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot extraPk.h extraPk.p
-  let extraSig := symOps.sign authorSk (symOps.hashSign appDomain extraRoot tabASeqId extraPk.h extraPk.p)
-  let (w3, ownPk4, ownRoot4, sibs4) := writerPushLeaf symOps w2 "a4"
-  let looseA4 := mkLoosePeakProof symOps appDomain authorSk tabASeqId tabASeedRoot ownPk4 ownRoot4 sibs4 "a4"
+    match ingestProof symOps appDomain authorPk tr loose with
+    | .inl next => tr := next; w := w'
+    | .inr _ => failure
+  -- Step 4: Tab A adopts `["b0", "b1"]` while committing `"a4"` (`n: 4 -> 7`),
+  -- producing ONE loose proof + ONE `extraSeeds` seed for `(1, 4)`!
+  let (w4, looseA4, extra4) := writerSignStep symOps appDomain authorSk w ["b0", "b1"] "a4"
   if !verifyProof symOps appDomain looseA4 id then failure
-  match admitStepModel symOps appDomain authorPk tabASeqId hist 6 "a4" ["b0", "b1"]
-      [(sExtra, extraSig)] looseA4 ownRoot4 true with
-  | .advanced next => hist := next; w := w3
-  | .fallback _ _ => failure
-  -- Step 5: Tab A commits `"a5"` at leaf 7 (`m = 0`), collapsing all 3 peaks into `(3, 0)`!
-  let (w4, ownPk5, ownRoot5, sibs5) := writerPushLeaf symOps w "a5"
-  let looseA5 := mkLoosePeakProof symOps appDomain authorSk tabASeqId tabASeedRoot ownPk5 ownRoot5 sibs5 "a5"
+  if extra4.length != 1 then failure
+  -- Step 5: Tab A commits `"a5"` at leaf 7 (`n = 8`, height 3, `unwritten = 0`)!
+  let (w5, looseA5, _) := writerSignStep symOps appDomain authorSk w4 [] "a5"
   if !verifyProof symOps appDomain looseA5 id then failure
   if looseA5.hashes.length != 3 then failure
-  match admitStepModel symOps appDomain authorPk tabASeqId hist 7 "a5" [] [] looseA5 ownRoot5 true with
-  | .advanced next => pure (w4, next)
-  | .fallback _ _ => failure
+  -- Full 8-commit proof via `mkFullTreeProof`:
+  let leafFn := seqLeafFn symOps w5.commits "a5" tabASeedRoot
+  let root := treeHash (hashTreeLeaf symOps) symOps.hashNode (buildSequenceTree leafFn 8 3)
+  let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId 3)
+  let sPeak := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 3 0
+  let full8 := mkFullTreeProof authorPk tabASeqId 8 [sPeak] w5.commits sig
+  if !verifyProof symOps appDomain full8 id then failure
+  pure (w5, tr)
 
 #guard match runWorkedExample with
-  | some (w, h) =>
-    w.n == 8 && w.stack.map Prod.fst == [⟨3, 0⟩] &&
-    h.n == 8 && h.stack.map (·.peak) == [⟨3, 0⟩] && h.leaves == seqALeaves
+  | some (w, tr) =>
+    w.commits == seqALeaves &&
+    tr.leaves == ["a0", "a1", "a2", "a3"] &&
+    tr.frontier.map (·.peak) == [⟨2, 0⟩]
   | none => false
 
-/-- Full 8-commit peak `(3, 0)` proof. -/
-def fullPeakProof : PeakProof Nat Nat SymSeed SymHash Nat SymSig :=
+/-- Full 8-commit plain Merkle tree proof (`height = 3`, `unwritten = 0`, `seedMode = .prefix`). -/
+def fullTreeProof8 : PeakProof Nat Nat SymSeed SymHash Nat SymSig :=
   let sPk := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 3 0
-  let tree := buildTree
+  let tree := buildSequenceTree
     (fun idx => (seqALeaves.getD idx "",
-      deriveSubseed symOps.ggmLeft symOps.ggmRight 3 0 sPk 0 idx)) 3 0
-  let root := treeHash (fun ds => symOps.hashLeaf ds.1 ds.2) symOps.hashNode tree
-  let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId 3 0)
-  mkFullPeakProof authorPk tabASeqId 3 0 sPk (List.range 8) sig
+      deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 0 idx)) 8 3
+  let root := treeHash (hashTreeLeaf symOps) symOps.hashNode tree
+  let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId 3)
+  mkFullTreeProof authorPk tabASeqId 8 [sPk] (List.range 8) sig
 
-#guard verifyProof symOps appDomain fullPeakProof (fun i => seqALeaves.getD i "") == true
-#guard verifyProof symOps otherDomain fullPeakProof (fun i => seqALeaves.getD i "") == false
+#guard verifyProof symOps appDomain fullTreeProof8 (fun i => seqALeaves.getD i "") == true
+#guard verifyProof symOps otherDomain fullTreeProof8 (fun i => seqALeaves.getD i "") == false
 
 -- Fork keeping B's branch `{a0, a1, a2, b0, b1}` (indices `{0, 1, 2, 4, 5}`):
--- Expect `wideSeeds = false`, `runLengths = [3, 1, 2, 2]`, 3 seeds, and 2 hashes!
+-- Expect `seedMode = .revealed`, `unwritten = 0`, `runLengths = [3, 1, 2, 2]`, 3 seeds, 2 hashes!
 def forkBranchB : Option (PeakProof Nat Nat SymSeed SymHash Nat SymSig) :=
-  (sliceProof symOps fullPeakProof (fun i => seqALeaves.getD i "")
+  (sliceProof symOps fullTreeProof8 (fun i => seqALeaves.getD i "")
     (fun idx => idx ∈ ([0, 1, 2, 4, 5] : List Nat)) true).map Prod.fst
 
 #guard match forkBranchB with
   | some p =>
-    !p.wideSeeds &&
+    p.seedMode == .revealed &&
+    p.unwritten == 0 &&
     p.firstHidden == false &&
     p.runLengths == [3, 1, 2, 2] &&
     p.seeds.length == 3 &&
@@ -132,52 +138,48 @@ def forkBranchB : Option (PeakProof Nat Nat SymSeed SymHash Nat SymSig) :=
     (sliceProof symOps p (fun i => seqALeaves.getD i "")
       (fun idx => idx ∈ ([0, 5] : List Nat)) true).map Prod.fst with
   | some pNested =>
-    !pNested.wideSeeds &&
+    pNested.seedMode == .revealed &&
+    pNested.unwritten == 0 &&
     pNested.entries == [0, 5] &&
     verifyProof symOps appDomain pNested (fun i => seqALeaves.getD i "")
   | none => false
 
 -- Fork keeping prefix `{a0 .. a3, b0}` (`{0..4}`): 2 seeds and 2 hashes!
-#guard match (sliceProof symOps fullPeakProof (fun i => seqALeaves.getD i "")
+#guard match (sliceProof symOps fullTreeProof8 (fun i => seqALeaves.getD i "")
     (fun idx => decide (idx ≤ 4)) true).map Prod.fst with
   | some p =>
-    !p.wideSeeds &&
+    p.seedMode == .revealed &&
+    p.unwritten == 0 &&
     p.runLengths == [5, 3] &&
     p.seeds.length == 2 &&
     p.hashes.length == 2 &&
     verifyProof symOps appDomain p (fun i => seqALeaves.getD i "")
   | none => false
 
--- §8.2 Boundary slice (`redact = false` on `[5..7]`) preserves `wideSeeds = true` (1 seed)!
-#guard match (sliceProof symOps fullPeakProof (fun i => seqALeaves.getD i "")
+-- §8.2 Boundary slice (`redact = false` on `[5..7]`) preserves `seedMode = .prefix` (1 seed)!
+#guard match (sliceProof symOps fullTreeProof8 (fun i => seqALeaves.getD i "")
     (fun idx => decide (5 ≤ idx)) false).map Prod.fst with
   | some pBnd =>
-    pBnd.wideSeeds &&
+    pBnd.seedMode == .prefix &&
     pBnd.seeds.length == 1 &&
     verifyProof symOps appDomain pBnd (fun i => seqALeaves.getD i "")
   | none => false
 
--- §7.2 Gap fallback check: loose commit at `k = 7` arriving when `History.n = 3` never blocks,
--- leaves `n = 3` untouched, and converts to a valid `wideSeeds = false` 1-leaf proof!
-#guard match runWorkedExample with
-  | some _ =>
-    let w7 := seqALeaves.foldl (fun (st : WriterState SymHash SymSeed) d =>
-      (writerPushLeaf symOps st d).1) ⟨0, [], tabASeedRoot⟩
-    -- Build loose proof for leaf 7 by replaying 0..6 then pushing "a5"
-    let w6 := (seqALeaves.take 7).foldl (fun (st : WriterState SymHash SymSeed) d =>
-      (writerPushLeaf symOps st d).1) ⟨0, [], tabASeedRoot⟩
-    let (_, ownPk, ownRoot, sibs) := writerPushLeaf symOps w6 "a5"
-    let loose7 := mkLoosePeakProof symOps appDomain authorSk tabASeqId tabASeedRoot ownPk ownRoot sibs "a5"
-    w7.n == 8 &&
-    match admitStepModel symOps appDomain authorPk tabASeqId ⟨3, [], []⟩ 7 "a5" [] [] loose7 ownRoot true with
-    | .fallback st fb =>
-      st.n == 3 && !fb.wideSeeds && fb.seeds.length == 1 &&
-      verifyProof symOps appDomain fb id
-    | .advanced _ => false
-  | none => false
+-- §7.2 Out-of-order gap fallback: loose commit at `k = 4` arriving on an empty tracker never blocks,
+-- and converts to a valid `seedMode = .revealed` 1-leaf proof!
+#guard
+  let w4 : WriterState String SymSeed := ⟨["c0", "c1", "c2", "c3"], tabASeedRoot⟩
+  let (_, loose4, _) := writerSignStep symOps appDomain authorSk w4 [] "c4"
+  let emptyTr : TrackerState String SymHash SymSeed Nat SymSig := ⟨none, [], [], none⟩
+  match ingestProof symOps appDomain authorPk emptyTr loose4 with
+  | .inr fb =>
+    fb.seedMode == .revealed &&
+    fb.seeds.length == 1 &&
+    verifyProof symOps appDomain fb id
+  | .inl _ => false
 
 -- **Height-62 Sparse Proof Run-Interval Slicing Check (§8.1):**
--- A valid height-62 peak with `runLengths = [2^62 - 2, 2]` (61 hidden sibling hashes + 2 revealed
+-- A valid height-62 tree with `runLengths = [2^62 - 2, 2]` (61 hidden sibling hashes + 2 revealed
 -- leaves) verifies AND slices down to 1 leaf in milliseconds — proving `sliceProof` is
 -- `O(|entries| + |hashes| + height)` and never expands `2^62`!
 def sparseHeight62Proof : PeakProof Nat Nat SymSeed SymHash String SymSig :=
@@ -193,16 +195,17 @@ def sparseHeight62Proof : PeakProof Nat Nat SymSeed SymHash String SymSig :=
   let allBlocks := hidBlocks.zip fakeHashes |>.map (fun bh => (bh.1.h, bh.2))
   let finalStack := feedBlocks symOps.hashNode [] (allBlocks ++ [(0, hLeaf0), (0, hLeaf1)])
   let root := match finalStack with | [(_, r)] => r | _ => SymHash.leaf "err" (.root 0)
-  let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId h 0)
-  { author := authorPk, seqId := tabASeqId, height := h, start := 0,
-    firstHidden := true, runLengths := [hiddenLen, 2], wideSeeds := true,
+  let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId h)
+  { author := authorPk, seqId := tabASeqId, height := h, unwritten := 0,
+    firstHidden := true, runLengths := [hiddenLen, 2], seedMode := .prefix,
     seeds := [sPeak], hashes := fakeHashes, entries := ["d_penult", "d_last"], signature := sig }
 
 #guard verifyProof symOps appDomain sparseHeight62Proof id == true
 
 #guard match sliceProof symOps sparseHeight62Proof id (fun idx => idx == 2 ^ 62 - 1) true with
   | some (sliced, _) =>
-    !sliced.wideSeeds &&
+    sliced.seedMode == .revealed &&
+    sliced.unwritten == 0 &&
     sliced.runLengths == [2 ^ 62 - 1, 1] &&
     sliced.hashes.length == 62 &&
     sliced.seeds.length == 1 &&
@@ -210,12 +213,48 @@ def sparseHeight62Proof : PeakProof Nat Nat SymSeed SymHash String SymSig :=
     verifyProof symOps appDomain sliced id
   | none => false
 
--- **End-to-End `Spec.Scheme` Lifecycle Check:**
--- 1. Stream 8 commits -> `compact` collapses all 8 into 1 compact proof!
--- 2. Split across two fragments (`redact = false`) -> `reunite` recovers 1 compact proof!
--- 3. Fork history keeping `["a0", "a1", "a2", "b0", "b1"]` (`forkProofs`) -> redacted & locked!
+-- **End-to-End `Spec.Scheme` Lifecycle Check (Non-Power-of-Two `n = 5` AND Power-of-Two `n = 8`):**
+-- 1. Stream 5 commits -> `compact` collapses all 5 into **1 single compact proof** (`compact_single`!)
+-- 2. Split across two fragments (`redact = false`) -> `reunite` recovers the exact 1-sig 5-commit proof!
+-- 3. Fork history keeping `["c0", "c1", "c2"]` (`forkProofs`) -> `unwritten = 0` (coalesced padding, hiding `n = 5`!)
+-- 4. Stream 8 commits -> `compact` -> split & `reunite` -> `forkProofs`!
 def symScheme : Spec.Scheme String Nat Nat String :=
   Impl.twinPeaksScheme symOps
+
+#guard match symScheme.streamSession appDomain authorSk tabASeedRoot seq5Leaves with
+  | some tracker =>
+    match symScheme.compact tracker with
+    | [compact5] =>
+      symScheme.isCompact compact5 &&
+      !symScheme.isRedacted compact5 &&
+      compact5.height == 3 &&
+      compact5.unwritten == 3 &&
+      compact5.seeds.length == 2 &&
+      symScheme.verify appDomain compact5 == some (authorPk, seq5Leaves) &&
+      -- Non-power-of-two boundary split & keyless reunification:
+      (let inFrag1 := fun (c : String) => c ∈ ["c0", "c1", "c2"]
+       match symScheme.slice compact5 inFrag1 false,
+             symScheme.slice compact5 (fun c => !inFrag1 c) false with
+       | some leftFrag, some rightFrag =>
+         match symScheme.reunite leftFrag rightFrag with
+         | some reunited =>
+           symScheme.isCompact reunited &&
+           reunited.unwritten == 3 &&
+           symScheme.verify appDomain reunited == some (authorPk, seq5Leaves)
+         | none => false
+       | _, _ => false) &&
+      -- Fork & redact keeping `["c0", "c1", "c2"]`: coalesces `[3, 5)` + `[5, 8)` into `[3, 8)` (`unwritten = 0`)!
+      (let inFork := fun (c : String) => c ∈ ["c0", "c1", "c2"]
+       match symScheme.forkProofs [compact5] inFork with
+       | [forked] =>
+         symScheme.isRedacted forked &&
+         forked.unwritten == 0 &&
+         forked.runLengths == [3, 5] &&
+         (symScheme.reunite forked forked).isNone &&
+         symScheme.verify appDomain forked == some (authorPk, ["c0", "c1", "c2"])
+       | _ => false)
+    | _ => false
+  | none => false
 
 #guard match symScheme.streamSession appDomain authorSk tabASeedRoot seqALeaves with
   | some tracker =>

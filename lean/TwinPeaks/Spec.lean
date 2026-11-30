@@ -235,14 +235,14 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
         commits.Sublist batch.commits
 
   /-- **2. Incremental Signing:**
-      A fresh writer starts empty, and signing a commit `c` (up to `2^64 - 1`
+      A fresh writer starts empty, and signing a commit `c` (up to `2^63`
       commits per 64-bit session) appends `c` and emits a proof for `[c]`. -/
   newWriter_empty :
     ∀ seed, S.writerCommits (S.newWriter seed) = []
 
   sign_complete :
     ∀ domain sk writer c,
-      (S.writerCommits writer).length + 1 < 2 ^ 64 →
+      (S.writerCommits writer).length + 1 ≤ 2 ^ 63 →
       let (writer', proof) := S.sign domain sk writer c
       S.writerCommits writer' = S.writerCommits writer ++ [c] ∧
       S.Authenticates domain proof (S.authorOfKey sk) [c]
@@ -259,7 +259,7 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
 
   in_order_compacts :
     ∀ domain sk seed commits,
-      commits.length < 2 ^ 64 →
+      commits.length ≤ 2 ^ 63 →
       ∃ tracker,
         S.streamSession domain sk seed commits = some tracker ∧
         S.trackedCommits tracker = commits
@@ -274,18 +274,17 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
           S.isRedacted fallback = true ∧
           S.Authenticates domain fallback author [c]
 
-  /-- **4. Keyless Logarithmic Compaction:**
-      At any point, `compact tracker` replaces `N` tracked commits with at most
-      `log₂(N) + 1` constant-overhead (`isCompact`) proofs — and just **1** proof
-      whenever `N = 2^h` — authenticating the exact tracked commits in order. -/
-  compact_logarithmic :
+  /-- **4. Keyless Single-Proof Compaction:**
+      At any point, `compact tracker` replaces `N` tracked commits with a **single**
+      constant-hash (`isCompact`) proof whenever `commits` is non-empty (and `[]`
+      when empty), authenticating the exact tracked commits in order. -/
+  compact_single :
     ∀ {domain author} (tracker : S.Tracker domain author),
       let commits := S.trackedCommits tracker
       let proofs  := S.compact tracker
       S.AuthenticatesAll domain author proofs commits ∧
       (∀ p ∈ proofs, S.isCompact p = true ∧ S.isRedacted p = false) ∧
-      (commits ≠ [] → proofs.length ≤ Nat.log2 commits.length + 1) ∧
-      (∀ h, commits.length = 2 ^ h → proofs.length = 1)
+      (commits ≠ [] → proofs.length = 1)
 
   /-- **5. Keyless Slicing:**
       Without any private key, slicing a valid proof by `keep` returns `none`
