@@ -1,4 +1,77 @@
-//! Stateless single-pass §5 verification (`verify_proof`) and budgeted `ProofVerifier`.
+//! Stateless single-pass proof verification (`verify_proof` and budgeted `ProofVerifier`).
+//!
+//! A single left-to-right verification pass authenticates every [`PeakProof`] variant—canonical
+//! loose commits (`SeedMode::LooseStep`), full-prefix proofs (`SeedMode::Prefix`), boundary slices,
+//! and redacted fork proofs (`SeedMode::Revealed`)—using **zero heap allocations** and `< 4 KiB` of
+//! stack space (`MerkleStack` + `BlockSaltCursor` + optional `SpineCache`):
+//!
+//! 1. Validate the author public key, tree bounds (`height < 64`, `unwritten < 2^height`),
+//!    non-empty run partition summing to `n = 2^height - unwritten`, and seed count for
+//!    `proof.seed_mode`.
+//! 2. Walk `run_lengths` left-to-right across `[0, n)`:
+//!    - Hidden runs consume one pre-hashed subtree [`NodeHash`] per block in `cover(pos, c)` from
+//!      `proof.hashes`.
+//!    - Revealed runs derive or read each cover block's [`Seed`], stream leaf salts via
+//!      [`BlockSaltCursor`], resolve leaf digests via [`DigestResolver`], and push
+//!      `hash_leaf(digest, salt)` into [`MerkleStack`].
+//! 3. Fold trailing unwritten padding `[n, 2^height)` using domain-separated `UNWRITTEN[h]` subtree
+//!    hashes (`<= height - 1` compressions).
+//! 4. Extract the single root at `proof.height` and enforce strict Ed25519 verification over
+//!    `hash_sign(domain, root, seq_id, height)`.
+//!
+//! Total hashing work is strictly `O(entries.len() + hashes.len() + height)` BLAKE3 compressions
+//! plus one strict Ed25519 signature check—never `O(2^height)` over hidden or unwritten leaves.
+//!
+//! # Choosing an Entry Point
+//!
+//! - [`verify_proof`] — one-shot verification parameterized over [`DigestResolver`] (use
+//!   [`IdentityResolver`] for `PeakProof<Digest>`, or [`SliceResolver`] for `PeakProof<u32>`).
+//! - [`verify_proof_with`] — closure-based convenience wrapper for custom entry types.
+//! - [`ProofVerifier`] — resumable, zero-allocation state machine executing bounded `budget` chunks
+//!   per [`ProofVerifier::step`] call for cooperative schedulers.
+//!
+//! # Examples
+//!
+//! ```
+//! use ed25519_dalek::{Signer, SigningKey};
+//! use twinpeaks::{
+//!     Digest, Domain, IdentityResolver, ProofVerifier, PublicKey, RootSeed, Signature,
+//!     SliceResolver, VerifyProgress, Writer, verify_proof,
+//! };
+//!
+//! let sk = SigningKey::from_bytes(&[3u8; 32]);
+//! let author = PublicKey(sk.verifying_key().to_bytes());
+//! let domain = Domain::from_context(b"verify-demo");
+//! let mut writer = Writer::new(domain, author, RootSeed::from_bytes([9u8; 16]));
+//!
+//! let d0 = Digest([0x11; 32]);
+//! let out = writer
+//!     .step(&[], d0, |msg| Signature(sk.sign(msg).to_bytes()))
+//!     .unwrap();
+//!
+//! // 1. One-shot verification of PeakProof<Digest>:
+//! let verified = verify_proof(&domain, &out.own_proof, &IdentityResolver).unwrap();
+//! assert_eq!(verified.root, out.own_root);
+//!
+//! // 2. Indexed verification of PeakProof<u32> against a shared digest table:
+//! let table = [d0];
+//! let indexed = out.own_proof.clone().map_entries(|_| 0u32);
+//! assert_eq!(
+//!     verify_proof(&domain, &indexed, &SliceResolver::new(&table)).unwrap(),
+//!     verified,
+//! );
+//!
+//! // 3. Cooperative budgeted verification:
+//! let mut verifier = ProofVerifier::new(&out.own_proof, &IdentityResolver).unwrap();
+//! loop {
+//!     if let VerifyProgress::Done(vp) =
+//!         verifier.step(&domain, &out.own_proof, &IdentityResolver, 2).unwrap()
+//!     {
+//!         assert_eq!(vp, verified);
+//!         break;
+//!     }
+//! }
+//! ```
 use crate::block::{CoverIter, Peak, Peaks, peaks, step_block, tree_height};
 #[cfg(verus_keep_ghost)]
 use crate::block::{
@@ -45,15 +118,22 @@ use verus_proofs::{
 
 verus! {
 
-/// Verified trait resolving a `PeakProof`'s `DigestRef` entries to 32-octet `Digest`s.
+/// Resolves [`PeakProof::entries`] elements of type `R` to 32-octet [`Digest`] values during
+/// verification and slicing.
+///
+/// Built-in implementations include [`IdentityResolver`] (for `PeakProof<Digest>`) and
+/// [`SliceResolver`] (for `PeakProof<u32>` indexing an external digest table). Callers outside
+/// Verus can also pass closures directly via [`verify_proof_with`] or
+/// [`slice_proof_with`](crate::slice_proof_with).
 pub trait DigestResolver<R> {
     spec fn spec_resolve(&self, r: R) -> Digest;
 
+    /// Map an entry reference `r` to its 32-octet payload [`Digest`].
     fn resolve(&self, r: &R) -> (out: Digest)
         ensures out == self.spec_resolve(*r);
 }
 
-/// Identity resolver for standalone `PeakProof<Digest>`.
+/// Pass-through [`DigestResolver`] for standalone `PeakProof<Digest>` proofs.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct IdentityResolver;
@@ -68,19 +148,27 @@ impl DigestResolver<Digest> for IdentityResolver {
     }
 }
 
+/// All-zero 32-octet fallback constant returned by [`SliceResolver`] for out-of-bounds indices.
 pub const ZERO_32: [u8; 32] = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 ];
 
-/// Indexed slice resolver for `PeakProof<u32>` (used by Stockfoil headers).
+/// Table-backed [`DigestResolver`] mapping `u32` indices into a borrowed `&[Digest]` slice.
+///
+/// Used when embedding `PeakProof<u32>` inside container headers that store each unique [`Digest`]
+/// once in a shared table. Out-of-bounds indices resolve deterministically to `Digest(ZERO_32)`
+/// (rather than panicking) and are subsequently rejected by Ed25519 root signature verification
+/// unless `Digest(ZERO_32)` was the actual signed digest.
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct SliceResolver<'a> {
+    /// Shared lookup table indexed by `PeakProof<u32>` entry values.
     pub digests: &'a [Digest],
 }
 
 impl<'a> SliceResolver<'a> {
+    /// Wrap `digests` as a `u32`-indexed [`DigestResolver`].
     pub fn new(digests: &'a [Digest]) -> (out: Self)
         ensures out.digests@ == digests@,
     {
@@ -855,10 +943,27 @@ pub(crate) fn fold_unwritten_tail(
     Ok(())
 }
 
-/// Exact single-pass stateless §5 verification of a `PeakProof` under `domain` (§5).
+/// Statelessly verify `proof` in a single left-to-right pass under `domain`.
 ///
-/// Uses fixed stack working memory (`< 4 KiB`, zero heap allocation) and performs strictly
-/// `O(entries.len() + hashes.len() + height)` BLAKE3 compressions + 1 strict Ed25519 verification.
+/// Allocates zero heap memory (`< 4 KiB` stack) and executes
+/// `O(proof.entries.len() + proof.hashes.len() + proof.height)` keyed-BLAKE3 compressions plus one
+/// strict Ed25519 signature check.
+///
+/// # Errors
+///
+/// - [`Error::InvalidPublicKey`] if `proof.author` is not a valid canonical Ed25519 public key.
+/// - [`Error::InvalidPeak`] if `proof.height >= 64`, `proof.unwritten >= 2^proof.height`, or a
+///   `SeedMode::LooseStep` proof has non-minimal `height != ceil_log2(n)`.
+/// - [`Error::InvalidRuns`] if `proof.run_lengths` is empty, contains `0`, overflows `u64`, or
+///   does not sum to `n = 2^proof.height - proof.unwritten`.
+/// - [`Error::InvalidEntries`] if the proof reveals zero leaves or `proof.entries.len()` does not
+///   match the sum of revealed run lengths.
+/// - [`Error::InvalidSeeds`] if `proof.seeds.len()` disagrees with `proof.seed_mode` (`1` for
+///   `LooseStep`, `popcount(n)` for `Prefix`, or the revealed dyadic block count for `Revealed`),
+///   or if a `LooseStep` proof reveals leaves outside `step_block(n)`.
+/// - [`Error::InvalidHashes`] if `proof.hashes.len()` does not equal the total number of dyadic
+///   cover blocks across hidden runs.
+/// - [`Error::InvalidSignature`] if strict Ed25519 verification fails under `domain`.
 #[verifier::spinoff_prover]
 #[verifier::rlimit(50)]
 pub fn verify_proof<R, Res: DigestResolver<R>>(
@@ -1094,18 +1199,21 @@ pub fn verify_proof<R, Res: DigestResolver<R>>(
 
 } // verus!
 
-/// Progress state of a budgeted incremental [`ProofVerifier`] step.
+/// Progress returned by [`ProofVerifier::step`].
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VerifyProgress {
-    /// Work quantum exhausted; call [`ProofVerifier::step`] again.
+    /// Work budget for this step was exhausted; call [`ProofVerifier::step`] again with the same
+    /// `domain`, `proof`, and `resolver`.
     Continue,
-    /// Stateless §5 verification succeeded.
+    /// Proof passed full structural and cryptographic verification.
     Done(VerifiedPeak),
 }
 
-/// Budgeted single-pass §5 verifier for caller work-quantum schedulers (such as Stockfoil's
-/// `Admission::next`). Zero heap allocation.
+/// Resumable, zero-heap-allocation state machine for budgeted proof verification.
+///
+/// Produces the exact same result and errors as [`verify_proof`], while letting cooperative
+/// schedulers bound the number of Merkle leaf/hidden-block steps performed per slice of CPU time.
 #[cfg(not(verus_keep_ghost))]
 pub struct ProofVerifier {
     key: EdKey,
@@ -1126,7 +1234,13 @@ pub struct ProofVerifier {
 
 #[cfg(not(verus_keep_ghost))]
 impl ProofVerifier {
-    /// Initialize a budgeted verifier after checking §5 Steps 1–4.
+    /// Validate header invariants (`PublicKey`, tree bounds, run partition, and `SeedMode` count)
+    /// and construct a resumable verifier for `proof`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same header validation errors as [`verify_proof`] (`InvalidPublicKey`,
+    /// `InvalidPeak`, `InvalidRuns`, `InvalidEntries`, `InvalidSeeds`).
     pub fn new<R, Res: DigestResolver<R>>(
         proof: &PeakProof<R>,
         resolver: &Res,
@@ -1151,7 +1265,16 @@ impl ProofVerifier {
         })
     }
 
-    /// Advance verification by up to `budget` hashing units (`budget >= 1`).
+    /// Advance verification by up to `budget` revealed-leaf or hidden-block pushes (`budget == 0`
+    /// is treated as `1` so every call makes forward progress).
+    ///
+    /// Callers must pass the same `proof` and equivalent `resolver` that were supplied to
+    /// [`ProofVerifier::new`]. Once all runs and unwritten padding have been folded, performs the
+    /// final strict Ed25519 signature check and returns [`VerifyProgress::Done`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same structural or signature [`Error`] variants as [`verify_proof`].
     pub fn step<R, Res: DigestResolver<R>>(
         &mut self,
         domain: &Domain,
@@ -1246,7 +1369,11 @@ impl ProofVerifier {
     }
 }
 
-/// Convenience helper verifying a `PeakProof<R>` with any closure `Fn(&R) -> Digest`.
+/// Convenience wrapper around [`verify_proof`] accepting any closure `Fn(&R) -> Digest`.
+///
+/// # Errors
+///
+/// Returns the same [`Error`] variants as [`verify_proof`].
 #[cfg(not(verus_keep_ghost))]
 pub fn verify_proof_with<R, F: Fn(&R) -> Digest>(
     domain: &Domain,

@@ -1,4 +1,64 @@
-//! Ephemeral in-memory Twin Peaks `Writer` with keyless two-phase single-signature signing (§6).
+//! Ephemeral single-process [`Writer`] state and keyless two-phase signing.
+//!
+//! Each process signing for an author (such as a browser tab, CLI invocation, or worker) creates an
+//! independent [`Writer`] backed by a fresh random [`RootSeed`]. On each step, the writer appends zero
+//! or more adopted same-author [`Digest`] leaves followed by its own new [`Digest`] leaf, computes
+//! the updated sequence Merkle root `R_{next_n}`, and signs **one** 32-octet root message—even when
+//! adopting arbitrarily many digests in the same step.
+//!
+//! Signing is split into two phases so `twinpeaks` never needs to hold or manage the caller's
+//! Ed25519 secret key:
+//!
+//! 1. [`Writer::prepare_step`] (keyless, `&self`) computes the candidate frontier and 32-octet
+//!    signing message inside a [`PreparedStep`] without mutating the writer.
+//! 2. The caller signs [`PreparedStep::message`] using any synchronous, async, hardware, or remote
+//!    Ed25519 signer.
+//! 3. [`Writer::complete_step`] (`&mut self`) verifies the returned [`Signature`] strictly against
+//!    `self.author()`, commits the new frontier atomically, and emits a [`StepOutput`] containing a
+//!    canonical [`SeedMode::LooseStep`] proof (plus an optional [`AdoptionRecord`]).
+//!
+//! Synchronous callers with an in-memory signing callback can call [`Writer::step`] to run both
+//! phases in one call.
+//!
+//! # Security
+//!
+//! **Never persist, clone, or share a [`Writer`] or its [`RootSeed`].** If a process restarts,
+//! crashes, or forks, construct a brand-new `Writer` with a fresh random `RootSeed`. Reusing a
+//! `RootSeed` across divergent histories signs two distinct digests at the same leaf index,
+//! breaking salt hiding and sequence integrity.
+//!
+//! # Examples
+//!
+//! ```
+//! use ed25519_dalek::{Signer, SigningKey};
+//! use twinpeaks::{
+//!     Digest, Domain, IdentityResolver, PublicKey, RootSeed, Signature, Writer, verify_proof,
+//! };
+//!
+//! let sk = SigningKey::from_bytes(&[7u8; 32]);
+//! let author = PublicKey(sk.verifying_key().to_bytes());
+//! let domain = Domain::from_context(b"example-v1");
+//! let mut writer = Writer::new(domain, author, RootSeed::from_bytes([1u8; 16]));
+//!
+//! // Two-phase keyless signing (suitable for async or hardware signers):
+//! let d0 = Digest([0xAA; 32]);
+//! let prepared = writer.prepare_step(&[], d0).unwrap();
+//! let sig = Signature(sk.sign(prepared.message()).to_bytes());
+//! let step0 = writer.complete_step(prepared, sig).unwrap();
+//! assert_eq!(
+//!     verify_proof(&domain, &step0.own_proof, &IdentityResolver).unwrap().root,
+//!     step0.own_root,
+//! );
+//!
+//! // Adopting a concurrent commit from another writer in a single-signature step:
+//! let concurrent = Digest([0xBB; 32]);
+//! let d1 = Digest([0xCC; 32]);
+//! let step1 = writer
+//!     .step(&[concurrent], d1, |msg| Signature(sk.sign(msg).to_bytes()))
+//!     .unwrap();
+//! assert!(step1.adoption.is_some());
+//! assert_eq!(writer.len(), 3);
+//! ```
 use crate::block::{MAX_LEAVES, Peak, tree_height};
 #[cfg(verus_keep_ghost)]
 use crate::block::{peak_end_excl, peak_valid, pow2, pow2_64_eq, pow2_pos, pow2_u64_shift};
@@ -17,7 +77,11 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Keyless prepared step awaiting a single Ed25519 signature over `message` (§6.2).
+/// Keyless candidate step produced by [`Writer::prepare_step`], awaiting one Ed25519 signature.
+///
+/// Inspect [`PreparedStep::message`] to obtain the 32-octet root digest to sign, then pass this
+/// value and the resulting [`Signature`] to [`Writer::complete_step`]. Dropping a `PreparedStep`
+/// leaves the [`Writer`] at its prior state.
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct PreparedStep {
     expected_n: u64,
@@ -59,42 +123,48 @@ impl PreparedStep {
         self.next_n
     }
 
-    /// The single 32-octet root signing message `M(D, seq_id, height)` to sign with Ed25519.
+    /// Return the 32-octet domain-separated root message (`hash_sign(domain, root, seq_id, height)`)
+    /// to sign with the author's Ed25519 signing key.
     pub fn message(&self) -> (out: &[u8; 32])
         ensures *out == self.message_spec(),
     {
         &self.message
     }
 
-    /// Tree height `H = ceil_log2(next_n)` of the prepared step.
+    /// Return the binary Merkle tree height `H = ceil_log2(next_n)` after this step.
     pub fn height(&self) -> (out: u8) {
         self.height
     }
 
-    /// Merkle root `R_{next_n}` of the prepared step.
+    /// Return the candidate sequence Merkle root `R_{next_n}` authenticated by [`PreparedStep::message`].
     pub fn root(&self) -> (out: NodeHash) {
         self.root
     }
 }
 
-/// Output emitted by [`Writer::complete_step`] / [`Writer::step`] (§6.2).
+/// Output emitted by [`Writer::complete_step`] and [`Writer::step`].
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct StepOutput {
-    /// Canonical loose-form `PeakProof` for the writer's own digest at leaf `k`.
+    /// Canonical single-entry [`SeedMode::LooseStep`] proof for the writer's own digest at leaf
+    /// `k = next_n - 1`, carrying `popcount(k)` left-sibling hashes and 1 step seed.
     pub own_proof: PeakProof<Digest>,
-    /// Merkle root `R_{k+1}` of the sequence tree after this step.
+    /// Sequence Merkle root `R_{k + 1}` after appending `adopted` and `own`.
     pub own_root: NodeHash,
-    /// Extra 16-octet GGM seeds for newly completed frontier blocks other than the own block
-    /// (empty when `m == 0`).
+    /// Extra 16-octet GGM seeds for newly completed frontier blocks in `peaks(k + 1)` prior to
+    /// `step_block(k + 1)` (empty when `adopted` is empty).
     pub extra_seeds: Vec<Seed>,
-    /// Optional `AdoptionRecord` using direct `AdoptedRun::Digests` (present iff `m >= 1`).
+    /// Optional [`AdoptionRecord`] bundling `adopted` and `extra_seeds` (`Some` iff
+    /// `!adopted.is_empty()`).
     pub adoption: Option<AdoptionRecord>,
 }
 
-/// Ephemeral in-memory writer state for one author sequence (§6.1).
+/// Ephemeral in-memory signing state for one writer sequence.
 ///
-/// Holds `<= 64` active frontier roots (`cover(0, n)`) and a non-Copy, zeroized-on-drop
-/// `RootSeed`. NEVER persist or share a `Writer` across processes (§6.4).
+/// Stores at most 64 active frontier subtree roots (`peaks(n)`) alongside the sequence's secret
+/// [`RootSeed`]. Intentionally omits `Clone` and serialization traits: never persist or share a
+/// `Writer` across processes. When loose proof size (`popcount(k)` hashes) exceeds an embedding's
+/// threshold or [`Writer::prepare_step`] reaches [`MAX_LEAVES`], rotate to a fresh `Writer` with a
+/// new random `RootSeed`.
 pub struct Writer {
     domain: Domain,
     author: PublicKey,
@@ -214,7 +284,8 @@ impl Writer {
         &&& forall|i: int| 0 <= i < self.len ==> peak_valid(self.peaks[i])
     }
 
-    /// Create a fresh writer sequence from an ephemeral `RootSeed` (§3.1, §6.1).
+    /// Create a fresh empty writer sequence (`len() == 0`) bound to `domain` and `author` from an
+    /// ephemeral [`RootSeed`].
     pub fn new(domain: Domain, author: PublicKey, root_seed: RootSeed) -> (out: Self)
         ensures
             out.inv(),
@@ -250,42 +321,46 @@ impl Writer {
         self.seq_id
     }
 
+    /// Application [`Domain`] bound to every root signature in this sequence.
     pub fn domain(&self) -> (out: Domain)
         ensures out == self.domain_spec(),
     {
         self.domain
     }
 
+    /// Author's Ed25519 [`PublicKey`] verified on each completed step.
     pub fn author(&self) -> (out: PublicKey)
         ensures out == self.author_spec(),
     {
         self.author
     }
 
+    /// Public 16-octet [`SequenceId`] derived from this writer's secret [`RootSeed`].
     pub fn sequence_id(&self) -> (out: SequenceId)
         ensures out == self.seq_id_spec(),
     {
         self.seq_id
     }
 
-    /// Number of leaves appended to this sequence so far.
+    /// Total number of leaves (adopted + own) committed to this sequence so far.
     pub fn len(&self) -> (out: u64)
         ensures out == self.len_spec(),
     {
         self.n
     }
 
+    /// Return `true` iff zero leaves have been committed to this sequence.
     pub fn is_empty(&self) -> (out: bool)
         ensures out == (self.len_spec() == 0),
     {
         self.n == 0
     }
 
-    /// Keyless Phase 1 of §6.2: compute the new tree root and single 32-octet signing message
-    /// for appending `adopted` followed by `own` without mutating `self`.
+    /// Phase 1 (keyless): compute the candidate frontier, tree root, and single 32-octet signing
+    /// message for appending `adopted` followed by `own` without mutating `self`.
     ///
-    /// Returns `None` if `self.len() + adopted.len() + 1 > MAX_LEAVES` (start a new sequence
-    /// per §6.3).
+    /// Returns `None` if `self.len() + adopted.len() + 1 > MAX_LEAVES` (`2^63`), in which case the
+    /// caller should rotate to a fresh [`Writer`] with a new random [`RootSeed`].
     #[verifier::spinoff_prover]
     #[allow(clippy::question_mark)]
     pub fn prepare_step(&self, adopted: &[Digest], own: Digest) -> (out: Option<PreparedStep>)
@@ -405,10 +480,19 @@ impl Writer {
         })
     }
 
-    /// Phase 2 of §6.2: verify the single Ed25519 signature against `self.author`, advance `self`,
-    /// and emit the canonical loose `PeakProof` plus optional `AdoptionRecord`.
+    /// Phase 2: strictly verify `signature` over [`PreparedStep::message`] against `self.author()`,
+    /// advance `self`, and emit the canonical loose [`PeakProof`] plus optional [`AdoptionRecord`].
     ///
-    /// On error, `self` is left completely untouched.
+    /// If verification fails or `self` was already advanced since `prepared` was created, `self` is
+    /// left completely unchanged.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidPeak`] if `self.len()` no longer matches the length when `prepared` was
+    ///   built.
+    /// - [`Error::InvalidPublicKey`] if `self.author()` is not a valid canonical Ed25519 point.
+    /// - [`Error::InvalidSignature`] if `signature` fails strict Ed25519 verification over
+    ///   `prepared.message()`.
     #[verifier::spinoff_prover]
     #[allow(clippy::vec_init_then_push)]
     pub fn complete_step(
@@ -503,7 +587,13 @@ impl Writer {
 
 #[cfg(not(verus_keep_ghost))]
 impl Writer {
-    /// Synchronous convenience helper calling `sign(&msg)` ONCE for the step.
+    /// Synchronous convenience helper executing [`Writer::prepare_step`], invoking `sign` **once**
+    /// on the 32-octet root message, and committing via [`Writer::complete_step`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidPeak`] if appending `adopted.len() + 1` leaves would exceed
+    /// [`MAX_LEAVES`], or any error returned by [`Writer::complete_step`].
     pub fn step<F: FnMut(&[u8; 32]) -> Signature>(
         &mut self,
         adopted: &[Digest],

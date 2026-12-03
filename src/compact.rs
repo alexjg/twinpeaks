@@ -1,4 +1,64 @@
-//! Keyless third-party compaction: §8.2 Step 1 boundary-slice reunification and greedy cover selection.
+//! Keyless third-party compaction: peak reunification (`reunite_peak`) and greedy cover selection.
+//!
+//! When an author sequence is split across multiple transport bundles using non-redacting boundary
+//! slices (`redact = false` in [`slice_proof`](crate::slice_proof)), each slice retains
+//! [`SeedMode::Prefix`] (`peaks(n)` seeds) and the original root [`Signature`](crate::Signature).
+//! Once a third party collects all `n = 2^height - unwritten` leaf entries of that tree from
+//! adjacent fragments, [`reunite_peak`] reconstructs the canonical **zero-hash** full-tree proof
+//! (`hashes = []`) without needing the author's private key or [`RootSeed`](crate::RootSeed), and
+//! immediately verifies it via [`verify_proof`].
+//!
+//! When compacting a bundle that may carry overlapping candidate proofs (full trees, slices, or
+//! loose fallbacks), [`select_greedy_cover`] picks a small subset of [`CoverCandidate`] proofs
+//! covering every required target digest while preferring zero-hash full-tree proofs.
+//!
+//! # Examples
+//!
+//! ```
+//! use ed25519_dalek::{Signer, SigningKey};
+//! use twinpeaks::compact::{CoverCandidate, reunite_peak, select_greedy_cover};
+//! use twinpeaks::{
+//!     Digest, Domain, IdentityResolver, PeakProof, PublicKey, RootSeed, SequenceTracker,
+//!     Signature, Writer, slice_proof_with, verify_proof,
+//! };
+//!
+//! let sk = SigningKey::from_bytes(&[31u8; 32]);
+//! let author = PublicKey(sk.verifying_key().to_bytes());
+//! let domain = Domain::from_context(b"compact-demo");
+//! let mut writer = Writer::new(domain, author, RootSeed::from_bytes([8u8; 16]));
+//! let mut tracker = SequenceTracker::new(domain, author, writer.sequence_id());
+//!
+//! let leaves: Vec<Digest> = (0..6u8).map(|i| Digest([i; 32])).collect();
+//! for &d in &leaves {
+//!     let out = writer.step(&[], d, |m| Signature(sk.sign(m).to_bytes())).unwrap();
+//!     let vp = verify_proof(&domain, &out.own_proof, &IdentityResolver).unwrap();
+//!     let _ = tracker.admit_step(d, &[], &out.extra_seeds, &out.own_proof, vp.root, true);
+//! }
+//! let snap = tracker.snapshot().unwrap();
+//! let full = PeakProof::full_peak(
+//!     author, writer.sequence_id(), snap.count, snap.seeds, leaves.clone(), snap.signature,
+//! );
+//!
+//! // Split into two non-redacting boundary fragments [0..3) and [3..6):
+//! let left_frag = slice_proof_with(&full, |d| *d, |i| i < 3, false).unwrap();
+//! let right_frag = slice_proof_with(&full, |d| *d, |i| i >= 3, false).unwrap();
+//! assert!(!left_frag.hashes.is_empty());
+//!
+//! // Reunite back into a single 0-hash proof from either fragment + all 6 entries:
+//! let mut gathered = left_frag.entries.clone();
+//! gathered.extend_from_slice(&right_frag.entries);
+//! let (reunited, vp) = reunite_peak(&domain, &left_frag, gathered, &IdentityResolver).unwrap();
+//! assert!(reunited.hashes.is_empty());
+//! assert_eq!(vp.root, snap.root);
+//!
+//! // Greedy cover prefers the reunited full peak over the two partial fragments:
+//! let cands = [
+//!     CoverCandidate { is_full_peak: false, covered_targets: vec![0, 1, 2] },
+//!     CoverCandidate { is_full_peak: false, covered_targets: vec![3, 4, 5] },
+//!     CoverCandidate { is_full_peak: true, covered_targets: vec![0, 1, 2, 3, 4, 5] },
+//! ];
+//! assert_eq!(select_greedy_cover(6, &cands), Some(vec![2]));
+//! ```
 use crate::domain::Domain;
 use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_written_count};
 #[cfg(verus_keep_ghost)]
@@ -15,12 +75,21 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Keylessly reunite a `SeedMode::Prefix` boundary-sliced proof into a single zero-hash
-/// full-tree proof once all `n = 2^height - unwritten` leaf digests of the signed tree are
-/// known (§8.2 Step 1).
+/// Reunite a [`SeedMode::Prefix`] boundary-sliced proof into a canonical zero-hash full-tree
+/// [`PeakProof`] once all `n = 2^height - unwritten` leaf entries of the tree are available.
 ///
-/// Verifies the resulting full proof statelessly before returning so callers never emit
-/// an invalid reunited proof even if the gathered digests disagreed with the tree root.
+/// Re-runs [`verify_proof`] on the assembled zero-hash proof before returning so callers never emit
+/// an invalid proof even if `full_entries` were misordered or corrupted.
+///
+/// # Errors
+///
+/// - [`Error::MissingWideSeed`] if `source_proof.seed_mode != SeedMode::Prefix`.
+/// - [`Error::InvalidPeak`] if `(source_proof.height, source_proof.unwritten)` violates tree
+///   bounds.
+/// - [`Error::InvalidReunificationLength`] if `full_entries.len() as u64 != n`.
+/// - Any [`Error`] from [`verify_proof`] (such as [`Error::InvalidSeeds`] or
+///   [`Error::InvalidSignature`]) if `source_proof` or `full_entries` fails cryptographic
+///   verification under `domain`.
 #[allow(clippy::vec_init_then_push)]
 pub fn reunite_peak<R, Res: DigestResolver<R>>(
     domain: &Domain,
@@ -82,21 +151,25 @@ pub fn reunite_peak<R, Res: DigestResolver<R>>(
 
 } // verus!
 
-/// Candidate covering proof descriptor for greedy cover selection (§8.2 Step 2).
+/// Descriptor of one candidate proof passed to [`select_greedy_cover`].
 #[cfg(not(verus_keep_ghost))]
 #[derive(Clone, Debug)]
 pub struct CoverCandidate {
-    /// True if this candidate covers a complete full tree (zero-hash proof).
+    /// `true` when this candidate is a zero-hash full-tree proof (`hashes.is_empty()`), breaking
+    /// ties—and taking priority—ahead of partial slices during greedy selection.
     pub is_full_peak: bool,
-    /// Indices into the caller's target set `0..target_count` that this candidate reveals.
+    /// Target digest indices in `0..target_count` authenticated by this candidate. Out-of-range
+    /// indices (`>= target_count`) are ignored.
     pub covered_targets: Vec<usize>,
 }
 
-/// Greedy cover selector (§8.2 Step 2): selects a subset of candidate indices covering all
-/// targets in `0..target_count`, preferring full-tree proofs and candidates covering the most
-/// remaining uncovered targets.
+/// Select a subset of `candidates` (returned as indices into `candidates`) whose `covered_targets`
+/// union covers every target in `0..target_count`.
 ///
-/// Returns `None` if the candidates together do not cover all targets.
+/// At each iteration, picks an unused candidate with `gain >= 1` newly covered targets, strictly
+/// preferring `is_full_peak == true` candidates first and largest `gain` second (earliest index
+/// breaks ties). Returns `None` if the union of `candidates` leaves at least one target in
+/// `0..target_count` uncovered.
 #[cfg(not(verus_keep_ghost))]
 pub fn select_greedy_cover(
     target_count: usize,

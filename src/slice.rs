@@ -1,4 +1,60 @@
-//! Run-interval §8.1 third-party slicing & redaction (`slice_proof`) in `O(|entries| + |hashes| + height)`.
+//! Keyless third-party proof slicing and cryptographic redaction (`slice_proof`).
+//!
+//! Any party holding a [`PeakProof`]—without the author's Ed25519 private key or [`RootSeed`](crate::RootSeed)—can
+//! restrict the proof to any non-empty subset of its currently revealed leaves in
+//! `O(entries.len() + hashes.len() + height)` time:
+//!
+//! - **Boundary slicing (`redact = false`):** Preserves [`SeedMode::Prefix`] (`peaks(n)` seeds)
+//!   and `proof.unwritten` while replacing newly hidden runs with their minimal dyadic cover hashes
+//!   in `hashes`. Used when splitting a sequence across transport or storage fragments that third
+//!   parties may later reunite into a single zero-hash proof via [`reunite_peak`](crate::reunite_peak).
+//! - **Cryptographic fork redaction (`redact = true`):** Emits [`SeedMode::Revealed`] (carrying
+//!   seeds *only* for retained revealed dyadic blocks), folds any trailing unwritten leaves into
+//!   the trailing hidden run (`unwritten = 0`), and zeroizes all wider input/intermediate seeds in
+//!   memory before returning. Excised digests remain blinded by 128-bit salts whose ancestor seeds
+//!   are gone, and the exact pre-fork leaf count `n` is hidden within `(2^(height - 1), 2^height]`.
+//!
+//! Slicing is compositional: a sliced or redacted proof can be sliced again down to any non-empty
+//! subset of its remaining revealed leaves.
+//!
+//! # Examples
+//!
+//! ```
+//! use ed25519_dalek::{Signer, SigningKey};
+//! use twinpeaks::{
+//!     Digest, Domain, IdentityResolver, PeakProof, PublicKey, RootSeed, SeedMode,
+//!     SequenceTracker, Signature, StepOutcome, Writer, slice_proof_with, verify_proof,
+//! };
+//!
+//! let sk = SigningKey::from_bytes(&[21u8; 32]);
+//! let author = PublicKey(sk.verifying_key().to_bytes());
+//! let domain = Domain::from_context(b"slice-demo");
+//! let mut writer = Writer::new(domain, author, RootSeed::from_bytes([6u8; 16]));
+//! let mut tracker = SequenceTracker::new(domain, author, writer.sequence_id());
+//!
+//! let leaves: Vec<Digest> = (0..5u8).map(|i| Digest([i; 32])).collect();
+//! for &d in &leaves {
+//!     let out = writer.step(&[], d, |m| Signature(sk.sign(m).to_bytes())).unwrap();
+//!     let vp = verify_proof(&domain, &out.own_proof, &IdentityResolver).unwrap();
+//!     let _ = tracker.admit_step(d, &[], &out.extra_seeds, &out.own_proof, vp.root, true);
+//! }
+//! let snap = tracker.snapshot().unwrap();
+//! let full = PeakProof::full_peak(
+//!     author, writer.sequence_id(), snap.count, snap.seeds, leaves.clone(), snap.signature,
+//! );
+//!
+//! // 1. Non-redacting boundary slice [2..5) keeps SeedMode::Prefix for later reunification:
+//! let boundary = slice_proof_with(&full, |d| *d, |idx| idx >= 2, false).unwrap();
+//! assert_eq!(boundary.seed_mode, SeedMode::Prefix);
+//! assert_eq!(boundary.entries.len(), 3);
+//! assert_eq!(verify_proof(&domain, &boundary, &IdentityResolver).unwrap().root, snap.root);
+//!
+//! // 2. Redacting fork keeping {0, 1, 2} erases wider seeds and hides unwritten count:
+//! let forked = slice_proof_with(&full, |d| *d, |idx| idx <= 2, true).unwrap();
+//! assert_eq!(forked.seed_mode, SeedMode::Revealed);
+//! assert_eq!(forked.unwritten, 0);
+//! assert_eq!(verify_proof(&domain, &forked, &IdentityResolver).unwrap().root, snap.root);
+//! ```
 use crate::block::{CoverIter, Peak, Peaks, peaks, step_block};
 #[cfg(verus_keep_ghost)]
 use crate::block::{
@@ -25,10 +81,17 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Verified predicate selecting which revealed leaf indices to retain during slicing.
+/// Predicate selecting which revealed leaf indices (`0 <= leaf_index < n`) to retain during
+/// [`slice_proof`].
+///
+/// Only invoked on leaf indices that are currently *revealed* in the input [`PeakProof`]; already
+/// hidden leaves remain hidden automatically. Callers outside Verus can pass a plain closure
+/// `Fn(u64) -> bool` via [`slice_proof_with`].
 pub trait KeepPredicate {
     spec fn spec_keep(&self, leaf_index: u64) -> bool;
 
+    /// Return `true` to keep the revealed leaf at sequence index `leaf_index`, or `false` to
+    /// excise it into a hidden run.
     fn keep(&self, leaf_index: u64) -> (out: bool)
         ensures out == self.spec_keep(leaf_index);
 }
@@ -189,19 +252,27 @@ fn zeroize_cover_seeds(cover_seeds: &mut Vec<(Peak, Seed)>)
     }
 }
 
-/// Run-interval §8.1 slicing of a `PeakProof` to the non-empty subset of its revealed leaves
-/// matching `keep`, with redaction mode `redact`.
+/// Slice `proof` down to the non-empty subset of its revealed leaves satisfying `keep`.
 ///
-/// - Complexity is strictly `O(entries.len() + hashes.len() + height)` — hidden runs and
-///   unwritten padding are forwarded without ever iterating `2^height` leaves.
-/// - When `redact == true`:
-///   - Output ALWAYS has `seed_mode == SeedMode::Revealed` and `unwritten == 0` (coalescing
-///     excised commits and unwritten padding into one hidden suffix so exact `n` is hidden).
-///   - All input and intermediate seeds not present in the output `seeds` are zeroized before
-///     returning.
-/// - When `redact == false`:
-///   - Preserves `SeedMode::Prefix` and `unwritten` (permitted only on `SeedMode::Prefix`, or
-///     `SeedMode::LooseStep` at `n == 1` where the two are identical).
+/// Runs in `O(proof.entries.len() + proof.hashes.len() + proof.height)` time without expanding
+/// existing hidden runs or unwritten padding. Note that `slice_proof` forwards `proof.signature`
+/// without performing an Ed25519 check; verify untrusted inputs with
+/// [`verify_proof`](crate::verify_proof) first.
+///
+/// - When `redact == true`, returns a [`SeedMode::Revealed`] proof with `unwritten == 0` and
+///   zeroizes all wider input/intermediate seeds before returning.
+/// - When `redact == false`, preserves [`SeedMode::Prefix`] and `proof.unwritten` so the resulting
+///   slice remains eligible for [`reunite_peak`](crate::reunite_peak).
+///
+/// # Errors
+///
+/// - [`Error::InvalidPeak`] if `(proof.height, proof.unwritten)` violates tree bounds or merging
+///   overflows the stack.
+/// - [`Error::CannotPreserveWideSeeds`] if `redact == false` and `proof` is already redacted
+///   (`SeedMode::Revealed`, or `SeedMode::LooseStep` with `n > 1`).
+/// - [`Error::InvalidRuns`], [`Error::InvalidSeeds`], [`Error::InvalidHashes`], or
+///   [`Error::InvalidEntries`] if `proof`'s structural counts are malformed.
+/// - [`Error::EmptySlice`] if `keep` returns `false` for every revealed leaf in `proof`.
 #[verifier::spinoff_prover]
 #[verifier::rlimit(90)]
 pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
@@ -725,7 +796,12 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
 
 } // verus!
 
-/// Convenience wrapper slicing a `PeakProof<R>` using ordinary closures.
+/// Convenience wrapper around [`slice_proof`] accepting closures for digest resolution and leaf
+/// selection.
+///
+/// # Errors
+///
+/// Returns the same [`Error`] variants as [`slice_proof`].
 #[cfg(not(verus_keep_ghost))]
 pub fn slice_proof_with<R: Copy, F: Fn(&R) -> crate::types::Digest, P: Fn(u64) -> bool>(
     proof: &PeakProof<R>,

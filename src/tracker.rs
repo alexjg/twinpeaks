@@ -1,5 +1,66 @@
-//! Receiver-side per-`(author, seq_id)` frontier tracking, non-blocking §7.1–§7.2 step admission,
-//! §7.3 fragment advancement, and single-signature snapshots.
+//! Receiver-side frontier tracking (`SequenceTracker`), non-blocking step admission, and snapshots.
+//!
+//! While any [`PeakProof`] can be verified statelessly via [`verify_proof`](crate::verify_proof),
+//! receivers that observe a stream of incremental commits from an `(author, seq_id)` pair can
+//! maintain a compact [`SequenceTracker`] (`<= 64` [`FrontierBlock`] entries plus 1 [`Signature`],
+//! `< 4 KiB`) to retire older signatures and compact the entire verified prefix `[0, n)`—even when
+//! `n` is not a power of two—into **one** zero-hash [`SeedMode::Prefix`] proof:
+//!
+//! 1. **Loose-step admission ([`SequenceTracker::admit_step`]):** After verifying an incoming
+//!    [`SeedMode::LooseStep`] proof via [`verify_proof`](crate::verify_proof), pass it to
+//!    `admit_step`. If the step is contiguous (`n == k - m`), GGM seeds are consistent with prior
+//!    frontier blocks, and the folded frontier root matches `own_root`, the tracker advances to
+//!    `k + 1` with **zero additional Ed25519 verifications**. If a network gap or inconsistency
+//!    prevents advancing, `admit_step` leaves the tracker untouched and returns
+//!    [`StepOutcome::Fallback`] containing a standalone `SeedMode::Revealed` proof for `own_digest`.
+//! 2. **Compacted snapshot ([`SequenceTracker::snapshot`]):** At any `count() >= 1`, `snapshot()`
+//!    exports a [`TreeSnapshot`] carrying `peaks(n)` seeds and the latest root signature, ready to
+//!    wrap with [`PeakProof::full_peak`] into a single zero-hash proof.
+//! 3. **Fragment catch-up ([`SequenceTracker::advance_from_verified_peak`]):** Peers syncing from
+//!    an already-compacted `SeedMode::Prefix` proof can jump their tracker forward from `n` to
+//!    `target_n` by supplying the missing tail digests `[n, target_n)`.
+//!
+//! # Examples
+//!
+//! ```
+//! use ed25519_dalek::{Signer, SigningKey};
+//! use twinpeaks::{
+//!     Digest, Domain, IdentityResolver, PeakProof, PublicKey, RootSeed, SequenceTracker,
+//!     Signature, StepOutcome, Writer, verify_proof,
+//! };
+//!
+//! let sk = SigningKey::from_bytes(&[11u8; 32]);
+//! let author = PublicKey(sk.verifying_key().to_bytes());
+//! let domain = Domain::from_context(b"tracker-demo");
+//! let mut writer = Writer::new(domain, author, RootSeed::from_bytes([4u8; 16]));
+//! let mut tracker = SequenceTracker::new(domain, author, writer.sequence_id());
+//!
+//! let digests = [Digest([1; 32]), Digest([2; 32]), Digest([3; 32])];
+//! for &d in &digests {
+//!     let step = writer
+//!         .step(&[], d, |msg| Signature(sk.sign(msg).to_bytes()))
+//!         .unwrap();
+//!     // Always verify the incoming loose proof statelessly first:
+//!     let vp = verify_proof(&domain, &step.own_proof, &IdentityResolver).unwrap();
+//!     match tracker.admit_step(d, &[], &step.extra_seeds, &step.own_proof, vp.root, true) {
+//!         StepOutcome::Advanced { new_count } => assert!(new_count >= 1),
+//!         StepOutcome::Fallback(_) => unreachable!("contiguous steps advance"),
+//!     }
+//! }
+//!
+//! // Compact all 3 commits (non-power-of-two!) into a single 0-hash proof:
+//! let snap = tracker.snapshot().unwrap();
+//! let full = PeakProof::full_peak(
+//!     author,
+//!     writer.sequence_id(),
+//!     snap.count,
+//!     snap.seeds,
+//!     digests.to_vec(),
+//!     snap.signature,
+//! );
+//! assert!(full.hashes.is_empty());
+//! assert_eq!(verify_proof(&domain, &full, &IdentityResolver).unwrap().root, snap.root);
+//! ```
 #[cfg(verus_keep_ghost)]
 use crate::block::{
     MAX_LEAVES, peak_end_excl, peak_subset, peak_valid, pow2, pow2_64_eq, pow2_pos, pow2_u64_shift,
@@ -22,41 +83,57 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Stored active frontier block in [`SequenceTracker`] (`cover(0, n)`, no per-block signature) (§7).
+/// One active dyadic block in a [`SequenceTracker`]'s verified prefix `peaks(n)`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct FrontierBlock {
+    /// Aligned dyadic leaf interval `[start, start + 2^height)` covered by this frontier entry.
     pub peak: Peak,
+    /// Verified Merkle subtree root hash of `peak`.
     pub root: NodeHash,
+    /// Verified 16-octet GGM subtree seed covering `peak`.
     pub seed: Seed,
 }
 
-/// Self-contained single-signature snapshot of a sequence at leaf count `count` (`1 <= count <= MAX_LEAVES`).
+/// Self-contained single-signature prefix state exported by [`SequenceTracker::snapshot`].
+///
+/// Combine with the `count` leaf entries via [`PeakProof::full_peak`] to construct a canonical
+/// zero-hash [`SeedMode::Prefix`] proof over `[0, count)`.
 #[derive(PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub struct TreeSnapshot {
+    /// Number of contiguous verified leaves `n` (`1 <= count <= 2^63`).
     pub count: u64,
+    /// Minimal binary tree height `ceil_log2(count)`.
     pub height: u8,
+    /// Trailing unwritten leaf count `2^height - count`.
     pub unwritten: u64,
+    /// Verified Merkle root of the height-`height` tree.
     pub root: NodeHash,
+    /// `peaks(count)` (`popcount(count)`) 16-octet GGM seeds covering `[0, count)`.
     pub seeds: Vec<Seed>,
+    /// Single Ed25519 signature authenticating `(root, seq_id, height)` under the tracker's domain.
     pub signature: Signature,
 }
 
-/// Outcome of §7.1 / §7.2 non-blocking loose-step admission.
+/// Result of [`SequenceTracker::admit_step`].
 #[allow(clippy::large_enum_variant)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub enum StepOutcome<R> {
-    /// Sequence advanced contiguously to `new_count = k + 1`.
+    /// Step was contiguous and seed-consistent; tracker advanced to `new_count = k + 1`.
     Advanced {
+        /// Updated contiguous verified leaf count `k + 1` in the [`SequenceTracker`].
         new_count: u64,
     },
-    /// Contiguity, GGM seed consistency, or folded root check failed: tracker state is untouched,
-    /// and the caller MUST admit the commit using the returned `SeedMode::Revealed` fallback proof (§7.2).
+    /// Step could not advance the frontier (for example, due to an out-of-order gap `n != k - m`,
+    /// `causal_ok == false`, or a GGM seed mismatch): the tracker was left untouched, and the
+    /// caller should retain this standalone [`SeedMode::Revealed`] proof for the commit instead.
     Fallback(PeakProof<R>),
 }
 
-/// Active per-`(author, seq_id)` frontier tracker (`<= 64` blocks + 1 signature, ~3.8 KiB max) (§7, §10).
+/// Per-`(author, seq_id)` receiver state tracking the verified prefix `[0, n)` in `< 4 KiB`.
+///
+/// Stores `peaks(n)` (`<= 64` [`FrontierBlock`] entries) plus the latest tree root and signature.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub struct SequenceTracker {
     domain: Domain,
@@ -209,7 +286,7 @@ impl SequenceTracker {
         self.n
     }
 
-    /// Number of active frontier blocks `cover(0, n)` (`<= 64`).
+    /// Number of active [`FrontierBlock`] entries (`popcount(self.count())`, `0..=64`).
     pub fn frontier_len(&self) -> (out: usize)
         requires self.inv(),
         ensures out == self.len_spec(), out <= 64,
@@ -217,15 +294,19 @@ impl SequenceTracker {
         self.len
     }
 
-    /// Read the `idx`-th active frontier block (`idx < self.frontier_len()`).
+    /// Return the `idx`-th active [`FrontierBlock`] in tallest-first `peaks(self.count())` order.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// Panics if `idx >= self.frontier_len()`.
     pub fn frontier_block(&self, idx: usize) -> (out: FrontierBlock)
         requires self.inv(), idx < self.len_spec(),
     {
         self.frontier[idx]
     }
 
-    /// Capture a single-signature [`TreeSnapshot`] covering `[0, self.count())` (returns `None`
-    /// when `self.count() == 0`).
+    /// Export a single-signature [`TreeSnapshot`] covering `[0, self.count())`, or `None` when
+    /// `self.count() == 0`.
     pub fn snapshot(&self) -> (out: Option<TreeSnapshot>)
         requires self.inv(),
         ensures
@@ -265,16 +346,24 @@ impl SequenceTracker {
         })
     }
 
-    /// Non-blocking §7.1 / §7.2 loose-step admission.
+    /// Attempt to advance the tracked prefix from `n` to `k + 1` using a pre-verified canonical
+    /// loose-step proof (`own_proof`) and any `adopted` same-author digests.
     ///
-    /// Preconditions: `own_proof` has ALREADY passed stateless §5 `verify_proof` with verified
-    /// root `own_root` and is in canonical loose form, and the embedding has already verified
-    /// S1–S3 causal checks (`causal_ok`) and resolved `adopted` digests.
+    /// Never blocks or returns `Err`: if `causal_ok` is `false`, `self.count() != k - m` (sequence
+    /// gap), `extra_seeds` has the wrong length, GGM seeds disagree with previously stored frontier
+    /// blocks, or the folded frontier root disagrees with `own_root`, `self` remains completely
+    /// unchanged and [`StepOutcome::Fallback`] returns a standalone [`SeedMode::Revealed`] proof
+    /// for `own_digest`. Performs **zero** Ed25519 signature checks.
     ///
-    /// - Never blocks or errors on sequence gaps (`n != k - m`), seed mismatches, or root
-    ///   disagreements: returns [`StepOutcome::Fallback`] leaving `self` completely unchanged
-    ///   and yielding a verified `SeedMode::Revealed` standalone proof.
-    /// - Performs ZERO extra Ed25519 verifications even when adopting `m >= 1` digests.
+    /// # Security & Preconditions
+    ///
+    /// - `own_proof.is_loose_form()` **must** be `true` (checked statically for Verus callers;
+    ///   calling on a non-loose proof may panic when deriving the fallback seed).
+    /// - `own_proof` **must** already have passed [`verify_proof`](crate::verify_proof) under
+    ///   `self.domain()` with `own_digest` as its sole entry, yielding `own_root = verified.root`.
+    ///   `admit_step` does **not** re-verify the Ed25519 signature!
+    /// - The host embedding must already have resolved `adopted` digests as valid same-author
+    ///   commits and validated its causal ordering invariants (`causal_ok`).
     #[verifier::spinoff_prover]
     #[verifier::rlimit(90)]
     pub fn admit_step<R: Copy>(
@@ -526,11 +615,19 @@ impl SequenceTracker {
         StepOutcome::Advanced { new_count: next_n }
     }
 
-    /// §7.3 Advance `(n, frontier, latest)` from a verified `SeedMode::Prefix` fragment proof
-    /// covering `[0, target_n)` (`self.n < target_n`) when `tail_digests` supplies all leaves
-    /// `[self.n, target_n)` and `prefix_seeds` carries `cover(0, target_n)`.
+    /// Fast-forward the tracker from `self.count()` to `target_n = 2^verified.height - verified.unwritten`
+    /// using a verified [`SeedMode::Prefix`] proof and the missing tail digests
+    /// `[self.count(), target_n)`.
     ///
-    /// Returns `true` iff `self` was advanced to `target_n`; on `false`, `self` is unchanged.
+    /// Checks GGM seed consistency against all existing frontier blocks in `[0, self.count())`,
+    /// hashes `tail_digests`, and verifies that the reconstructed root matches `verified.root`
+    /// before committing. Returns `true` iff the tracker advanced; on `false`, `self` is unchanged.
+    ///
+    /// # Security
+    ///
+    /// `verified` must be the [`VerifiedPeak`] returned by [`verify_proof`](crate::verify_proof)
+    /// under `self.domain()` for the `SeedMode::Prefix` proof whose `seeds` and `signature` are
+    /// passed as `prefix_seeds` and `signature`.
     #[verifier::spinoff_prover]
     #[verifier::rlimit(90)]
     pub fn advance_from_verified_peak(
