@@ -1,10 +1,13 @@
 use ed25519_dalek::{Signer, SigningKey};
+use twinpeaks::block::{CoverIter, peaks, tree_height};
+use twinpeaks::compact::{CoverCandidate, select_greedy_cover};
+use twinpeaks::domain::{hash_leaf, hash_sign};
+use twinpeaks::ggm::derive_subseed;
+use twinpeaks::merkle::MerkleStack;
 use twinpeaks::{
-    CoverCandidate, CoverIter, Digest, Domain, Error, IdentityResolver, MerkleStack, NodeHash,
-    PeakProof, ProofVerifier, PublicKey, RootSeed, Seed, SeedMode, SequenceId, SequenceTracker,
-    Signature, SliceResolver, StepOutcome, VerifyProgress, Writer, derive_subseed, hash_leaf,
-    hash_sign, peaks, reunite_peak, select_greedy_cover, slice_proof_with, tree_height,
-    verify_proof,
+    Digest, Domain, Error, IdentityResolver, NodeHash, PeakProof, ProofVerifier, PublicKey,
+    RootSeed, Seed, SeedMode, SequenceId, SequenceTracker, Signature, SliceResolver, StepOutcome,
+    VerifyProgress, Writer, reunite_peak, slice_proof_with, verify_proof,
 };
 
 fn digest(label: &str) -> Digest {

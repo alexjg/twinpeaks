@@ -17,23 +17,13 @@ pub mod types;
 pub mod verify;
 pub mod writer;
 
-pub use block::{CoverIter, MAX_LEAVES, Peak, Peaks, peaks, step_block, step_height, tree_height};
 pub use compact::reunite_peak;
-#[cfg(not(verus_keep_ghost))]
-pub use compact::{CoverCandidate, select_greedy_cover};
-pub use domain::{
-    Domain, ggm_left, ggm_right, hash_leaf, hash_node, hash_seq, hash_sign, hash_unwritten_leaf,
-    unwritten_hash,
-};
-pub use ggm::{BlockSaltCursor, SpineCache, derive_subseed};
-pub use merkle::{MerkleStack, TrackedMerkleStack};
-pub use proof::{
-    AdoptedRun, AdoptionRecord, PeakProof, SeedMode, VerifiedPeak, tree_written_count,
-};
+pub use domain::Domain;
+pub use proof::{AdoptedRun, AdoptionRecord, PeakProof, SeedMode, VerifiedPeak};
 #[cfg(not(verus_keep_ghost))]
 pub use slice::slice_proof_with;
 pub use slice::{KeepPredicate, slice_proof};
-pub use tracker::{FrontierBlock, SequenceTracker, StepOutcome, TreeSnapshot};
+pub use tracker::{SequenceTracker, StepOutcome, TreeSnapshot};
 pub use types::{Digest, Error, NodeHash, PublicKey, RootSeed, Seed, SequenceId, Signature};
 pub use verify::{DigestResolver, IdentityResolver, SliceResolver, verify_proof};
 #[cfg(not(verus_keep_ghost))]
