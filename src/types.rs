@@ -1,4 +1,23 @@
-//! Core fixed-width cryptographic value types and error enum for Twin Peaks.
+//! Core fixed-width cryptographic value types and error enum.
+//!
+//! Twin Peaks authenticates sequences of opaque 32-octet [`Digest`] leaves under an author's
+//! 32-octet Ed25519 [`PublicKey`]. Each [`Writer`](crate::Writer) instance generates a fresh,
+//! ephemeral 16-octet secret [`RootSeed`] from which it derives:
+//!
+//! - a public 16-octet [`SequenceId`] (`BLAKE3_KEYED(K_SEQ, root_seed)[0..16]`), and
+//! - a binary GGM tree of 16-octet [`Seed`] values whose height-0 leaves blind individual
+//!   [`Digest`] entries before Merkle hashing into 32-octet [`NodeHash`] nodes.
+//!
+//! # Secret vs. Public Values
+//!
+//! - **Secret (writer-only):** [`RootSeed`] is non-`Copy`, non-`Clone`, redacted in [`Debug`],
+//!   and overwritten with zeros on [`Drop`]. It must never be persisted, shared across processes,
+//!   or derived deterministically from an Ed25519 signing key.
+//! - **Conditionally disclosed:** [`Seed`] values inside a [`PeakProof`](crate::PeakProof) reveal
+//!   blinding salts *only* for the dyadic subtrees covered by those seeds; slicing with
+//!   `redact = true` replaces wider ancestor seeds with narrower revealed-block seeds and zeroizes
+//!   the intermediates so excised leaves remain blinded by 128-bit salts.
+//! - **Public:** [`Digest`], [`NodeHash`], [`PublicKey`], [`Signature`], and [`SequenceId`].
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -6,37 +25,70 @@ use vstd::prelude::*;
 
 verus! {
 
-/// An opaque 32-octet digest authenticated as a leaf of a Twin Peaks sequence.
+/// An opaque 32-octet payload digest authenticated as a leaf of a Twin Peaks sequence.
+///
+/// Twin Peaks treats digests as uninterpreted 32-octet values (typically commit or object hashes
+/// computed by the host application). Before entering the Merkle tree, each leaf digest at index
+/// `i` is blinded with its 16-octet GGM leaf salt via [`hash_leaf`](crate::domain::hash_leaf).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Digest(pub [u8; 32]);
 
-/// A 32-octet Merkle node or root hash.
+/// A 32-octet Merkle subtree or tree-root hash.
+///
+/// Produced by [`hash_leaf`](crate::domain::hash_leaf), [`hash_node`](crate::domain::hash_node),
+/// or [`unwritten_hash`](crate::domain::unwritten_hash).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct NodeHash(pub [u8; 32]);
 
-/// A 32-octet Ed25519 public key identifying an author.
+/// A 32-octet compressed Ed25519 public key identifying an author.
+///
+/// Verification enforces strict Ed25519 rules (canonical encoding and rejection of small-order
+/// points, matching `ed25519_dalek::VerifyingKey::verify_strict`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct PublicKey(pub [u8; 32]);
 
-/// A 64-octet Ed25519 signature.
+/// A 64-octet Ed25519 signature over a Twin Peaks 32-octet root signing message.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Signature(pub [u8; 64]);
 
-/// A 16-octet public sequence identifier derived from a writer's secret `RootSeed`.
+/// A 16-octet public identifier uniquely naming one [`Writer`](crate::Writer) sequence.
+///
+/// Computed as the first 16 octets of `BLAKE3_KEYED(K_SEQ, root_seed)` via
+/// [`hash_seq`](crate::domain::hash_seq). Safe to transmit, index, and store publicly.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct SequenceId(pub [u8; 16]);
 
-/// A 16-octet GGM blinding salt or subtree seed.
+/// A 16-octet GGM subtree seed (for `height > 0`) or leaf blinding salt (for `height == 0`).
+///
+/// Possession of the `Seed` for an aligned dyadic block `[p, p + 2^h)` lets any party
+/// deterministically derive the seeds and leaf salts of all `2^h` leaves inside that block via
+/// [`derive_subseed`](crate::ggm::derive_subseed) or
+/// [`BlockSaltCursor`](crate::ggm::BlockSaltCursor), while revealing nothing about sibling blocks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Seed(pub [u8; 16]);
 
-/// Ephemeral 16-octet secret root seed of a `Writer` sequence (non-Copy, non-Clone, zeroized on drop).
+/// Ephemeral 16-octet secret root seed of a [`Writer`](crate::Writer) sequence.
+///
+/// `RootSeed` sits at height 64 of the writer's GGM tree (`[0, 2^64)`). It intentionally omits
+/// `Copy` and `Clone`, formats as `RootSeed([REDACTED])` in [`Debug`], and overwrites its bytes
+/// with zeros when dropped.
+///
+/// # Security
+///
+/// A `RootSeed` (and the [`Writer`](crate::Writer) that owns it) **must** stay in memory within a
+/// single process:
+///
+/// - Never persist a `RootSeed` to disk, local storage, or snapshots (a crash recovery or VM
+///   fork would sign two different digests at the same leaf index, breaking salt hiding and
+///   sequence integrity).
+/// - Never share a `RootSeed` across threads/tabs/workers or derive it deterministically from the
+///   author's Ed25519 signing key; spawn a fresh random `RootSeed` per writer instead.
 #[derive(PartialEq, Eq)]
 pub struct RootSeed(pub(crate) [u8; 16]);
 
@@ -47,7 +99,12 @@ impl RootSeed {
 
     /// Construct a `RootSeed` from 16 uniformly random octets.
     ///
-    /// Callers MUST NOT persist, share, or reuse a `RootSeed` across processes (§6.4).
+    /// Prefer `RootSeed::random()` when the `rand` Cargo feature is enabled.
+    ///
+    /// # Security
+    ///
+    /// `bytes` must come from a cryptographically secure random source and must never be reused,
+    /// persisted, or derived deterministically from long-term signing keys.
     pub fn from_bytes(bytes: [u8; 16]) -> (out: Self)
         ensures out.bytes_spec() == bytes,
     {
@@ -61,33 +118,41 @@ impl RootSeed {
     }
 }
 
-/// Errors returned by Twin Peaks verification, slicing, reunification, and signing.
+/// Errors returned by Twin Peaks signing, verification, slicing, and reunification.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub enum Error {
-    /// Public key failed Ed25519 decoding or strict validation.
+    /// Author [`PublicKey`] failed Ed25519 point decompression or small-order validation.
     InvalidPublicKey,
-    /// Peak height/start alignment or `start + 2^height < 2^64` violated.
+    /// Tree bounds (`height < 64` and `unwritten < 2^height`), dyadic peak alignment, sequence
+    /// capacity (`MAX_LEAVES`), or `PreparedStep` sequence length check failed.
     InvalidPeak,
-    /// Run lengths were empty, contained zero, overflowed, or did not sum to `2^height`.
+    /// `run_lengths` was empty, contained a zero-length run, overflowed `u64`, or did not sum to
+    /// the written leaf count `n = 2^height - unwritten`.
     InvalidRuns,
-    /// Proof revealed zero entries or `entries.len()` did not match total revealed length.
+    /// Proof revealed zero leaves, or `entries.len()` did not equal the sum of revealed runs.
     InvalidEntries,
-    /// Seed count did not match `wide_seeds` or revealed cover block count.
+    /// `seeds.len()` did not match the count required by [`SeedMode`](crate::SeedMode) (`1` for
+    /// `LooseStep`, `popcount(n)` for `Prefix`, or total revealed dyadic cover blocks for
+    /// `Revealed`), or cover derivation failed.
     InvalidSeeds,
-    /// Hidden hash count did not match hidden cover block count.
+    /// `hashes.len()` did not match the total number of dyadic cover blocks across hidden runs.
     InvalidHashes,
-    /// Strict Ed25519 signature verification failed.
+    /// Strict Ed25519 signature verification failed under the supplied [`Domain`](crate::Domain)
+    /// and [`PublicKey`].
     InvalidSignature,
-    /// Requested slice subset retained zero revealed leaves.
+    /// Slicing predicate retained zero revealed leaves (`PeakProof` must reveal at least one leaf).
     EmptySlice,
-    /// Cannot emit a non-redacting (`wide_seeds = true`) slice from an already-redacted proof.
+    /// Requested a non-redacting slice (`redact = false`) from a proof that does not carry
+    /// prefix-wide seeds ([`SeedMode::Prefix`](crate::SeedMode::Prefix), or `LooseStep` at `n == 1`).
     CannotPreserveWideSeeds,
-    /// Supplied signature count did not match the number of peaks in `PreparedStep`.
+    /// Reserved error for signature count mismatch against prepared peaks.
     SignatureCountMismatch,
-    /// Supplied digest count did not match `2^height` for peak reunification.
+    /// Digest count passed to [`reunite_peak`](crate::reunite_peak) did not equal the tree's
+    /// written leaf count `n = 2^height - unwritten`.
     InvalidReunificationLength,
-    /// Proof does not carry a peak-wide seed required for keyless reunification.
+    /// [`reunite_peak`](crate::reunite_peak) was called on a proof whose `seed_mode` is not
+    /// [`SeedMode::Prefix`](crate::SeedMode::Prefix).
     MissingWideSeed,
 }
 
@@ -109,7 +174,13 @@ impl core::fmt::Debug for RootSeed {
 
 #[cfg(all(not(verus_keep_ghost), feature = "rand"))]
 impl RootSeed {
-    /// Generate a fresh uniformly random `RootSeed` from OS entropy.
+    /// Generate a fresh, uniformly random `RootSeed` from OS entropy (`getrandom`).
+    ///
+    /// Available when the `rand` Cargo feature (enabled by default) is active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`getrandom::Error`] if the operating system entropy source fails.
     pub fn random() -> Result<Self, getrandom::Error> {
         let mut bytes = [0u8; 16];
         getrandom::fill(&mut bytes)?;
@@ -130,11 +201,13 @@ impl core::fmt::Display for Error {
             Self::InvalidSignature => "invalid Ed25519 signature",
             Self::EmptySlice => "cannot slice peak proof to an empty subset",
             Self::CannotPreserveWideSeeds => {
-                "cannot preserve wide_seeds on an already-redacted proof"
+                "cannot preserve prefix seeds on an already-redacted proof"
             }
             Self::SignatureCountMismatch => "signature count does not match prepared peaks",
-            Self::InvalidReunificationLength => "reunification requires exactly 2^height digests",
-            Self::MissingWideSeed => "reunification requires a wide_seeds = true proof",
+            Self::InvalidReunificationLength => {
+                "reunification requires all written digests of the tree"
+            }
+            Self::MissingWideSeed => "reunification requires a SeedMode::Prefix proof",
         };
         f.write_str(msg)
     }

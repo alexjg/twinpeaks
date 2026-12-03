@@ -1,5 +1,31 @@
-//! Logical `PeakProof`, `SeedMode`, `AdoptionRecord`, `VerifiedPeak`, and canonical proof
-//! constructors (§4, §7.2).
+//! Proof representation (`PeakProof`), seed modes (`SeedMode`), and adoption metadata.
+//!
+//! Every Twin Peaks proof—whether freshly emitted for a single incremental commit, compacted over
+//! an entire sequence prefix, sliced along a fragment boundary, or cryptographically redacted on a
+//! history fork—has the same logical [`PeakProof`] representation:
+//!
+//! 1. **Tree geometry (`height`, `unwritten`):** The signed binary Merkle tree spans leaf indices
+//!    `[0, 2^height)` with `height < 64` and `unwritten < 2^height`. The first
+//!    `n = 2^height - unwritten` leaves (`1 <= n <= 2^63`) are *written* leaves, and the trailing
+//!    `[n, 2^height)` leaves carry static domain-separated unwritten padding hashes.
+//! 2. **Run partition (`first_hidden`, `run_lengths`):** `run_lengths` is a non-empty list of
+//!    strictly positive `u64` lengths summing to `n`, partitioning `[0, n)` left-to-right into
+//!    alternating hidden and revealed runs (`first_hidden` selects the kind of `run_lengths[0]`).
+//! 3. **Material (`hashes`, `seeds`, `entries`, `signature`):**
+//!    - Each hidden run `[pos, pos + c)` consumes `cover(pos, c).len()` subtree hashes from
+//!      `hashes`.
+//!    - Each revealed run `[pos, pos + c)` consumes `c` leaf entries from `entries`, blinded by
+//!      leaf salts derived from `seeds` according to [`SeedMode`].
+//!    - `signature` is a single strict Ed25519 signature by `author` over the resulting tree root,
+//!      `seq_id`, `height`, and application [`Domain`](crate::Domain).
+//!
+//! # Generic Entry Reference `R`
+//!
+//! [`PeakProof<R>`] defaults to `R = Digest` for standalone proofs. Host formats that store a
+//! shared digest table (for example, multi-author commit bundle headers) can instantiate
+//! `PeakProof<u32>`, convert via [`PeakProof::map_entries`], and resolve entries during
+//! verification or slicing with [`SliceResolver`](crate::SliceResolver) or a custom
+//! [`DigestResolver`](crate::DigestResolver).
 #[cfg(verus_keep_ghost)]
 use crate::block::{
     MAX_LEAVES, peak_valid, pow2, pow2_64_eq, pow2_mono, pow2_pos, pow2_u64_shift, spec_step_block,
@@ -18,55 +44,88 @@ use vstd::prelude::*;
 
 verus! {
 
-/// How GGM blinding seeds are carried in a [`PeakProof`] (§4.1).
+/// How GGM blinding seeds are carried in a [`PeakProof`].
+///
+/// `SeedMode` controls the trade-off between keyless reunification and cryptographic redaction:
+///
+/// - [`SeedMode::LooseStep`] is emitted by [`Writer`](crate::Writer) for incremental 1-leaf steps.
+/// - [`SeedMode::Prefix`] covers all written leaves `[0, n)` so split boundary slices can be
+///   reunited into a single zero-hash proof via [`reunite_peak`](crate::reunite_peak).
+/// - [`SeedMode::Revealed`] restricts seeds strictly to revealed subtrees so hidden and excised
+///   leaves retain 128-bit salt hiding.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub enum SeedMode {
-    /// Redacted / per-revealed-block: one seed per aligned block in `cover(pos, c)` for each
-    /// revealed run. Zero seeds cover any hidden or unwritten leaf.
+    /// Redacted per-revealed-block mode: `seeds` holds one seed per aligned dyadic block in
+    /// `cover(pos, c)` across all revealed runs. Zero seeds cover any hidden or unwritten leaf.
     Revealed,
-    /// Unredacted prefix-wide: `cover(0, n)` seeds (`popcount(n)` seeds, where
-    /// `n = 2^height - unwritten`), covering all written leaves `[0, n)` and zero unwritten
-    /// leaves `[n, 2^height)`. Enables keyless reunification of split fragments.
+    /// Unredacted prefix-wide mode: `seeds` holds `peaks(n) = cover(0, n)` (`popcount(n)` seeds,
+    /// where `n = 2^height - unwritten`), covering all written leaves `[0, n)` and zero unwritten
+    /// leaves `[n, 2^height)`. Enables keyless [`reunite_peak`](crate::reunite_peak) compaction.
     Prefix,
-    /// Unredacted canonical loose step: one 16-octet seed covering the single newly completed
-    /// dyadic block `step_block(n) = (ctz(n), n - 2^ctz(n))` for single-entry leaf `k = n - 1`.
+    /// Canonical incremental step mode: `seeds` holds one 16-octet seed covering the newly
+    /// completed dyadic block `step_block(n) = (ctz(n), n - 2^ctz(n))` ending at leaf `k = n - 1`.
     LooseStep,
 }
 
-/// Logical Twin Peaks Merkle-tree proof authenticating a non-empty subset of the leaves of one
-/// signed sequence tree of height `height` (`[0, 2^height)`) with `unwritten` trailing
-/// unwritten leaves (`n = 2^height - unwritten`) (§4.1).
+/// Logical Twin Peaks proof authenticating a non-empty subset of leaves of one signed sequence
+/// tree.
+///
+/// This type intentionally defines the logical proof structure without prescribing a wire codec;
+/// embeddings serialize fields in whatever framing suits their container format and pass the
+/// reconstructed struct to [`verify_proof`](crate::verify_proof),
+/// [`slice_proof`](crate::slice_proof), or [`reunite_peak`](crate::reunite_peak).
 #[derive(PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub struct PeakProof<R = Digest> {
+    /// Ed25519 public key of the signing author.
     pub author: PublicKey,
+    /// Public 16-octet identifier of the writer sequence.
     pub seq_id: SequenceId,
+    /// Binary Merkle tree height (`height < 64`), spanning leaf capacity `2^height`.
     pub height: u8,
+    /// Number of trailing unwritten padding leaves in `[n, 2^height)` (`unwritten < 2^height`).
+    /// Always `0` on redacted fork proofs produced with `redact = true`.
     pub unwritten: u64,
+    /// Whether `run_lengths[0]` is a hidden run (`true`) or a revealed run (`false`).
     pub first_hidden: bool,
+    /// Non-empty alternating hidden/revealed run lengths partitioning `[0, 2^height - unwritten)`.
+    /// Every element must be `>= 1`.
     pub run_lengths: Vec<u64>,
+    /// How `seeds` maps onto the revealed leaves of `[0, 2^height - unwritten)`.
     pub seed_mode: SeedMode,
+    /// 16-octet GGM subtree seeds ordered left-to-right according to `seed_mode`.
     pub seeds: Vec<Seed>,
+    /// 32-octet Merkle subtree hashes for minimal dyadic covers of all hidden runs, left-to-right.
     pub hashes: Vec<NodeHash>,
+    /// Revealed leaf entries (`Digest` values or table keys `R`), ordered left-to-right.
     pub entries: Vec<R>,
+    /// Single 64-octet Ed25519 signature over `hash_sign(domain, root, seq_id, height)`.
     pub signature: Signature,
 }
 
-/// Output of stateless §5 verification of a `PeakProof`.
+/// Authenticated tree summary returned after [`verify_proof`](crate::verify_proof) or
+/// [`ProofVerifier`](crate::ProofVerifier) succeeds.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct VerifiedPeak {
+    /// Verified Ed25519 public key of the author.
     pub author: PublicKey,
+    /// Sequence identifier bound into the verified root signature.
     pub seq_id: SequenceId,
+    /// Verified tree height (`height < 64`).
     pub height: u8,
+    /// Trailing unwritten leaf count (`unwritten < 2^height`).
     pub unwritten: u64,
+    /// Reconstructed 32-octet Merkle root authenticated by the signature.
     pub root: NodeHash,
+    /// Seed coverage mode of the verified proof.
     pub seed_mode: SeedMode,
 }
 
 impl VerifiedPeak {
-    /// Number of written leaves `n = 2^height - unwritten` covered by the signed tree.
+    /// Return the number of written leaves `n = 2^height - unwritten` covered by this verified
+    /// tree (`Some(n)` with `1 <= n <= 2^63` for every valid `VerifiedPeak`).
     pub fn written_count(&self) -> (out: Option<u64>)
         ensures
             match out {
@@ -80,27 +139,37 @@ impl VerifiedPeak {
     }
 }
 
-/// One run of adopted digests in an `AdoptionRecord` (§4.3).
+/// One contiguous run of same-author digests adopted into a writer sequence step.
 #[derive(PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub enum AdoptedRun {
-    /// Digests transmitted directly.
+    /// Adopted digests carried inline.
     Digests(Vec<Digest>),
-    /// Leaves `start .. start + count` of another sequence of the same author.
+    /// Reference to leaves `start .. start + count` of another sequence by the same author.
     SeqRun {
+        /// Source sequence identifier belonging to the same author.
         seq_id: SequenceId,
+        /// Starting leaf index in `seq_id`.
         start: u64,
+        /// Number of contiguous leaves adopted from `seq_id`.
         count: u64,
     },
 }
 
-/// Adoption metadata attached when a writer adopts `m >= 1` same-author digests (§4.3).
-/// Because a plain Merkle tree requires only one signature per step, `extra_seeds` carries only
-/// 16-octet GGM seeds for newly completed frontier blocks other than the own block.
+/// Metadata emitted alongside [`StepOutput::own_proof`](crate::StepOutput::own_proof) when a
+/// writer adopts one or more previously signed same-author digests in the same step.
+///
+/// Because Twin Peaks signs a single tree root per step regardless of how many digests are
+/// adopted, no extra signatures are needed—only the 16-octet GGM seeds (`extra_seeds`) for any
+/// newly completed frontier blocks prior to `step_block(next_n)` so receivers can advance their
+/// [`SequenceTracker`](crate::SequenceTracker).
 #[derive(PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub struct AdoptionRecord {
+    /// Ordered list of adopted digest runs appended immediately before the writer's own digest.
     pub adopted: Vec<AdoptedRun>,
+    /// 16-octet GGM seeds for newly completed frontier blocks in `peaks(next_n)` other than the
+    /// final `step_block(next_n)` (whose seed is already in `own_proof.seeds[0]`).
     pub extra_seeds: Vec<Seed>,
 }
 
@@ -114,7 +183,10 @@ pub open spec fn spec_written_count(height: u8, unwritten: u64) -> nat {
     (pow2(height as nat) - (unwritten as nat)) as nat
 }
 
-/// Validate `(height, unwritten)` and return `n = 2^height - unwritten` (`1 <= n <= MAX_LEAVES`).
+/// Validate tree geometry `(height, unwritten)` and return the written leaf count
+/// `n = 2^height - unwritten` (`1 <= n <= 2^63`).
+///
+/// Returns `None` if `height >= 64` or `unwritten >= 2^height`.
 pub fn tree_written_count(height: u8, unwritten: u64) -> (out: Option<u64>)
     ensures
         match out {
@@ -163,7 +235,8 @@ pub open spec fn spec_is_loose_form<R>(proof: &PeakProof<R>) -> bool {
 }
 
 impl<R> PeakProof<R> {
-    /// Written leaf count `n = 2^height - unwritten` if `(height, unwritten)` is valid.
+    /// Return the written leaf count `n = 2^height - unwritten`, or `None` if `height >= 64` or
+    /// `unwritten >= 2^height`.
     pub fn written_count(&self) -> (out: Option<u64>)
         ensures
             match out {
@@ -177,7 +250,17 @@ impl<R> PeakProof<R> {
     }
 
     /// Construct a canonical zero-hash full-tree proof (`SeedMode::Prefix`, `hashes = []`)
-    /// covering all `n` leaves (`1 <= n <= MAX_LEAVES`) with `prefix_seeds = cover(0, n)` (§4.2).
+    /// authenticating all `n` written leaves `[0, n)` using `prefix_seeds` (`peaks(n)` seeds,
+    /// typically obtained from [`SequenceTracker::snapshot`](crate::SequenceTracker::snapshot)).
+    ///
+    /// Sets `height = ceil_log2(n)` and `unwritten = 2^height - n`. Does not verify `signature`;
+    /// call [`verify_proof`](crate::verify_proof) if constructing from untrusted inputs.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// Callers must pass `1 <= n <= MAX_LEAVES` (`2^63`, [`MAX_LEAVES`](crate::block::MAX_LEAVES)).
+    /// Passing `n == 0` or `n > MAX_LEAVES` violates the Verus precondition and may underflow or
+    /// shift out of range.
     #[allow(clippy::vec_init_then_push)]
     pub fn full_peak(
         author: PublicKey,
@@ -225,14 +308,19 @@ impl<R> PeakProof<R> {
         }
     }
 
-    /// Whether this proof carries unredacted prefix-wide seeds (`SeedMode::Prefix`).
+    /// Whether this proof carries unredacted prefix-wide seeds (`self.seed_mode == SeedMode::Prefix`).
     pub fn is_prefix_seeds(&self) -> (out: bool)
         ensures out == (self.seed_mode == SeedMode::Prefix),
     {
         matches!(self.seed_mode, SeedMode::Prefix)
     }
 
-    /// Whether this proof is in canonical loose form (§4.2).
+    /// Whether this proof has the canonical single-entry loose-step shape emitted by
+    /// [`Writer`](crate::Writer) (`SeedMode::LooseStep`, minimal `height = ceil_log2(n)`, 1 seed,
+    /// 1 entry at leaf `k = n - 1`, and hidden prefix `[0, k)` when `k > 0`).
+    ///
+    /// Note: checks structural shape only; run [`verify_proof`](crate::verify_proof) to validate
+    /// hash counts and cryptographic authenticity.
     pub fn is_loose_form(&self) -> (out: bool)
         ensures out == spec_is_loose_form(self),
     {
@@ -282,10 +370,18 @@ impl<R> PeakProof<R> {
 
 impl<R: Copy> PeakProof<R> {
     /// Convert a canonical loose-form proof (`SeedMode::LooseStep`, `seeds = [step_seed]`)
-    /// into its §7.2 self-contained 1-leaf fallback proof (`SeedMode::Revealed`, `seeds = [salt[k]]`).
+    /// into a self-contained 1-leaf redacted proof (`SeedMode::Revealed`, `seeds = [salt[k]]`).
     ///
-    /// Keeps `hashes` and `unwritten` unchanged so fallback costs at most `ctz(n)` GGM hashes
-    /// and exposes zero salts for `[0, k)` or `[n, 2^height)`.
+    /// Used automatically by [`SequenceTracker::admit_step`](crate::SequenceTracker::admit_step)
+    /// when a loose commit arrives out of order or fails frontier seed consistency: deriving the
+    /// single leaf salt `salt[k]` takes at most `ctz(n)` GGM hashes, leaves `hashes` and
+    /// `unwritten` unchanged, and discloses zero blinding salts for `[0, k)`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `self.is_loose_form()` **must** be `true` (checked statically for Verus callers). Calling
+    /// this method on a proof that is not in canonical loose form may panic (for example, indexing
+    /// `self.seeds[0]`) or derive a bogus seed.
     #[allow(clippy::vec_init_then_push)]
     pub fn convert_loose_to_fallback(&self) -> (out: Self)
         requires spec_is_loose_form(self),
@@ -387,7 +483,12 @@ impl<R: Copy> PeakProof<R> {
 
 #[cfg(not(verus_keep_ghost))]
 impl<R> PeakProof<R> {
-    /// Map entry references (for example, converting between `Digest` and `u32` member indices).
+    /// Transform revealed entry values in order while leaving all cryptographic proof metadata
+    /// untouched.
+    ///
+    /// Commonly used to translate between standalone `PeakProof<Digest>` proofs and deduplicated
+    /// `PeakProof<u32>` proofs indexing an external digest table (paired with
+    /// [`SliceResolver`](crate::SliceResolver)).
     pub fn map_entries<U>(self, f: impl FnMut(R) -> U) -> PeakProof<U> {
         PeakProof {
             author: self.author,

@@ -1,4 +1,25 @@
-//! GGM binary blinding-salt tree: `derive_subseed`, `SpineCache`, and zero-alloc `BlockSaltCursor` (§3.2, §5).
+//! GGM binary blinding-salt tree: point derivation, spine caching, and streaming cursors.
+//!
+//! Each writer sequence owns a parallel binary Goldreich–Goldwasser–Micali (GGM) PRF tree rooted
+//! at its secret height-64 [`RootSeed`](crate::RootSeed) (`[0, 2^64)`). Every aligned dyadic block
+//! `(h, p)` (`h > 0`) derives two independent 16-octet child [`Seed`] values via keyed BLAKE3:
+//!
+//! - left child `(h - 1, p)` via [`ggm_left`], and
+//! - right child `(h - 1, p + 2^(h - 1))` via [`ggm_right`].
+//!
+//! Height-0 seeds `(0, i)` act as 128-bit leaf blinding salts passed to
+//! [`hash_leaf`](crate::domain::hash_leaf). Revealing the seed for an aligned subtree discloses
+//! all leaf salts inside that subtree while keeping sibling subtrees pseudorandom.
+//!
+//! This module provides three zero-heap-allocation ways to traverse the GGM tree:
+//!
+//! - [`derive_subseed`] — direct top-down derivation in `h_anc - h_sub` hashes.
+//! - [`SpineCache`] — memoizes the active ancestor path keyed by `(height, start)` when deriving
+//!   multiple revealed sub-blocks under a wider [`SeedMode::Prefix`](crate::SeedMode::Prefix) or
+//!   [`SeedMode::LooseStep`](crate::SeedMode::LooseStep) seed (zeroized on [`Drop`]).
+//! - [`BlockSaltCursor`] — iterative left-to-right DFS streaming all `2^h` leaf salts of one
+//!   revealed block in `< 2` amortized hashes per leaf and `< 2 KiB` of stack (zeroized on
+//!   [`Drop`]).
 use crate::block::Peak;
 #[cfg(verus_keep_ghost)]
 use crate::block::{
@@ -26,8 +47,17 @@ pub use verus_proofs::{
 
 verus! {
 
-/// Top-down `O(h_anc - h_sub)` GGM sub-block seed derivation (§3.2 `derive_subseed`).
-/// Supports `h_anc == 64` (with `p_anc == 0`) for deriving from a writer's `RootSeed`.
+/// Derive the GGM [`Seed`] of sub-block `(h_sub, p_sub)` from ancestor `(h_anc, p_anc, s_anc)` in
+/// `h_anc - h_sub` keyed-BLAKE3 compressions.
+///
+/// Passing `h_anc = 64` and `p_anc = 0` derives directly from a writer's height-64 root seed.
+///
+/// # Panics / Preconditions
+///
+/// Callers must ensure:
+/// - `h_sub <= h_anc <= 64`,
+/// - `p_anc == 0` when `h_anc == 64`, and `p_anc + 2^h_anc <= 2^64` when `h_anc < 64`, and
+/// - `[p_sub, p_sub + 2^h_sub)` is an aligned dyadic sub-interval of `[p_anc, p_anc + 2^h_anc)`.
 pub fn derive_subseed(h_anc: u8, p_anc: u64, s_anc: Seed, h_sub: u8, p_sub: u64) -> (out: Seed)
     requires
         h_anc <= 64,
@@ -69,10 +99,14 @@ pub fn derive_subseed(h_anc: u8, p_anc: u64, s_anc: Seed, h_sub: u8, p_sub: u64)
     cur_s
 }
 
-/// Ancestor-spine cache keyed by BOTH `(height, pos)` (§5 Step 5, §2.4 of plan).
+/// Bounded ancestor-spine cache accelerating repeated GGM sub-block derivations under one root
+/// [`Peak`].
 ///
-/// Reuses internal GGM nodes across multiple revealed blocks of a `wide_seeds = true`
-/// proof while matching both height `c` and aligned block position `pos` before hitting.
+/// Reuses intermediate GGM nodes across revealed blocks covered by a wider
+/// [`SeedMode::Prefix`](crate::SeedMode::Prefix) or
+/// [`SeedMode::LooseStep`](crate::SeedMode::LooseStep) seed. Every cache slot verifies both
+/// height and aligned block start `pos[c]` before hitting. Cached seeds are overwritten with zeros
+/// on [`Drop`] (or explicitly via [`SpineCache::zeroize`]).
 pub struct SpineCache {
     root_h: u8,
     root_p: u64,
@@ -108,6 +142,11 @@ impl SpineCache {
         }
     }
 
+    /// Initialize a `SpineCache` rooted at `(root_peak, root_seed)`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `root_peak.is_valid()` must be `true` (`root_peak.height < 64`).
     pub fn new(root_peak: Peak, root_seed: Seed) -> (out: Self)
         requires peak_valid(root_peak),
         ensures
@@ -132,8 +171,13 @@ impl SpineCache {
         }
     }
 
-    /// Derive the seed for aligned sub-block `sub` inside `self.root_peak()`, reusing and
-    /// updating the `(height, pos)` spine cache along the descent path.
+    /// Derive the GGM [`Seed`] for aligned sub-block `sub` inside the root peak, reusing and
+    /// updating cached spine nodes along the descent path.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// Both `sub.is_valid()` and `sub.is_subset_of(&root_peak)` must hold, and this cache must not
+    /// have been cleared with [`SpineCache::zeroize`] since construction.
     pub fn derive(&mut self, sub: Peak) -> (out: Seed)
         requires
             old(self).inv(),
@@ -284,7 +328,8 @@ impl SpineCache {
         cur_s
     }
 
-    /// Explicitly wipe cached seeds (also invoked on `Drop`).
+    /// Zeroize the root seed and all 64 cached spine slots in place (also called automatically on
+    /// [`Drop`]).
     pub fn zeroize(&mut self) {
         crate::trusted::zeroize_boundary::zeroize_seed(&mut self.root_seed.0);
         let mut i: usize = 0;
@@ -299,8 +344,11 @@ impl SpineCache {
     }
 }
 
-/// Zero-allocation iterative DFS cursor streaming all `2^h` leaf salts of a block `(h, p)`
-/// left-to-right using at most 64 stack frames (`< 2 KiB`) (§3.2, §5).
+/// Zero-allocation left-to-right DFS cursor streaming all `2^h` height-0 leaf salts of a [`Peak`].
+///
+/// Uses a fixed 64-frame stack (`< 2 KiB`, zero heap allocations) and performs `2^(h + 1) - 2`
+/// keyed-BLAKE3 compressions across the entire block (`< 2` per leaf). Pending subtree seeds are
+/// zeroized on [`Drop`] (or explicitly via [`BlockSaltCursor::zeroize`]).
 pub struct BlockSaltCursor {
     frames_h: [u8; 64],
     frames_p: [u64; 64],
@@ -322,6 +370,7 @@ impl BlockSaltCursor {
         stack_salts(self.stack_seq())
     }
 
+    /// Construct an exhausted cursor yielding zero salts (`is_empty() == true`).
     pub fn empty() -> (out: Self)
         ensures
             out.inv(),
@@ -339,6 +388,12 @@ impl BlockSaltCursor {
         out
     }
 
+    /// Construct a cursor positioned at the first leaf of `(pk, seed)`, ready to yield `2^pk.height`
+    /// leaf salts left-to-right.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `pk.is_valid()` must be `true`.
     pub fn new(pk: Peak, seed: Seed) -> (out: Self)
         requires peak_valid(pk),
         ensures
@@ -361,6 +416,7 @@ impl BlockSaltCursor {
         out
     }
 
+    /// Return `true` iff all leaf salts of the block have been yielded.
     pub fn is_empty(&self) -> (out: bool)
         requires self.inv(),
         ensures out == (self.remaining_salts().len() == 0),
@@ -376,7 +432,7 @@ impl BlockSaltCursor {
         self.len == 0
     }
 
-    /// Yield the next leaf salt left-to-right in `< 2` amortized BLAKE3 compressions and `O(1)` space.
+    /// Yield the next height-0 leaf salt left-to-right, or `None` once exhausted.
     #[verifier::spinoff_prover]
     pub fn next_salt(&mut self) -> (out: Option<Seed>)
         requires old(self).inv(),
@@ -473,7 +529,8 @@ impl BlockSaltCursor {
         Some(cur_s)
     }
 
-    /// Explicitly wipe pending GGM seeds (also invoked on `Drop`).
+    /// Zeroize all 64 pending seed slots and reset the cursor to empty (also called automatically
+    /// on [`Drop`]).
     pub fn zeroize(&mut self) {
         let mut i: usize = 0;
         while i < 64

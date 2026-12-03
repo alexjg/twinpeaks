@@ -1,4 +1,16 @@
-//! Zero-allocation §5 `MerkleStack` (`<= 64` frames) and §8.1 `TrackedMerkleStack`.
+//! Left-to-right dyadic Merkle stack machines (`MerkleStack` and `TrackedMerkleStack`).
+//!
+//! Twin Peaks folds aligned dyadic subtree hashes left-to-right into a single tree root using a
+//! bounded stack of at most 64 frames: whenever a newly pushed `(height, hash)` matches the height
+//! at the top of the stack, the two sibling subtrees are immediately combined via
+//! [`hash_node`] at `height + 1`, repeating until heights on the stack
+//! are strictly decreasing.
+//!
+//! - [`MerkleStack`] is a fixed-size, zero-heap-allocation stack (`< 2.1 KiB`) used during signing,
+//!   stateless verification, and frontier tracking.
+//! - [`TrackedMerkleStack`] extends the same folding loop by recording every pushed and merged
+//!   `(Peak, NodeHash)` pair so [`slice_proof`](crate::slice_proof) can later emit hidden cover
+//!   hashes for newly excised leaf runs.
 use crate::block::Peak;
 use crate::domain::hash_node;
 use crate::types::{Error, NodeHash};
@@ -20,7 +32,10 @@ pub use verus_proofs::{
 
 verus! {
 
-/// Zero-allocation bounded Merkle stack (`<= 64` frames, `< 2.1 KiB`) (§5, §10).
+/// Zero-allocation bounded Merkle accumulator (`<= 64` frames, `< 2.1 KiB` on the stack).
+///
+/// Feeds aligned dyadic subtree hashes in left-to-right leaf order via
+/// [`MerkleStack::push_and_merge`] and extracts the final tree root via [`MerkleStack::finish`].
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct MerkleStack {
@@ -38,6 +53,7 @@ impl MerkleStack {
         self.len <= 64
     }
 
+    /// Construct an empty `MerkleStack`.
     pub fn new() -> (out: Self)
         ensures
             out.valid(),
@@ -53,6 +69,7 @@ impl MerkleStack {
         out
     }
 
+    /// Number of unmerged subtree frames currently on the stack (`0..=64`).
     pub fn len(&self) -> (out: usize)
         requires self.valid(),
         ensures out as nat == self.view().len(),
@@ -60,6 +77,7 @@ impl MerkleStack {
         self.len
     }
 
+    /// Return `true` iff no frames have been pushed yet.
     pub fn is_empty(&self) -> (out: bool)
         requires self.valid(),
         ensures out == (self.view().len() == 0),
@@ -67,10 +85,17 @@ impl MerkleStack {
         self.len == 0
     }
 
-    /// Exact §5 `push_and_merge(stack, h, x)`.
+    /// Push a subtree `(height, hash)` and iteratively merge equal-height left siblings via
+    /// [`hash_node`].
     ///
-    /// Returns `Err(Error::InvalidPeak)` only if a malformed proof attempts to merge past
-    /// height 63 or push beyond capacity 64.
+    /// # Preconditions
+    ///
+    /// `height` must be `< 64` (verified statically for Verus callers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidPeak`] if merging would exceed height 63 or overflow the 64-frame
+    /// stack capacity (which only happens if blocks are fed out of valid dyadic tiling order).
     pub fn push_and_merge(&mut self, height: u8, hash: NodeHash) -> (out: Result<(), Error>)
         requires
             old(self).valid(),
@@ -125,7 +150,7 @@ impl MerkleStack {
         Ok(())
     }
 
-    /// Extract the sole `(height, root)` entry at the end of §5 verification (Step 7).
+    /// Return `Some(root)` iff the stack has collapsed to a single frame at `expected_height`.
     pub fn finish(&self, expected_height: u8) -> (out: Option<NodeHash>)
         requires self.valid(),
         ensures
@@ -144,7 +169,10 @@ impl MerkleStack {
     }
 }
 
-/// Instrumented §8.1 Step 1 stack machine recording every pushed and merged `(Peak, NodeHash)`.
+/// Instrumented Merkle stack recording every pushed and merged `(Peak, NodeHash)` pair.
+///
+/// Used by [`slice_proof`](crate::slice_proof) to materialize aligned hidden subtree hashes over
+/// newly excised runs without re-traversing the tree.
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct TrackedMerkleStack {
     peaks: [Peak; 64],
@@ -166,6 +194,7 @@ impl TrackedMerkleStack {
         self.len <= 64
     }
 
+    /// Construct an empty `TrackedMerkleStack`.
     pub fn new() -> (out: Self)
         ensures
             out.valid(),
@@ -182,6 +211,16 @@ impl TrackedMerkleStack {
         out
     }
 
+    /// Push `(peak, hash)`, recording it and every merged ancestor `(Peak, NodeHash)` produced
+    /// along the upward merge chain.
+    ///
+    /// # Preconditions
+    ///
+    /// `peak.height` must be `< 64`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidPeak`] if merging exceeds height 63 or stack capacity 64.
     pub fn push_and_merge(&mut self, peak: Peak, hash: NodeHash) -> (out: Result<(), Error>)
         requires
             old(self).valid(),
@@ -248,6 +287,7 @@ impl TrackedMerkleStack {
         Ok(())
     }
 
+    /// Look up the [`NodeHash`] previously recorded for aligned block `target`, if any.
     pub fn lookup(&self, target: Peak) -> (out: Option<NodeHash>)
         ensures
             match out {
@@ -277,6 +317,7 @@ impl TrackedMerkleStack {
         None
     }
 
+    /// Return `Some(root)` iff the stack has collapsed to a single frame at `expected_height`.
     pub fn finish(&self, expected_height: u8) -> (out: Option<NodeHash>)
         requires self.valid(),
         ensures

@@ -1,4 +1,43 @@
-//! Dyadic peaks, minimal aligned covers (`CoverIter`), and `peaks(n)` (§1, §3.2).
+//! Aligned dyadic intervals (`Peak`), minimal interval covers (`CoverIter`), and prefix peaks.
+//!
+//! Both the binary Merkle tree and the GGM blinding-salt tree in Twin Peaks address subtrees by
+//! aligned **dyadic intervals** (`Peak { height, start }`), representing leaf indices
+//! `[start, start + 2^height)` where `2^height` divides `start` and `start + 2^height < 2^64`.
+//!
+//! Any contiguous leaf range `[pos, pos + rem)` decomposes uniquely left-to-right into a minimal
+//! sequence of aligned dyadic blocks (`cover(pos, rem)`), streamed in `O(1)` memory by
+//! [`CoverIter`]:
+//!
+//! - For a prefix `[0, n)`, [`peaks`]`(n) = cover(0, n)` yields `popcount(n)` blocks in strictly
+//!   decreasing height order (matching the `1`-bits of `n`).
+//! - Appending the `n`-th leaf (at index `n - 1`) completes [`step_block`]`(n)`, the last block of
+//!   `peaks(n)`, with height `ctz(n)`.
+//! - Any arbitrary hidden or revealed run `[pos, pos + c)` in a [`PeakProof`](crate::PeakProof)
+//!   has at most `2 * height` blocks in its minimal dyadic cover.
+//!
+//! # Examples
+//!
+//! ```
+//! use twinpeaks::block::{CoverIter, Peak, peaks, step_block, tree_height};
+//!
+//! // Prefix cover of n = 7 = 4 + 2 + 1:
+//! let p7 = peaks(7);
+//! assert_eq!(
+//!     p7.as_slice(),
+//!     &[
+//!         Peak { height: 2, start: 0 }, // [0, 4)
+//!         Peak { height: 1, start: 4 }, // [4, 6)
+//!         Peak { height: 0, start: 6 }, // [6, 7)
+//!     ]
+//! );
+//! assert_eq!(step_block(7), Peak { height: 0, start: 6 });
+//! assert_eq!(step_block(8), Peak { height: 3, start: 0 });
+//! assert_eq!(tree_height(7), 3);
+//!
+//! // Arbitrary non-zero-aligned run [3, 8) (pos = 3, rem = 5):
+//! let blocks: Vec<Peak> = CoverIter::new(3, 5).collect();
+//! assert_eq!(blocks, vec![Peak { height: 0, start: 3 }, Peak { height: 2, start: 4 }]);
+//! ```
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -20,20 +59,27 @@ pub use verus_proofs::{
 
 verus! {
 
-/// Maximum leaf count supported in one plain Merkle tree sequence (`2^63`).
-/// Every leaf index `k < MAX_LEAVES` and every tree size `2^H <= MAX_LEAVES < 2^64` fits in `u64`.
+/// Maximum written leaf count supported in a single writer sequence (`2^63`).
+///
+/// Bounding sequences by `2^63` guarantees that every leaf index `k < MAX_LEAVES` and every padded
+/// tree capacity `2^H <= MAX_LEAVES` fits in an unsigned 64-bit integer without overflow.
 pub const MAX_LEAVES: u64 = 1u64 << 63;
 
-/// An aligned dyadic interval `[start, start + 2^height)` (§1).
+/// An aligned dyadic leaf interval `[start, start + 2^height)`.
+///
+/// Valid peaks satisfy `height < 64`, `start % 2^height == 0`, and `start + 2^height < 2^64`
+/// (checked by [`Peak::is_valid`] and enforced by [`Peak::new`]).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Peak {
+    /// Binary subtree height (`0` for a single leaf, `height < 64` for valid peaks).
     pub height: u8,
+    /// Inclusive starting leaf index, aligned to a multiple of `2^height`.
     pub start: u64,
 }
 
 impl Peak {
-    /// Validate `height < 64`, `2^height ∣ start`, and `start + 2^height < 2^64`.
+    /// Return `true` iff `height < 64`, `2^height` divides `start`, and `start + 2^height < 2^64`.
     pub fn is_valid(&self) -> (out: bool)
         ensures out == peak_valid(*self),
     {
@@ -53,7 +99,7 @@ impl Peak {
         self.start <= u64::MAX - size
     }
 
-    /// Construct a validated `Peak`.
+    /// Construct a validated `Peak`, returning `None` if alignment or `u64` bounds fail.
     pub fn new(height: u8, start: u64) -> (out: Option<Self>)
         ensures
             match out {
@@ -69,7 +115,11 @@ impl Peak {
         }
     }
 
-    /// Number of leaves `2^height` covered by this peak.
+    /// Number of leaves `2^height` spanned by this peak.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `self.height` must be `< 64` (always true when `self.is_valid()`).
     pub fn size(&self) -> (out: u64)
         requires self.height < 64,
         ensures out as nat == peak_size(*self),
@@ -78,7 +128,11 @@ impl Peak {
         1u64 << self.height
     }
 
-    /// Exclusive upper leaf bound `start + 2^height` (always fits in `u64` for valid peaks).
+    /// Exclusive upper leaf bound `start + 2^height`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `self.is_valid()` must be `true` so `start + 2^height` does not overflow `u64`.
     pub fn end_excl(&self) -> (out: u64)
         requires peak_valid(*self),
         ensures out as nat == peak_end_excl(*self),
@@ -91,6 +145,10 @@ impl Peak {
     }
 
     /// Inclusive upper leaf index `start + 2^height - 1`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `self.is_valid()` must be `true`.
     pub fn end_incl(&self) -> (out: u64)
         requires peak_valid(*self),
         ensures out as nat == peak_end_excl(*self) - 1,
@@ -99,7 +157,11 @@ impl Peak {
         self.end_excl() - 1
     }
 
-    /// Whether leaf index `idx` lies in `[start, start + 2^height)`.
+    /// Return `true` iff leaf index `idx` lies in `[start, start + 2^height)`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `self.is_valid()` must be `true`.
     pub fn contains_index(&self, idx: u64) -> (out: bool)
         requires peak_valid(*self),
         ensures out == peak_contains(*self, idx as nat),
@@ -107,7 +169,11 @@ impl Peak {
         idx >= self.start && idx < self.end_excl()
     }
 
-    /// Whether `self` is a sub-interval of `anc`.
+    /// Return `true` iff `self` is a sub-interval of `anc`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// Both `self.is_valid()` and `anc.is_valid()` must be `true`.
     pub fn is_subset_of(&self, anc: &Peak) -> (out: bool)
         requires peak_valid(*self), peak_valid(*anc),
         ensures out == peak_subset(*self, *anc),
@@ -116,7 +182,14 @@ impl Peak {
     }
 }
 
-/// Largest `h < 64` such that `2^h ∣ pos` and `2^h <= rem` (for `rem >= 1`) (§3.2).
+/// Compute the largest `h < 64` such that `2^h` divides `pos` and `2^h <= rem`.
+///
+/// Selects the height of the leftmost maximal aligned dyadic block starting at `pos` that fits
+/// inside `[pos, pos + rem)`.
+///
+/// # Preconditions
+///
+/// `rem` must be `>= 1` (for `rem == 0`, returns `0`).
 pub fn step_height(pos: u64, rem: u64) -> (out: u8)
     requires rem >= 1,
     ensures
@@ -187,15 +260,26 @@ pub fn step_height(pos: u64, rem: u64) -> (out: u8)
     h
 }
 
-/// Zero-allocation iterator over the minimal aligned dyadic cover `cover(pos, rem)` (§3.2).
+/// Zero-allocation iterator over the minimal aligned dyadic cover `cover(pos, rem)`.
+///
+/// Yields the unique left-to-right sequence of maximal aligned [`Peak`] blocks tiling
+/// `[pos, pos + rem)` in `O(1)` stack space. Implements [`Iterator<Item = Peak>`](core::iter::Iterator)
+/// in normal Rust builds and exposes [`CoverIter::next_peak`] for Verus callers.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct CoverIter {
+    /// Current start leaf index of the remaining untiled suffix.
     pub pos: u64,
+    /// Number of leaves remaining to cover starting at `pos`.
     pub rem: u64,
 }
 
 impl CoverIter {
+    /// Create an iterator covering `[pos, pos + rem)`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `pos + rem` must not overflow `u64` (`pos as u128 + rem as u128 <= u64::MAX as u128`).
     pub fn new(pos: u64, rem: u64) -> (out: Self)
         requires (pos as nat) + (rem as nat) < pow2(64),
         ensures
@@ -209,7 +293,13 @@ impl CoverIter {
         spec_cover(self.pos as nat, self.rem as nat)
     }
 
-    /// Yield the next aligned block of `cover(pos, rem)` in `O(1)` space.
+    /// Advance the cursor and yield the next aligned [`Peak`] of `cover(pos, rem)`, or `None`
+    /// when `self.rem == 0`.
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// `self.pos + self.rem` must fit in `u64` (preserved automatically when constructed via
+    /// [`CoverIter::new`] with valid bounds).
     pub fn next_peak(&mut self) -> (out: Option<Peak>)
         requires (old(self).pos as nat) + (old(self).rem as nat) < pow2(64),
         ensures
@@ -250,7 +340,7 @@ impl CoverIter {
     }
 }
 
-/// Fixed-capacity stack array holding `peaks(n)` (`<= 64` active peaks, tallest first).
+/// Fixed-capacity stack buffer holding up to 64 [`Peak`] blocks (such as `peaks(n)`).
 #[derive(Clone, Copy)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Peaks {
@@ -267,6 +357,7 @@ impl Peaks {
         self.entries@.take(self.len as int)
     }
 
+    /// Number of active peaks stored (`0..=64`).
     pub fn len(&self) -> (out: usize)
         requires self.valid(),
         ensures out as nat == self.view().len(),
@@ -274,6 +365,7 @@ impl Peaks {
         self.len
     }
 
+    /// Return `true` iff this collection contains zero peaks (`n == 0`).
     pub fn is_empty(&self) -> (out: bool)
         requires self.valid(),
         ensures out == (self.view().len() == 0),
@@ -281,6 +373,11 @@ impl Peaks {
         self.len == 0
     }
 
+    /// Return the `idx`-th [`Peak`].
+    ///
+    /// # Panics / Preconditions
+    ///
+    /// Panics if `idx >= self.len()`.
     pub fn get(&self, idx: usize) -> (out: Peak)
         requires
             self.valid(),
@@ -290,7 +387,11 @@ impl Peaks {
         self.entries[idx]
     }
 
-    /// Construct a 1-element `Peaks` holding `[pk]`.
+    /// Construct a 1-element `Peaks` containing `[pk]`.
+    ///
+    /// # Preconditions
+    ///
+    /// `pk.is_valid()` must be `true`.
     pub fn singleton(pk: Peak) -> (out: Self)
         requires peak_valid(pk),
         ensures
@@ -311,7 +412,13 @@ impl Peaks {
     }
 }
 
-/// Smallest tree height `H < 64` such that `2^H >= n` (for `1 <= n <= MAX_LEAVES`).
+/// Compute the minimal binary Merkle tree height `H = ceil_log2(n)` (`0 <= H <= 63`) such that
+/// `n <= 2^H`.
+///
+/// # Preconditions
+///
+/// `1 <= n <= MAX_LEAVES` (`2^63`). (For `n == 0`, returns `0`; for `n > MAX_LEAVES`, saturates at
+/// `63`.)
 pub fn tree_height(n: u64) -> (out: u8)
     requires
         n >= 1,
@@ -353,7 +460,15 @@ pub fn tree_height(n: u64) -> (out: u8)
     h
 }
 
-/// Newly completed aligned dyadic block ending at `n`: `(ctz(n), n - 2^ctz(n))` (for `1 <= n <= MAX_LEAVES`).
+/// Return the newly completed aligned dyadic block ending at `n`:
+/// `Peak { height: ctz(n), start: n - 2^ctz(n) }`.
+///
+/// This is always the last block of [`peaks`]`(n)` and contains leaf `n - 1` as its rightmost
+/// leaf.
+///
+/// # Panics / Preconditions
+///
+/// `1 <= n <= MAX_LEAVES` (`2^63`). Passing `n == 0` underflows `n - 1`.
 pub fn step_block(n: u64) -> (out: Peak)
     requires
         n >= 1,
@@ -371,7 +486,8 @@ pub fn step_block(n: u64) -> (out: Peak)
     Peak { height: h, start: n - sz }
 }
 
-/// Compute `peaks(n) = cover(0, n)` into a stack-allocated `Peaks` array (tallest first, `<= 64`).
+/// Compute `peaks(n) = cover(0, n)` into a stack-allocated [`Peaks`] buffer (`popcount(n)` blocks,
+/// tallest first, zero heap allocations).
 pub fn peaks(n: u64) -> (out: Peaks)
     ensures
         out.valid(),
@@ -434,6 +550,8 @@ impl Iterator for CoverIter {
 
 #[cfg(not(verus_keep_ghost))]
 impl Peaks {
+    /// Borrow the active peaks as a contiguous slice `&[Peak]` (ordered tallest-first for
+    /// [`peaks`]`(n)`).
     pub fn as_slice(&self) -> &[Peak] {
         &self.entries[..self.len]
     }

@@ -1,4 +1,34 @@
-//! Domain-separated keyed BLAKE3 primitives (§2.2, §3.2–§3.4).
+//! Domain-separated keyed-BLAKE3 hash primitives and application [`Domain`] keys.
+//!
+//! Every hash in Twin Peaks uses BLAKE3 in 32-octet keyed mode (`blake3::keyed_hash`). Six fixed
+//! internal keys separate Merkle leaves, internal Merkle nodes, unwritten padding, sequence IDs,
+//! and left/right GGM tree branches; a seventh key (`Domain`) binds root signing messages to an
+//! application-specific context string so signatures from one protocol can never verify under
+//! another.
+//!
+//! | Constant / Type | Key derivation | Message layout | Input size |
+//! | --- | --- | --- | ---: |
+//! | [`K_LEAF`] | `derive_key("twinpeaks-v1 leaf", b"")` | `digest(32) \|\| salt(16)` | 48 B |
+//! | [`K_NODE`] | `derive_key("twinpeaks-v1 node", b"")` | `left(32) \|\| right(32)` | 64 B |
+//! | [`K_UNWRITTEN`] | `derive_key("twinpeaks-v1 unwritten", b"")` | `""` | 0 B |
+//! | [`K_SEQ`] | `derive_key("twinpeaks-v1 seq", b"")` | `k_root(16)` | 16 B |
+//! | [`K_GGM_L`] | `derive_key("twinpeaks-v1 ggm-left", b"")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 B |
+//! | [`K_GGM_R`] | `derive_key("twinpeaks-v1 ggm-right", b"")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 B |
+//! | [`Domain`] | `derive_key("twinpeaks-v1 root", context)` | `root(32) \|\| seq_id(16) \|\| BE1(height)` | 49 B |
+//!
+//! Every message is at most 64 octets, so each primitive call executes a single BLAKE3 block
+//! compression. Seeds, leaf salts, and sequence IDs truncate the 32-octet digest to its first 16
+//! octets (`[0..16]`).
+//!
+//! # Examples
+//!
+//! ```
+//! use twinpeaks::Domain;
+//!
+//! // Applications sharing Ed25519 keys across protocols should bind a distinct context:
+//! let app_domain = Domain::from_context(b"my-commit-graph-v1");
+//! assert_ne!(app_domain, Domain::DEFAULT);
+//! ```
 use crate::trusted::blake3_boundary;
 #[cfg(verus_keep_ghost)]
 use crate::trusted::blake3_boundary::keyed_digest;
@@ -10,58 +40,67 @@ use vstd::prelude::*;
 
 verus! {
 
-/// `blake3::derive_key("twinpeaks-v1 leaf", b"")`
+/// Fixed 32-octet BLAKE3 key for blinded Merkle leaves: `blake3::derive_key("twinpeaks-v1 leaf", b"")`.
 pub const K_LEAF: [u8; 32] = [
     67, 231, 48, 52, 95, 191, 51, 211, 128, 225, 126, 46, 213, 220, 177, 95, 24, 227, 87, 220,
     82, 96, 228, 131, 176, 195, 115, 241, 196, 104, 45, 82,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 node", b"")`
+/// Fixed 32-octet BLAKE3 key for internal Merkle nodes: `blake3::derive_key("twinpeaks-v1 node", b"")`.
 pub const K_NODE: [u8; 32] = [
     54, 180, 1, 18, 179, 59, 54, 32, 55, 195, 14, 86, 117, 42, 218, 107, 80, 40, 238, 84, 89, 235,
     90, 188, 113, 155, 145, 136, 129, 19, 184, 68,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 unwritten", b"")`
+/// Fixed 32-octet BLAKE3 key for unwritten padding leaves: `blake3::derive_key("twinpeaks-v1 unwritten", b"")`.
 pub const K_UNWRITTEN: [u8; 32] = [
     192, 95, 46, 40, 149, 5, 225, 6, 253, 19, 41, 18, 168, 141, 215, 106, 207, 169, 175, 92, 138,
     238, 47, 179, 175, 135, 50, 229, 177, 27, 186, 210,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 seq", b"")`
+/// Fixed 32-octet BLAKE3 key for public [`SequenceId`] derivation: `blake3::derive_key("twinpeaks-v1 seq", b"")`.
 pub const K_SEQ: [u8; 32] = [
     166, 138, 76, 29, 209, 134, 142, 2, 212, 222, 199, 121, 58, 113, 25, 138, 98, 171, 185, 19,
     56, 64, 126, 191, 101, 144, 7, 40, 99, 174, 134, 121,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 ggm-left", b"")`
+/// Fixed 32-octet BLAKE3 key for left-child GGM derivation: `blake3::derive_key("twinpeaks-v1 ggm-left", b"")`.
 pub const K_GGM_L: [u8; 32] = [
     9, 178, 174, 33, 67, 31, 183, 33, 196, 193, 199, 0, 200, 223, 21, 80, 229, 105, 50, 170, 29,
     145, 196, 47, 64, 136, 124, 158, 5, 21, 159, 135,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 ggm-right", b"")`
+/// Fixed 32-octet BLAKE3 key for right-child GGM derivation: `blake3::derive_key("twinpeaks-v1 ggm-right", b"")`.
 pub const K_GGM_R: [u8; 32] = [
     56, 66, 165, 26, 56, 114, 147, 106, 130, 84, 91, 187, 214, 99, 201, 12, 177, 35, 127, 50, 171,
     73, 50, 212, 93, 159, 173, 171, 147, 201, 206, 43,
 ];
 
-/// `blake3::derive_key("twinpeaks-v1 root", b"")`
+/// Default 32-octet root-signing BLAKE3 key: `blake3::derive_key("twinpeaks-v1 root", b"")`.
 pub const K_SIGN_DEFAULT: [u8; 32] = [
     86, 189, 75, 222, 218, 137, 15, 35, 65, 239, 196, 116, 53, 141, 165, 231, 141, 118, 78, 72, 97,
     162, 135, 77, 174, 48, 120, 183, 87, 29, 17, 130,
 ];
 
-/// Application domain separator key `K_SIGN(D) = derive_key("twinpeaks-v1 root", app_domain)` (§2.2).
+/// Application domain-separator key binding Ed25519 root signatures to a specific protocol.
+///
+/// Wraps the 32-octet keyed-BLAKE3 key `blake3::derive_key("twinpeaks-v1 root", context)` used by
+/// [`hash_sign`]. Proofs signed under one `Domain` fail verification with
+/// [`Error::InvalidSignature`](crate::Error::InvalidSignature) under any other `Domain`.
+///
+/// Applications that may share Ed25519 keys with other protocols should derive a dedicated domain
+/// via [`Domain::from_context`] rather than using [`Domain::DEFAULT`].
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Domain(pub [u8; 32]);
 
 impl Domain {
-    /// Default Twin Peaks domain (`app_domain = b""`).
+    /// Default Twin Peaks domain derived from the empty context (`b""`, equal to [`K_SIGN_DEFAULT`]).
     pub const DEFAULT: Self = Self(K_SIGN_DEFAULT);
 
-    /// Construct a `Domain` directly from a precomputed 32-octet `K_SIGN(D)` key.
+    /// Construct a `Domain` directly from a precomputed 32-octet `derive_key("twinpeaks-v1 root", context)` output.
+    ///
+    /// Useful for defining `const` application domains without recomputing `derive_key` at runtime.
     pub const fn from_raw_key(key: [u8; 32]) -> (out: Self)
         ensures out.0 == key,
     {
@@ -158,7 +197,8 @@ fn be8_bytes(x: u64) -> (out: [u8; 8])
     out
 }
 
-/// `H(0, i) = BLAKE3_KEYED(K_LEAF, digest || salt)` (§3.3).
+/// Hash a written leaf [`Digest`] blinded by its 16-octet leaf `salt`:
+/// `BLAKE3_KEYED(K_LEAF, digest || salt)`.
 pub fn hash_leaf(digest: &Digest, salt: &Seed) -> (out: NodeHash)
     ensures out == spec_hash_leaf(*digest, *salt),
 {
@@ -188,7 +228,8 @@ pub fn hash_leaf(digest: &Digest, salt: &Seed) -> (out: NodeHash)
     NodeHash(blake3_boundary::keyed_hash(&K_LEAF, &buf))
 }
 
-/// `H(h, p) = BLAKE3_KEYED(K_NODE, left || right)` (§3.3).
+/// Hash two sibling Merkle nodes into their parent:
+/// `BLAKE3_KEYED(K_NODE, left || right)`.
 pub fn hash_node(left: &NodeHash, right: &NodeHash) -> (out: NodeHash)
     ensures out == spec_hash_node(*left, *right),
 {
@@ -218,7 +259,8 @@ pub fn hash_node(left: &NodeHash, right: &NodeHash) -> (out: NodeHash)
     NodeHash(blake3_boundary::keyed_hash(&K_NODE, &buf))
 }
 
-/// `UNWRITTEN[0] = BLAKE3_KEYED(K_UNWRITTEN, "")` (§3.3).
+/// Compute the height-0 unwritten padding leaf hash:
+/// `UNWRITTEN[0] = BLAKE3_KEYED(K_UNWRITTEN, b"")`.
 pub fn hash_unwritten_leaf() -> (out: NodeHash)
     ensures out == spec_unwritten_hash(0),
 {
@@ -227,7 +269,13 @@ pub fn hash_unwritten_leaf() -> (out: NodeHash)
     NodeHash(blake3_boundary::keyed_hash(&K_UNWRITTEN, &empty))
 }
 
-/// Advance an unwritten subtree hash from `cur_h` up to `target_h` (`cur_h <= target_h < 64`).
+/// Iteratively hash an unwritten subtree digest from height `cur_h` up to `target_h` via
+/// `UNWRITTEN[h + 1] = hash_node(UNWRITTEN[h], UNWRITTEN[h])`.
+///
+/// # Preconditions
+///
+/// Callers must ensure `cur_h <= target_h < 64` and `cur_val == unwritten_hash(cur_h)`.
+/// If `cur_h > target_h`, this function returns `cur_val` unchanged without panicking.
 pub fn advance_unwritten_hash(cur_h: u8, cur_val: NodeHash, target_h: u8) -> (out: NodeHash)
     requires
         cur_h <= target_h,
@@ -251,7 +299,15 @@ pub fn advance_unwritten_hash(cur_h: u8, cur_val: NodeHash, target_h: u8) -> (ou
     val
 }
 
-/// Compute `UNWRITTEN[h]` for any height `h < 64` (§3.3).
+/// Compute the static Merkle hash `UNWRITTEN[h]` of a completely unwritten aligned subtree of
+/// height `h`.
+///
+/// Defined recursively by `UNWRITTEN[0] = hash_unwritten_leaf()` and
+/// `UNWRITTEN[h] = hash_node(UNWRITTEN[h - 1], UNWRITTEN[h - 1])`.
+///
+/// # Preconditions
+///
+/// Callers must pass `h < 64` (verified statically for Verus callers).
 pub fn unwritten_hash(h: u8) -> (out: NodeHash)
     requires h < 64,
     ensures out == spec_unwritten_hash(h as nat),
@@ -260,7 +316,8 @@ pub fn unwritten_hash(h: u8) -> (out: NodeHash)
     advance_unwritten_hash(0, base, h)
 }
 
-/// `M(D, seq_id, h) = BLAKE3_KEYED(K_SIGN(D), root || seq_id || BE1(h))` (§3.4).
+/// Compute the 32-octet root signing message signed by Ed25519:
+/// `BLAKE3_KEYED(domain, root || seq_id || [height])`.
 pub fn hash_sign(
     domain: &Domain,
     root: &NodeHash,
@@ -296,7 +353,8 @@ pub fn hash_sign(
     blake3_boundary::keyed_hash(&domain.0, &buf)
 }
 
-/// `seq_id = BLAKE3_KEYED(K_SEQ, k_root)[0..16]` (§3.1).
+/// Derive the public 16-octet [`SequenceId`] from a secret 16-octet root seed:
+/// `BLAKE3_KEYED(K_SEQ, k_root)[0..16]`.
 pub fn hash_seq(k_root: &[u8; 16]) -> (out: SequenceId)
     ensures out == spec_hash_seq(*k_root),
 {
@@ -337,14 +395,16 @@ fn ggm_step(key: &[u8; 32], seed: &Seed, child_h: u8, child_p: u64) -> (out: See
     Seed(first16(&digest))
 }
 
-/// `seed(child_h, child_p) = BLAKE3_KEYED(K_GGM_L, seed || BE1(child_h) || BE8(child_p))[0..16]` (§3.2).
+/// Derive the left child GGM seed at `(child_h, child_p)` from parent `seed`:
+/// `BLAKE3_KEYED(K_GGM_L, seed || [child_h] || child_p.to_be_bytes())[0..16]`.
 pub fn ggm_left(seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
     ensures out == spec_ggm_left(*seed, child_h, child_p),
 {
     ggm_step(&K_GGM_L, seed, child_h, child_p)
 }
 
-/// `seed(child_h, child_p) = BLAKE3_KEYED(K_GGM_R, seed || BE1(child_h) || BE8(child_p))[0..16]` (§3.2).
+/// Derive the right child GGM seed at `(child_h, child_p)` from parent `seed`:
+/// `BLAKE3_KEYED(K_GGM_R, seed || [child_h] || child_p.to_be_bytes())[0..16]`.
 pub fn ggm_right(seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
     ensures out == spec_ggm_right(*seed, child_h, child_p),
 {
@@ -355,8 +415,11 @@ pub fn ggm_right(seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
 
 #[cfg(not(verus_keep_ghost))]
 impl Domain {
-    /// Derive a domain separator key for an application context string:
+    /// Derive an application-specific [`Domain`] from an arbitrary context byte string via
     /// `blake3::derive_key("twinpeaks-v1 root", context)`.
+    ///
+    /// Passing `b""` produces [`Domain::DEFAULT`]. Any non-empty protocol identifier (such as
+    /// `b"stockfoil-v1"`) isolates signatures from all other protocols using the same Ed25519 key.
     pub fn from_context(context: &[u8]) -> Self {
         Self(blake3::derive_key("twinpeaks-v1 root", context))
     }
