@@ -1,4 +1,4 @@
-//! Stateless single-pass proof verification (`verify_proof` and budgeted `ProofVerifier`).
+//! Stateless verification of loose-commit, fragment, and fork proofs ([`verify_proof`], [`ProofVerifier`]).
 //!
 //! A single left-to-right verification pass authenticates every [`PeakProof`] variant—canonical
 //! loose commits (`SeedMode::LooseStep`), full-prefix proofs (`SeedMode::Prefix`), boundary slices,

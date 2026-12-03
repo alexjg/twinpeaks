@@ -1,4 +1,4 @@
-//! Keyless third-party proof slicing and cryptographic redaction (`slice_proof`).
+//! Splitting proofs across fragment boundaries and redacting forks without the private key ([`slice_proof`]).
 //!
 //! Any party holding a [`PeakProof`]—without the author's Ed25519 private key or [`RootSeed`](crate::RootSeed)—can
 //! restrict the proof to any non-empty subset of its currently revealed leaves in

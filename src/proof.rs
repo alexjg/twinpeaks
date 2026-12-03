@@ -1,4 +1,4 @@
-//! Proof representation (`PeakProof`), seed modes (`SeedMode`), and adoption metadata.
+//! Universal commit-sequence proof ([`PeakProof`]), seed modes ([`SeedMode`]), and adoption records.
 //!
 //! Every Twin Peaks proof—whether freshly emitted for a single incremental commit, compacted over
 //! an entire sequence prefix, sliced along a fragment boundary, or cryptographically redacted on a

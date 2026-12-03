@@ -1,4 +1,4 @@
-//! Keyless third-party compaction: peak reunification (`reunite_peak`) and greedy cover selection.
+//! Merging split fragment slices back into zero-hash proofs ([`reunite_peak`]) and cover selection.
 //!
 //! When an author sequence is split across multiple transport bundles using non-redacting boundary
 //! slices (`redact = false` in [`slice_proof`](crate::slice_proof)), each slice retains

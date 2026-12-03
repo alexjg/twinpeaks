@@ -1,4 +1,4 @@
-//! Core fixed-width cryptographic value types and error enum.
+//! Core commit, author, sequence, seed, and signature value types, plus [`Error`].
 //!
 //! Twin Peaks authenticates sequences of opaque 32-octet [`Digest`] leaves under an author's
 //! 32-octet Ed25519 [`PublicKey`]. Each [`Writer`](crate::Writer) instance generates a fresh,

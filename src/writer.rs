@@ -1,4 +1,4 @@
-//! Ephemeral single-process [`Writer`] state and keyless two-phase signing.
+//! Per-session commit signing ([`Writer`]), multi-tab adoption, and two-phase signing.
 //!
 //! Each process signing for an author (such as a browser tab, CLI invocation, or worker) creates an
 //! independent [`Writer`] backed by a fresh random [`RootSeed`]. On each step, the writer appends zero

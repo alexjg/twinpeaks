@@ -1,4 +1,4 @@
-//! Receiver-side frontier tracking (`SequenceTracker`), non-blocking step admission, and snapshots.
+//! Receiver-side sequence tracking ([`SequenceTracker`]) for folding loose commits into fragments.
 //!
 //! While any [`PeakProof`] can be verified statelessly via [`verify_proof`](crate::verify_proof),
 //! receivers that observe a stream of incremental commits from an `(author, seq_id)` pair can
