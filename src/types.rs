@@ -15,8 +15,9 @@
 //!   or derived deterministically from an Ed25519 signing key.
 //! - **Conditionally disclosed:** [`Seed`] values inside a [`PeakProof`](crate::PeakProof) reveal
 //!   blinding salts *only* for the dyadic subtrees covered by those seeds; slicing with
-//!   `redact = true` replaces wider ancestor seeds with narrower revealed-block seeds and zeroizes
-//!   the intermediates so excised leaves remain blinded by 128-bit salts.
+//!   `redact = true` replaces wider ancestor seeds with narrower revealed-block seeds so excised
+//!   leaves remain blinded by 128-bit salts, provided every unredacted copy is then destroyed.
+//!   These seeds are ordinary data: only [`RootSeed`] is wiped from memory by this crate.
 //! - **Public:** [`Digest`], [`NodeHash`], [`PublicKey`], [`Signature`], and [`SequenceId`].
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;

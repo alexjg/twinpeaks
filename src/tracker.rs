@@ -215,6 +215,8 @@ fn fold_frontier_root(
         height < 64,
         (n as nat) + (unwritten as nat) == pow2(height as nat),
         forall|i: int| 0 <= i < len ==> peak_valid(frontier[i].peak),
+    ensures
+        out is Some ==> (pad is Some <==> unwritten > 0),
 {
     proof {
         pow2_u64_shift(height);
@@ -248,6 +250,7 @@ impl SequenceTracker {
         &&& (self.n > 0 ==> (
             spec_tree_bounds(self.latest_height, self.latest_unwritten)
             && self.n as nat == spec_written_count(self.latest_height, self.latest_unwritten)
+            && (self.latest_pad is Some <==> self.latest_unwritten > 0)
         ))
         &&& forall|i: int| 0 <= i < self.len ==> peak_valid(self.frontier[i].peak)
     }
@@ -325,6 +328,7 @@ impl SequenceTracker {
                     &&& spec_tree_bounds(snap.height, snap.unwritten)
                     &&& snap.count as nat == spec_written_count(snap.height, snap.unwritten)
                     &&& snap.seeds@.len() == self.len_spec()
+                    &&& (snap.pad is Some <==> snap.unwritten > 0)
                 }
                 None => self.count_spec() == 0,
             },

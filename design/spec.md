@@ -548,9 +548,9 @@ and `redact: bool`:
      `pad' = pad`, and keep `seeds = cover(0, n)`.
    - `redact == true`: set `seed_mode = Revealed`, `unwritten' = 0`,
      `pad' = None`, derive `seed(b)` for each block `b` of `cover(x, c)` in
-     each output revealed run, and **zeroize every input and intermediate seed
-     (and the working copy of `pad`)**. The padding hashes survive only inside
-     the hidden-suffix hashes of step 3.
+     each output revealed run, and omit every wider seed and `pad` from the
+     output. The padding hashes survive only inside the hidden-suffix hashes
+     of step 3.
 
 ### 8.2 Compaction (assembling and reuniting trees)
 
@@ -570,7 +570,13 @@ To fork an admitted history to an ancestor-closed commit set `D`:
 2. Drop items disjoint from `D`.
 3. Decompose straddling fragments inside `D` and slice all covering proofs with
    `redact = true`, setting `seed_mode = Revealed`, `unwritten = 0`,
-   `pad = None`, and permanently erasing all seeds covering leaves outside `D`.
+   `pad = None`, and omitting all seeds covering leaves outside `D`.
+4. **Destroy every unredacted copy.** Slicing produces new proofs; it does not
+   alter its inputs. The party performing the fork MUST delete, from memory and
+   from storage, every item that still carries seeds or a pad covering leaves
+   outside `D`: the source proofs, loose proofs of commits outside `D`, and any `SequenceTracker` state for the affected sequences.
+   Redaction gives no protection against a party that retains such a copy, or
+   that received one before the fork.
 
 ---
 

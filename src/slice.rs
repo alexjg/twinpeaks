@@ -10,9 +10,8 @@
 //!   parties may later reunite into a single zero-hash proof via [`reunite_peak`](crate::reunite_peak).
 //! - **Cryptographic fork redaction (`redact = true`):** Emits [`SeedMode::Revealed`] (carrying
 //!   seeds *only* for retained revealed dyadic blocks), folds any trailing unwritten leaves into
-//!   the trailing hidden run (`unwritten = 0`, `pad = None`), and zeroizes all wider
-//!   input/intermediate seeds in memory before returning. Excised digests remain blinded by
-//!   128-bit salts whose ancestor seeds are gone, and because padding blocks are blinded by the
+//!   the trailing hidden run (`unwritten = 0`, `pad = None`). Excised digests remain blinded by
+//!   128-bit salts whose ancestor seeds are absent from the output, and because padding blocks are blinded by the
 //!   dropped per-signature pad, no hidden hash is recognisable as padding: the exact pre-fork leaf
 //!   count `n` is hidden within `(2^(height - 1), 2^height]`.
 //!
@@ -57,7 +56,7 @@
 //! assert_eq!(boundary.entries.len(), 3);
 //! assert_eq!(verify_proof(&domain, &boundary, &IdentityResolver).unwrap().root, snap.root);
 //!
-//! // 2. Redacting fork keeping {0, 1, 2} erases wider seeds and hides unwritten count:
+//! // 2. Redacting fork keeping {0, 1, 2} omits wider seeds and hides unwritten count:
 //! let forked = slice_proof_with(&full, |d| *d, |idx| idx <= 2, true).unwrap();
 //! assert_eq!(forked.seed_mode, SeedMode::Revealed);
 //! assert_eq!(forked.unwritten, 0);
@@ -246,19 +245,6 @@ fn derive_seed_from_cover(cover_seeds: &[(Peak, Seed)], target: Peak) -> (out: O
     None
 }
 
-/// Zeroize and drain a temporary `Vec<(Peak, Seed)>` before dropping it (§8.1 Step 4).
-fn zeroize_cover_seeds(cover_seeds: &mut Vec<(Peak, Seed)>)
-    ensures final(cover_seeds)@.len() == 0,
-{
-    while !cover_seeds.is_empty()
-        decreases cover_seeds.len(),
-    {
-        if let Some((_, mut s)) = cover_seeds.pop() {
-            crate::trusted::zeroize_boundary::zeroize_seed(&mut s.0);
-        }
-    }
-}
-
 /// Slice `proof` down to the non-empty subset of its revealed leaves satisfying `keep`.
 ///
 /// Runs in `O(proof.entries.len() + proof.hashes.len() + proof.height)` time without expanding
@@ -267,7 +253,9 @@ fn zeroize_cover_seeds(cover_seeds: &mut Vec<(Peak, Seed)>)
 /// [`verify_proof`](crate::verify_proof) first.
 ///
 /// - When `redact == true`, returns a [`SeedMode::Revealed`] proof with `unwritten == 0` and
-///   `pad == None` and zeroizes all wider input/intermediate seeds before returning.
+///   `pad == None`. The input `proof` is only borrowed and still carries the wider seeds and the
+///   pad: redaction takes effect only once the caller destroys every unredacted copy (the source
+///   proof, loose proofs of the same sequence, and any [`SequenceTracker`](crate::SequenceTracker)).
 /// - When `redact == false`, preserves [`SeedMode::Prefix`], `proof.unwritten`, and `proof.pad`
 ///   so the resulting slice remains eligible for [`reunite_peak`](crate::reunite_peak).
 ///
@@ -428,7 +416,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
     {
         let c = proof.run_lengths[run_idx];
         if c == 0 || c > n - in_sum {
-            zeroize_cover_seeds(&mut cover_seeds);
             return Err(Error::InvalidRuns);
         }
         proof { spec_cover_valid_tiling(pos, c); }
@@ -452,13 +439,11 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     }
                 };
                 if hash_idx >= proof.hashes.len() {
-                    zeroize_cover_seeds(&mut cover_seeds);
                     return Err(Error::InvalidHashes);
                 }
                 let h_val = proof.hashes[hash_idx];
                 hash_idx += 1;
                 if tracked.push_and_merge(b, h_val).is_err() {
-                    zeroize_cover_seeds(&mut cover_seeds);
                     return Err(Error::InvalidPeak);
                 }
             }
@@ -471,7 +456,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                 &mut out_total,
                 out_cap,
             ).is_err() {
-                zeroize_cover_seeds(&mut cover_seeds);
                 return Err(Error::InvalidRuns);
             }
         } else {
@@ -524,13 +508,11 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     Some(wc) => match wc.derive(b, &proof.seeds) {
                         Ok(s) => s,
                         Err(e) => {
-                            zeroize_cover_seeds(&mut cover_seeds);
                             return Err(e);
                         }
                     },
                     None => {
                         if seed_idx >= proof.seeds.len() {
-                            zeroize_cover_seeds(&mut cover_seeds);
                             return Err(Error::InvalidSeeds);
                         }
                         let s = proof.seeds[seed_idx];
@@ -571,7 +553,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                         }
                     };
                     if entry_idx >= proof.entries.len() {
-                        zeroize_cover_seeds(&mut cover_seeds);
                         return Err(Error::InvalidEntries);
                     }
                     let entry_ref = proof.entries[entry_idx];
@@ -579,7 +560,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     let d = resolver.resolve(&entry_ref);
                     let leaf_h = hash_leaf(&d, &salt);
                     if tracked.push_and_merge(Peak { height: 0, start: leaf_pos }, leaf_h).is_err() {
-                        zeroize_cover_seeds(&mut cover_seeds);
                         return Err(Error::InvalidPeak);
                     }
                     let kept = keep.keep(leaf_pos);
@@ -595,7 +575,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                         &mut out_total,
                         out_cap,
                     ).is_err() {
-                        zeroize_cover_seeds(&mut cover_seeds);
                         return Err(Error::InvalidRuns);
                     }
                     leaf_pos += 1;
@@ -616,29 +595,24 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
     }
 
     if in_sum != n || out_run_lengths.is_empty() {
-        zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidRuns);
     }
     if hash_idx != proof.hashes.len() {
-        zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidHashes);
     }
     if matches!(proof.seed_mode, SeedMode::Revealed) && seed_idx != proof.seeds.len() {
-        zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidSeeds);
     }
     if entry_idx != proof.entries.len() {
-        zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidEntries);
     }
 
     // Replay the unwritten tail `[n, 2^height)` into `TrackedMerkleStack` so any merged
     // hidden block spanning excised commits + unwritten leaves is recorded!
     if proof.unwritten > 0 {
-        let mut pad = match proof.pad {
+        let pad = match proof.pad {
             Some(p) => p,
             None => {
-                zeroize_cover_seeds(&mut cover_seeds);
                 return Err(Error::InvalidPad);
             }
         };
@@ -661,13 +635,9 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
             };
             let h_val = hash_unwritten(&pad, b.height, b.start);
             if tracked.push_and_merge(b, h_val).is_err() {
-                crate::trusted::zeroize_boundary::zeroize_seed(&mut pad.0);
-                zeroize_cover_seeds(&mut cover_seeds);
                 return Err(Error::InvalidPeak);
             }
         }
-        // The pad is not carried into a redacted output; erase the working copy either way.
-        crate::trusted::zeroize_boundary::zeroize_seed(&mut pad.0);
         if redact
             && push_segment(
                 &mut out_first_hidden,
@@ -679,17 +649,14 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                 out_cap,
             ).is_err()
         {
-            zeroize_cover_seeds(&mut cover_seeds);
             return Err(Error::InvalidRuns);
         }
     }
 
     if tracked.finish(proof.height).is_none() {
-        zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::InvalidPeak);
     }
     if out_entries.is_empty() {
-        zeroize_cover_seeds(&mut cover_seeds);
         return Err(Error::EmptySlice);
     }
 
@@ -758,7 +725,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                 match tracked.lookup(b) {
                     Some(h_val) => out_hashes.push(h_val),
                     None => {
-                        zeroize_cover_seeds(&mut cover_seeds);
                         return Err(Error::InvalidHashes);
                     }
                 }
@@ -782,7 +748,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                 match derive_seed_from_cover(&cover_seeds, b) {
                     Some(s_b) => out_seeds.push(s_b),
                     None => {
-                        zeroize_cover_seeds(&mut cover_seeds);
                         return Err(Error::InvalidSeeds);
                     }
                 }
@@ -794,8 +759,6 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         oi += 1;
     }
 
-    // Explicitly zeroize all temporary/input covering seeds before returning (§8.1 Step 4).
-    zeroize_cover_seeds(&mut cover_seeds);
 
     Ok(PeakProof {
         author: proof.author,

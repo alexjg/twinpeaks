@@ -94,8 +94,8 @@
 //!     written commits `[0, n)` of the sequence, even if some commits are in hidden runs in
 //!     adjacent fragments. This is what allows split fragments to be **reunited** later.
 //!   - [`SeedMode::Revealed`] *(redacted fork or out-of-order fallback)* — seeds covering *only*
-//!     the revealed commits. Ancestor seeds for hidden/discarded commits are erased and zeroized,
-//!     so discarded commits remain blinded by 128-bit salts.
+//!     the revealed commits. Ancestor seeds for hidden/discarded commits are left out of the
+//!     proof, so discarded commits remain blinded by 128-bit salts.
 //!
 //! - **Sequence Tracker & Snapshot ([`SequenceTracker`], [`StepOutcome`], [`TreeSnapshot`]):**
 //!   Lightweight per-`(author, seq_id)` state (about 4 KiB) kept by a receiver or compactor. As
@@ -252,7 +252,7 @@
 //! size to a small constant forever by starting a fresh [`Writer`] at natural fragment boundaries
 //! (for example, once `writer.len() >= 1024`).
 //!
-//! ## Three Non-Negotiable Security Rules
+//! ## Four Non-Negotiable Security Rules
 //!
 //! 1. **Never persist, clone, or share [`RootSeed`] or [`Writer`]:** Every process, tab, worker,
 //!    or restart must generate a fresh random `RootSeed` (`RootSeed::random()` under the `rand`
@@ -264,6 +264,12 @@
 //! 3. **Always run [`verify_proof`] before [`SequenceTracker::admit_step`]:** `admit_step` folds a
 //!    loose step into the receiver frontier with *zero* signature checks, assuming `own_proof` (and
 //!    its returned `own_root`) already passed stateless verification.
+//! 4. **After redacting, destroy every unredacted copy:** [`slice_proof`] with `redact = true`
+//!    returns a new proof and cannot touch the one it was given. Discarded commits stay hidden
+//!    only once the host deletes the source proof, any loose proofs of the same sequence that
+//!    cover discarded commits, and any [`SequenceTracker`] for it (a tracker holds prefix seeds
+//!    and the pad), from memory and from storage. This crate wipes only [`RootSeed`] on drop;
+//!    seeds inside proofs and trackers are ordinary data that the host is responsible for.
 //!
 //! ---
 //!
