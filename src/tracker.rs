@@ -3,7 +3,7 @@
 //! While any [`PeakProof`] can be verified statelessly via [`verify_proof`](crate::verify_proof),
 //! receivers that observe a stream of incremental commits from an `(author, seq_id)` pair can
 //! maintain a compact [`SequenceTracker`] (`<= 64` [`FrontierBlock`] entries plus 1 [`Signature`],
-//! `< 4 KiB`) to retire older signatures and compact the entire verified prefix `[0, n)`—even when
+//! about 4 KiB) to retire older signatures and compact the entire verified prefix `[0, n)`—even when
 //! `n` is not a power of two—into **one** zero-hash [`SeedMode::Prefix`] proof:
 //!
 //! 1. **Loose-step admission ([`SequenceTracker::admit_step`]):** After verifying an incoming
@@ -14,8 +14,8 @@
 //!    prevents advancing, `admit_step` leaves the tracker untouched and returns
 //!    [`StepOutcome::Fallback`] containing a standalone `SeedMode::Revealed` proof for `own_digest`.
 //! 2. **Compacted snapshot ([`SequenceTracker::snapshot`]):** At any `count() >= 1`, `snapshot()`
-//!    exports a [`TreeSnapshot`] carrying `peaks(n)` seeds and the latest root signature, ready to
-//!    wrap with [`PeakProof::full_peak`] into a single zero-hash proof.
+//!    exports a [`TreeSnapshot`] carrying `peaks(n)` seeds, the padding pad, and the latest root
+//!    signature, ready to wrap with [`PeakProof::full_peak`] into a single zero-hash proof.
 //! 3. **Fragment catch-up ([`SequenceTracker::advance_from_verified_peak`]):** Peers syncing from
 //!    an already-compacted `SeedMode::Prefix` proof can jump their tracker forward from `n` to
 //!    `target_n` by supplying the missing tail digests `[n, target_n)`.
@@ -55,6 +55,7 @@
 //!     writer.sequence_id(),
 //!     snap.count,
 //!     snap.seeds,
+//!     snap.pad,
 //!     digests.to_vec(),
 //!     snap.signature,
 //! );
@@ -112,6 +113,8 @@ pub struct TreeSnapshot {
     pub root: NodeHash,
     /// `peaks(count)` (`popcount(count)`) 16-octet GGM seeds covering `[0, count)`.
     pub seeds: Vec<Seed>,
+    /// Padding pad of the signed tree (`Some` iff `unwritten > 0`).
+    pub pad: Option<Seed>,
     /// Single Ed25519 signature authenticating `(root, seq_id, height)` under the tracker's domain.
     pub signature: Signature,
 }
@@ -131,9 +134,10 @@ pub enum StepOutcome<R> {
     Fallback(PeakProof<R>),
 }
 
-/// Per-`(author, seq_id)` receiver state tracking the verified prefix `[0, n)` in `< 4 KiB`.
+/// Per-`(author, seq_id)` receiver state tracking the verified prefix `[0, n)` in about 4 KiB.
 ///
-/// Stores `peaks(n)` (`<= 64` [`FrontierBlock`] entries) plus the latest tree root and signature.
+/// Stores `peaks(n)` (`<= 64` [`FrontierBlock`] entries) plus the latest tree root, padding pad,
+/// and signature.
 #[cfg_attr(not(verus_keep_ghost), derive(Clone, Debug))]
 pub struct SequenceTracker {
     domain: Domain,
@@ -144,6 +148,7 @@ pub struct SequenceTracker {
     len: usize,
     latest_height: u8,
     latest_unwritten: u64,
+    latest_pad: Option<Seed>,
     latest_root: NodeHash,
     latest_sig: Signature,
 }
@@ -194,7 +199,8 @@ fn hashes_eq(a: &NodeHash, b: &NodeHash) -> (out: bool)
     true
 }
 
-/// Fold a candidate `frontier[0..len]` + unwritten tail `[n, 2^height)` into the tree root.
+/// Fold a candidate `frontier[0..len]` + unwritten tail `[n, 2^height)` (blinded by `pad`) into the
+/// tree root.
 #[verifier::spinoff_prover]
 fn fold_frontier_root(
     frontier: &[FrontierBlock; 64],
@@ -202,6 +208,7 @@ fn fold_frontier_root(
     n: u64,
     height: u8,
     unwritten: u64,
+    pad: Option<Seed>,
 ) -> (out: Option<NodeHash>)
     requires
         len <= 64,
@@ -228,7 +235,7 @@ fn fold_frontier_root(
         }
         i += 1;
     }
-    if fold_unwritten_tail(n, unwritten, &mut stack).is_err() {
+    if fold_unwritten_tail(n, unwritten, pad, &mut stack).is_err() {
         return None;
     }
     stack.finish(height)
@@ -269,6 +276,7 @@ impl SequenceTracker {
             len: 0,
             latest_height: 0,
             latest_unwritten: 0,
+            latest_pad: None,
             latest_root: NodeHash([0u8; 32]),
             latest_sig: Signature([0u8; 64]),
         }
@@ -342,6 +350,7 @@ impl SequenceTracker {
             unwritten: self.latest_unwritten,
             root: self.latest_root,
             seeds,
+            pad: self.latest_pad,
             signature: self.latest_sig,
         })
     }
@@ -595,6 +604,7 @@ impl SequenceTracker {
             next_n,
             own_proof.height,
             own_proof.unwritten,
+            own_proof.pad,
         ) {
             Some(r) => r,
             None => return StepOutcome::Fallback(own_proof.convert_loose_to_fallback()),
@@ -609,6 +619,7 @@ impl SequenceTracker {
         self.len = next_len;
         self.latest_height = own_proof.height;
         self.latest_unwritten = own_proof.unwritten;
+        self.latest_pad = own_proof.pad;
         self.latest_root = own_root;
         self.latest_sig = own_proof.signature;
 
@@ -620,20 +631,22 @@ impl SequenceTracker {
     /// `[self.count(), target_n)`.
     ///
     /// Checks GGM seed consistency against all existing frontier blocks in `[0, self.count())`,
-    /// hashes `tail_digests`, and verifies that the reconstructed root matches `verified.root`
-    /// before committing. Returns `true` iff the tracker advanced; on `false`, `self` is unchanged.
+    /// hashes `tail_digests`, and verifies that the reconstructed root (folding the unwritten tail
+    /// with `pad`) matches `verified.root` before committing. Returns `true` iff the tracker
+    /// advanced; on `false`, `self` is unchanged.
     ///
     /// # Security
     ///
     /// `verified` must be the [`VerifiedPeak`] returned by [`verify_proof`](crate::verify_proof)
-    /// under `self.domain()` for the `SeedMode::Prefix` proof whose `seeds` and `signature` are
-    /// passed as `prefix_seeds` and `signature`.
+    /// under `self.domain()` for the `SeedMode::Prefix` proof whose `seeds`, `pad`, and
+    /// `signature` are passed as `prefix_seeds`, `pad`, and `signature`.
     #[verifier::spinoff_prover]
     #[verifier::rlimit(90)]
     pub fn advance_from_verified_peak(
         &mut self,
         verified: &VerifiedPeak,
         prefix_seeds: &[Seed],
+        pad: Option<Seed>,
         signature: Signature,
         tail_digests: &[Digest],
     ) -> (out: bool)
@@ -808,6 +821,7 @@ impl SequenceTracker {
             target_n,
             verified.height,
             verified.unwritten,
+            pad,
         ) {
             Some(r) => r,
             None => return false,
@@ -821,6 +835,7 @@ impl SequenceTracker {
         self.len = next_len;
         self.latest_height = verified.height;
         self.latest_unwritten = verified.unwritten;
+        self.latest_pad = pad;
         self.latest_root = verified.root;
         self.latest_sig = signature;
         true

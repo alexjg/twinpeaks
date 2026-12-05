@@ -1,0 +1,123 @@
+{
+  "change_id": "sqrnquornmutxzusxsmokmlrqvtkrmux",
+  "algorithm": "patience",
+  "next_id": 0,
+  "files": {
+    "design/spec.md": {
+      "pre_image_hash": "8b232c524d67bd03",
+      "post_image_hash": "15b93a413b399599",
+      "post_image_file": "518417665d09c8fb.txt",
+      "pre_image_file": "518417665d09c8fb_pre.txt"
+    },
+    "lean/README.md": {
+      "pre_image_hash": "fc0153e6cd3f93b2",
+      "post_image_hash": "3d4c5ea8d0364f8f",
+      "post_image_file": "cfa16daa17fb0df8.txt",
+      "pre_image_file": "cfa16daa17fb0df8_pre.txt"
+    },
+    "src/verify.rs": {
+      "pre_image_hash": "9177b3feabbc2ad9",
+      "post_image_hash": "e968fc3fc3b5e83b",
+      "post_image_file": "f1dc923cb2201ee9.txt",
+      "pre_image_file": "f1dc923cb2201ee9_pre.txt"
+    },
+    "src/compact.rs": {
+      "pre_image_hash": "717903406cc5ee14",
+      "post_image_hash": "7686420b2162e8fd",
+      "post_image_file": "4cf71e4f3f1a1eb5.txt",
+      "pre_image_file": "4cf71e4f3f1a1eb5_pre.txt"
+    },
+    "lean/TwinPeaks/Impl/Slicing.lean": {
+      "pre_image_hash": "d20f2779af1bd7f4",
+      "post_image_hash": "424724f1707ad6ff",
+      "post_image_file": "b2362d627b8c4fba.txt",
+      "pre_image_file": "b2362d627b8c4fba_pre.txt"
+    },
+    "tests/protocol.rs": {
+      "pre_image_hash": "c469abfe02b7e2c6",
+      "post_image_hash": "7286e843c8b1fd6f",
+      "post_image_file": "90ff32959b1b2f71.txt",
+      "pre_image_file": "90ff32959b1b2f71_pre.txt"
+    },
+    "src/tracker.rs": {
+      "pre_image_hash": "1b8ab01442d3ba37",
+      "post_image_hash": "d529b2cf59e00e30",
+      "post_image_file": "39086e938d05cc0c.txt",
+      "pre_image_file": "39086e938d05cc0c_pre.txt"
+    },
+    "README.md": {
+      "pre_image_hash": "2d61157a63000586",
+      "post_image_hash": "27ca2a6b1ab5c410",
+      "post_image_file": "6c6d17459c2d11c7.txt",
+      "pre_image_file": "6c6d17459c2d11c7_pre.txt"
+    },
+    "src/domain.rs": {
+      "pre_image_hash": "92fbfc1933b83e4b",
+      "post_image_hash": "524be4647647a934",
+      "post_image_file": "0716164213b2c668.txt",
+      "pre_image_file": "0716164213b2c668_pre.txt"
+    },
+    "lean/TwinPeaks/Impl/Refinement.lean": {
+      "pre_image_hash": "664d68f0b21f6a8b",
+      "post_image_hash": "8969c859c39977e4",
+      "post_image_file": "6ed7ee2f28e4664e.txt",
+      "pre_image_file": "6ed7ee2f28e4664e_pre.txt"
+    },
+    "lean/TwinPeaks/Impl/Proof.lean": {
+      "pre_image_hash": "8b42d9f333f74b9f",
+      "post_image_hash": "318e6a5d8044003e",
+      "post_image_file": "f469451c4146bed5.txt",
+      "pre_image_file": "f469451c4146bed5_pre.txt"
+    },
+    "src/proof.rs": {
+      "pre_image_hash": "7fee0d80750ad234",
+      "post_image_hash": "898cf1c667106b86",
+      "post_image_file": "2cc2949042da9b96.txt",
+      "pre_image_file": "2cc2949042da9b96_pre.txt"
+    },
+    "src/slice.rs": {
+      "pre_image_hash": "9bf4c53a1fff8216",
+      "post_image_hash": "76e5343e8896f94c",
+      "post_image_file": "5635984791597502.txt",
+      "pre_image_file": "5635984791597502_pre.txt"
+    },
+    "src/types.rs": {
+      "pre_image_hash": "e7bf966823924e20",
+      "post_image_hash": "d61a3d4ad77a5d81",
+      "post_image_file": "d2d5a9b460f8ca61.txt",
+      "pre_image_file": "d2d5a9b460f8ca61_pre.txt"
+    },
+    "src/writer.rs": {
+      "pre_image_hash": "1007dd366922b6cf",
+      "post_image_hash": "cd1c262a51b3ac6e",
+      "post_image_file": "894ffec1d1a2d3eb.txt",
+      "pre_image_file": "894ffec1d1a2d3eb_pre.txt"
+    },
+    "src/spec.rs": {
+      "pre_image_hash": "7acf8795fae78e38",
+      "post_image_hash": "42f8370971c7fef2",
+      "post_image_file": "ae5d9a419b27ccc3.txt",
+      "pre_image_file": "ae5d9a419b27ccc3_pre.txt"
+    },
+    "lean/TwinPeaks/Impl/Protocol.lean": {
+      "pre_image_hash": "6948d2fbabbb3974",
+      "post_image_hash": "4db5be1143c9fac5",
+      "post_image_file": "d8e6eb9b09d14587.txt",
+      "pre_image_file": "d8e6eb9b09d14587_pre.txt"
+    },
+    "lean/TwinPeaks/Impl/Examples.lean": {
+      "pre_image_hash": "50db28defc6500eb",
+      "post_image_hash": "47ee2f266ee18ad2",
+      "post_image_file": "aa4eea1fd6368b28.txt",
+      "pre_image_file": "aa4eea1fd6368b28_pre.txt"
+    },
+    "src/lib.rs": {
+      "pre_image_hash": "7c23a140f8ab0a6e",
+      "post_image_hash": "132a8da21cdd4240",
+      "post_image_file": "45b7c47fa827dcbf.txt",
+      "pre_image_file": "45b7c47fa827dcbf_pre.txt"
+    }
+  },
+  "annotations": [],
+  "comment": ""
+}

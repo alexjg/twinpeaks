@@ -37,7 +37,7 @@ pub struct Digest(pub [u8; 32]);
 /// A 32-octet Merkle subtree or tree-root hash.
 ///
 /// Produced by [`hash_leaf`](crate::domain::hash_leaf), [`hash_node`](crate::domain::hash_node),
-/// or [`unwritten_hash`](crate::domain::unwritten_hash).
+/// or [`hash_unwritten`](crate::domain::hash_unwritten).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct NodeHash(pub [u8; 32]);
@@ -154,6 +154,9 @@ pub enum Error {
     /// [`reunite_peak`](crate::reunite_peak) was called on a proof whose `seed_mode` is not
     /// [`SeedMode::Prefix`](crate::SeedMode::Prefix).
     MissingWideSeed,
+    /// [`PeakProof::pad`](crate::PeakProof::pad) was absent although `unwritten > 0`, or present
+    /// although `unwritten == 0`.
+    InvalidPad,
 }
 
 } // verus!
@@ -208,6 +211,7 @@ impl core::fmt::Display for Error {
                 "reunification requires all written digests of the tree"
             }
             Self::MissingWideSeed => "reunification requires a SeedMode::Prefix proof",
+            Self::InvalidPad => "padding pad must be present iff unwritten > 0",
         };
         f.write_str(msg)
     }

@@ -25,7 +25,7 @@ In a versioned or collaborative commit graph (such as a local-first document sto
 | **Writer & Sequence** | One live in-memory signing session (tab/process) appending commits `0, 1, …`. | `Writer`, secret `RootSeed`, public `SequenceId` |
 | **Adoption** | Folding verified commits from another tab of the same author into this writer's sequence under 1 signature. | `adopted` slice in `Writer::step`, `AdoptionRecord` |
 | **Loose commit proof** | Proof attached to a newly created individual commit. | `StepOutput::own_proof` (`PeakProof` with `SeedMode::LooseStep`) |
-| **Receiver tracker** | Per-`(author, seq_id)` state (`< 4 KiB`) folding incoming loose commits and retiring old signatures. | `SequenceTracker::admit_step`, `SequenceTracker::snapshot` |
+| **Receiver tracker** | Per-`(author, seq_id)` state (about 4 KiB) folding incoming loose commits and retiring old signatures. | `SequenceTracker::admit_step`, `SequenceTracker::snapshot` |
 | **Fragment proof** | Single-signature proof authenticating an author sequence's commits inside a bundle (supports `u32` commit-table indices). | `PeakProof::full_peak` (`SeedMode::Prefix`), `PeakProof<u32>` + `SliceResolver` |
 | **Boundary slice & Reunite** | Splitting a sequence across fragments (`redact = false`) and merging fragments back to 0 hashes without the private key. | `slice_proof_with(..., false)`, `reunite_peak` |
 | **Redacted fork** | Pruning discarded commits (`redact = true`) so neither discarded commit hashes nor the pre-fork commit count leak. | `slice_proof_with(..., true)` (`SeedMode::Revealed`) |
@@ -64,7 +64,13 @@ for d in [c0, c1] {
 // Compact both commits into one 0-hash fragment proof, then fork keeping only c0:
 let snap = tracker.snapshot().unwrap();
 let fragment_proof = PeakProof::full_peak(
-    author, writer.sequence_id(), snap.count, snap.seeds, vec![c0, c1], snap.signature,
+    author,
+    writer.sequence_id(),
+    snap.count,
+    snap.seeds,
+    snap.pad,
+    vec![c0, c1],
+    snap.signature,
 );
 let fork_proof = slice_proof_with(&fragment_proof, |d| *d, |idx| idx == 0, true).unwrap();
 assert_eq!(verify_proof(&domain, &fork_proof, &IdentityResolver).unwrap().root, snap.root);
@@ -79,7 +85,7 @@ Run `cargo doc --no-deps --open` for the full commit-graph guide, multi-tab adop
 | `std` | Yes | Enables `std` in `blake3`/`ed25519-dalek` and implements `std::error::Error` for `Error`. |
 | `rand` | Yes | Enables `RootSeed::random()` via OS entropy (`getrandom`). |
 
-Disable default features (`default-features = false`) for `#![no_std]` environments with `alloc` (`verify_proof` and `ProofVerifier` perform zero heap allocations and use `< 4 KiB` stack).
+Disable default features (`default-features = false`) for `#![no_std]` environments with `alloc` (`verify_proof` and `ProofVerifier` perform zero heap allocations and use under 8 KiB of fixed working state, excluding the Ed25519 check).
 
 ## Repository Layout
 

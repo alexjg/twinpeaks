@@ -216,17 +216,18 @@ def writerSignStep {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
   let h := treeHeight n
   let seqId := ops.hashSeq w.rootSeed
   let leafFn := seqLeafFn ops nextCommits c w.rootSeed
-  let root := treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree leafFn n h)
+  -- Per-signature padding pad, derived from the root seed (never from the GGM tree) (§3.3).
+  let pad := ops.hashPad w.rootSeed n
+  let root := padTreeHash ops pad n (buildSequenceTree leafFn h)
   let sig := ops.sign sk (ops.hashSign domain root seqId h)
   let leftHashes := (peaks k).map (fun b =>
-    treeHash (hashTreeLeaf ops) ops.hashNode
-      (buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) b.h b.p))
+    treeHash (hashTreeLeaf ops) ops.hashNode (buildTree leafFn b.h b.p))
   let sb := stepBlock n
   let stepSeed := deriveSubseed ops.ggmLeft ops.ggmRight 64 0 w.rootSeed sb.h sb.p
   let newBlocks := (peaks n).filter (fun b => decide (w.commits.length < b.endExcl))
   let extraSeeds := (newBlocks.dropLast).map (fun b =>
     deriveSubseed ops.ggmLeft ops.ggmRight 64 0 w.rootSeed b.h b.p)
-  let proof := mkLooseTreeProof (ops.pubOf sk) seqId k stepSeed leftHashes c sig
+  let proof := mkLooseTreeProof (ops.pubOf sk) seqId k stepSeed pad leftHashes c sig
   (⟨nextCommits, w.rootSeed⟩, proof, extraSeeds)
 
 /-- **§6.2 Writer Step Completeness:**
@@ -243,7 +244,7 @@ theorem writerSignStep_verifies
     let n := nextCommits.length
     let h := treeHeight n
     let leafFn := seqLeafFn ops nextCommits c w.rootSeed
-    let root := treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree leafFn n h)
+    let root := padTreeHash ops (ops.hashPad w.rootSeed n) n (buildSequenceTree leafFn h)
     res.1.commits = nextCommits ∧
     verifyProofDetail ops domain res.2.1 id =
       some (root, [(n - 1, c, deriveSubseed ops.ggmLeft ops.ggmRight 64 0 w.rootSeed 0 (n - 1))]) := by
@@ -285,18 +286,18 @@ structure TrackerState (Digest Hash Seed SeqId Sig : Type) where
   seqId    : Option SeqId
   leaves   : List Digest
   frontier : List (FrontierEntry Hash Seed)
-  latest   : Option (Nat × Nat × Hash × Sig)
+  latest   : Option (Nat × Nat × Option Seed × Hash × Sig)
   deriving Repr
 
 /-- Update `frontier` by merging stored entries inside `mBlk` (checking GGM seed consistency!)
-    and folding the new leaf `(k, d)` into `mBlk`, then checking the folded tree root equals
-    `ownRoot`. -/
+    and folding the new leaf `(k, d)` into `mBlk`, then checking the folded tree root (with the
+    unwritten tail blinded by `pad`) equals `ownRoot`. -/
 def tryAdvanceFrontier {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     [DecidableEq Hash] [DecidableEq Seed]
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (frontier : List (FrontierEntry Hash Seed))
     (k : Nat) (d : Digest) (sStep : Seed)
-    (height unwritten : Nat) (ownRoot : Hash) :
+    (height unwritten : Nat) (pad : Option Seed) (ownRoot : Hash) :
     Option (List (FrontierEntry Hash Seed)) :=
   let n := k + 1
   let sb := stepBlock n
@@ -316,7 +317,7 @@ def tryAdvanceFrontier {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
       else
         let nextFrontier := kept ++ [⟨sb, sbRoot, sStep⟩]
         let treeBlocks := nextFrontier.map (fun e => (e.peak.h, e.root)) ++
-          (unwrittenBlocks ops n unwritten).map (fun bh => (bh.1.h, bh.2))
+          (unwrittenBlocks ops pad n unwritten).map (fun bh => (bh.1.h, bh.2))
         match feedBlocks ops.hashNode [] treeBlocks with
         | [(rH, rRoot)] =>
           if rH == height && rRoot == ownRoot then some nextFrontier else none
@@ -347,17 +348,17 @@ def ingestProof {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
       if proof.seedMode == .looseStep && seqOk && k == tr.leaves.length then
         match proof.seeds with
         | [sStep] =>
-          match tryAdvanceFrontier ops tr.frontier k d sStep proof.height proof.unwritten root with
+          match tryAdvanceFrontier ops tr.frontier k d sStep proof.height proof.unwritten proof.pad root with
           | some nextFrontier =>
             let nextLeaves := tr.leaves ++ [d]
             let fullP := mkFullTreeProof author proof.seqId nextLeaves.length
-              (nextFrontier.map (·.seed)) nextLeaves proof.signature
+              (nextFrontier.map (·.seed)) proof.pad nextLeaves proof.signature
             if verifyProof ops domain fullP id then
               Sum.inl {
                 seqId    := some proof.seqId
                 leaves   := nextLeaves
                 frontier := nextFrontier
-                latest   := some (proof.height, proof.unwritten, root, proof.signature)
+                latest   := some (proof.height, proof.unwritten, proof.pad, root, proof.signature)
               }
             else Sum.inr fallback
           | none => Sum.inr fallback
@@ -370,14 +371,14 @@ def compactTracker {Digest Hash Seed SeqId PubKey Sig : Type}
     (author : PubKey) (tr : TrackerState Digest Hash Seed SeqId Sig) :
     List (PeakProof PubKey SeqId Seed Hash Digest Sig) :=
   match tr.seqId, tr.latest with
-  | some sid, some (_, _, _, sig) =>
+  | some sid, some (_, _, pad, _, sig) =>
     if tr.leaves.isEmpty then []
     else
-      [mkFullTreeProof author sid tr.leaves.length (tr.frontier.map (·.seed)) tr.leaves sig]
+      [mkFullTreeProof author sid tr.leaves.length (tr.frontier.map (·.seed)) pad tr.leaves sig]
   | _, _ => []
 
 /-- Keyless §8.2 reunification of two `SeedMode.prefix` boundary slices of the same signed tree
-    `(author, seqId, height, unwritten, seeds, signature)` back into a single 0-hash proof! -/
+    `(author, seqId, height, unwritten, pad, seeds, signature)` back into a single 0-hash proof! -/
 def reuniteSlices {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     [DecidableEq PubKey] [DecidableEq SeqId] [DecidableEq Seed] [DecidableEq Sig]
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
@@ -385,7 +386,7 @@ def reuniteSlices {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     Option (PeakProof PubKey SeqId Seed Hash Digest Sig) :=
   if p₁.seedMode != .prefix || p₂.seedMode != .prefix then none
   else if p₁.author != p₂.author || p₁.seqId != p₂.seqId ||
-          p₁.height != p₂.height || p₁.unwritten != p₂.unwritten ||
+          p₁.height != p₂.height || p₁.unwritten != p₂.unwritten || p₁.pad != p₂.pad ||
           p₁.seeds != p₂.seeds || p₁.signature != p₂.signature then none
   else
     let n := 2 ^ p₁.height - p₁.unwritten
@@ -406,6 +407,7 @@ def reuniteSlices {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
             seqId       := p₁.seqId
             height      := p₁.height
             unwritten   := p₁.unwritten
+            pad         := p₁.pad
             firstHidden := false
             runLengths  := [n]
             seedMode    := .prefix

@@ -7,7 +7,9 @@
 //! 1. **Tree geometry (`height`, `unwritten`):** The signed binary Merkle tree spans leaf indices
 //!    `[0, 2^height)` with `height < 64` and `unwritten < 2^height`. The first
 //!    `n = 2^height - unwritten` leaves (`1 <= n <= 2^63`) are *written* leaves, and the trailing
-//!    `[n, 2^height)` leaves carry static domain-separated unwritten padding hashes.
+//!    `[n, 2^height)` leaves are unwritten padding. Each block `(h, p)` of `cover(n, unwritten)`
+//!    hashes to `U(pad, h, p)`, blinded by a per-signature 16-octet `pad` carried in the proof
+//!    while `unwritten > 0` and dropped (together with `unwritten`) by redaction.
 //! 2. **Run partition (`first_hidden`, `run_lengths`):** `run_lengths` is a non-empty list of
 //!    strictly positive `u64` lengths summing to `n`, partitioning `[0, n)` left-to-right into
 //!    alternating hidden and revealed runs (`first_hidden` selects the kind of `run_lengths[0]`).
@@ -87,6 +89,9 @@ pub struct PeakProof<R = Digest> {
     /// Number of trailing unwritten padding leaves in `[n, 2^height)` (`unwritten < 2^height`).
     /// Always `0` on redacted fork proofs produced with `redact = true`.
     pub unwritten: u64,
+    /// Per-signature 16-octet padding pad `pad_n` blinding the unwritten padding blocks of
+    /// `cover(n, unwritten)`. Must be `Some` iff `unwritten > 0`; redaction drops it.
+    pub pad: Option<Seed>,
     /// Whether `run_lengths[0]` is a hidden run (`true`) or a revealed run (`false`).
     pub first_hidden: bool,
     /// Non-empty alternating hidden/revealed run lengths partitioning `[0, 2^height - unwritten)`.
@@ -250,8 +255,9 @@ impl<R> PeakProof<R> {
     }
 
     /// Construct a canonical zero-hash full-tree proof (`SeedMode::Prefix`, `hashes = []`)
-    /// authenticating all `n` written leaves `[0, n)` using `prefix_seeds` (`peaks(n)` seeds,
-    /// typically obtained from [`SequenceTracker::snapshot`](crate::SequenceTracker::snapshot)).
+    /// authenticating all `n` written leaves `[0, n)` using `prefix_seeds` (`peaks(n)` seeds) and
+    /// the padding `pad` of the signed tree (`Some` iff `n` is not a power of two), both typically
+    /// obtained from [`SequenceTracker::snapshot`](crate::SequenceTracker::snapshot).
     ///
     /// Sets `height = ceil_log2(n)` and `unwritten = 2^height - n`. Does not verify `signature`;
     /// call [`verify_proof`](crate::verify_proof) if constructing from untrusted inputs.
@@ -267,6 +273,7 @@ impl<R> PeakProof<R> {
         seq_id: SequenceId,
         n: u64,
         prefix_seeds: Vec<Seed>,
+        pad: Option<Seed>,
         entries: Vec<R>,
         signature: Signature,
     ) -> (out: Self)
@@ -283,6 +290,7 @@ impl<R> PeakProof<R> {
             out.run_lengths@ == seq![n],
             out.seed_mode == SeedMode::Prefix,
             out.seeds@ == prefix_seeds@,
+            out.pad == pad,
             out.hashes@.len() == 0,
             out.entries@ == entries@,
             out.signature == signature,
@@ -298,6 +306,7 @@ impl<R> PeakProof<R> {
             seq_id,
             height: h,
             unwritten,
+            pad,
             first_hidden: false,
             run_lengths,
             seed_mode: SeedMode::Prefix,
@@ -374,8 +383,8 @@ impl<R: Copy> PeakProof<R> {
     ///
     /// Used automatically by [`SequenceTracker::admit_step`](crate::SequenceTracker::admit_step)
     /// when a loose commit arrives out of order or fails frontier seed consistency: deriving the
-    /// single leaf salt `salt[k]` takes at most `ctz(n)` GGM hashes, leaves `hashes` and
-    /// `unwritten` unchanged, and discloses zero blinding salts for `[0, k)`.
+    /// single leaf salt `salt[k]` takes at most `ctz(n)` GGM hashes, leaves `hashes`, `unwritten`,
+    /// and `pad` unchanged, and discloses zero blinding salts for `[0, k)`.
     ///
     /// # Panics / Preconditions
     ///
@@ -390,6 +399,7 @@ impl<R: Copy> PeakProof<R> {
             out.seq_id == self.seq_id,
             out.height == self.height,
             out.unwritten == self.unwritten,
+            out.pad == self.pad,
             out.first_hidden == self.first_hidden,
             out.run_lengths@ == self.run_lengths@,
             out.seed_mode == SeedMode::Revealed,
@@ -468,6 +478,7 @@ impl<R: Copy> PeakProof<R> {
             seq_id: self.seq_id,
             height: self.height,
             unwritten: self.unwritten,
+            pad: self.pad,
             first_hidden: self.first_hidden,
             run_lengths,
             seed_mode: SeedMode::Revealed,
@@ -495,6 +506,7 @@ impl<R> PeakProof<R> {
             seq_id: self.seq_id,
             height: self.height,
             unwritten: self.unwritten,
+            pad: self.pad,
             first_hidden: self.first_hidden,
             run_lengths: self.run_lengths,
             seed_mode: self.seed_mode,

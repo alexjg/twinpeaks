@@ -1,16 +1,17 @@
 //! Domain-separated keyed-BLAKE3 hash primitives and application [`Domain`] keys.
 //!
-//! Every hash in Twin Peaks uses BLAKE3 in 32-octet keyed mode (`blake3::keyed_hash`). Six fixed
-//! internal keys separate Merkle leaves, internal Merkle nodes, unwritten padding, sequence IDs,
-//! and left/right GGM tree branches; a seventh key (`Domain`) binds root signing messages to an
-//! application-specific context string so signatures from one protocol can never verify under
-//! another.
+//! Every hash in Twin Peaks uses BLAKE3 in 32-octet keyed mode (`blake3::keyed_hash`). Seven fixed
+//! internal keys separate Merkle leaves, internal Merkle nodes, unwritten padding blocks, the
+//! per-signature padding pad, sequence IDs, and left/right GGM tree branches; an eighth key
+//! (`Domain`) binds root signing messages to an application-specific context string so signatures
+//! from one protocol can never verify under another.
 //!
 //! | Constant / Type | Key derivation | Message layout | Input size |
 //! | --- | --- | --- | ---: |
 //! | [`K_LEAF`] | `derive_key("twinpeaks-v1 leaf", b"")` | `digest(32) \|\| salt(16)` | 48 B |
 //! | [`K_NODE`] | `derive_key("twinpeaks-v1 node", b"")` | `left(32) \|\| right(32)` | 64 B |
-//! | [`K_UNWRITTEN`] | `derive_key("twinpeaks-v1 unwritten", b"")` | `""` | 0 B |
+//! | [`K_UNWRITTEN`] | `derive_key("twinpeaks-v1 unwritten", b"")` | `pad(16) \|\| BE1(h) \|\| BE8(p)` | 25 B |
+//! | [`K_PAD`] | `derive_key("twinpeaks-v1 pad", b"")` | `k_root(16) \|\| BE8(n)` | 24 B |
 //! | [`K_SEQ`] | `derive_key("twinpeaks-v1 seq", b"")` | `k_root(16)` | 16 B |
 //! | [`K_GGM_L`] | `derive_key("twinpeaks-v1 ggm-left", b"")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 B |
 //! | [`K_GGM_R`] | `derive_key("twinpeaks-v1 ggm-right", b"")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 B |
@@ -52,10 +53,16 @@ pub const K_NODE: [u8; 32] = [
     90, 188, 113, 155, 145, 136, 129, 19, 184, 68,
 ];
 
-/// Fixed 32-octet BLAKE3 key for unwritten padding leaves: `blake3::derive_key("twinpeaks-v1 unwritten", b"")`.
+/// Fixed 32-octet BLAKE3 key for blinded unwritten padding blocks: `blake3::derive_key("twinpeaks-v1 unwritten", b"")`.
 pub const K_UNWRITTEN: [u8; 32] = [
     192, 95, 46, 40, 149, 5, 225, 6, 253, 19, 41, 18, 168, 141, 215, 106, 207, 169, 175, 92, 138,
     238, 47, 179, 175, 135, 50, 229, 177, 27, 186, 210,
+];
+
+/// Fixed 32-octet BLAKE3 key for the per-signature padding pad: `blake3::derive_key("twinpeaks-v1 pad", b"")`.
+pub const K_PAD: [u8; 32] = [
+    6, 240, 32, 14, 252, 183, 125, 53, 35, 218, 119, 195, 236, 224, 152, 113, 252, 197, 101, 245,
+    19, 39, 38, 167, 12, 99, 38, 152, 222, 132, 137, 66,
 ];
 
 /// Fixed 32-octet BLAKE3 key for public [`SequenceId`] derivation: `blake3::derive_key("twinpeaks-v1 seq", b"")`.
@@ -137,16 +144,14 @@ pub open spec fn spec_hash_node(left: NodeHash, right: NodeHash) -> NodeHash {
     NodeHash(keyed_digest(K_NODE, left.0@ + right.0@))
 }
 
-/// Domain-separated hash of an unwritten leaf (`h = 0`) and unwritten aligned subtrees (`h > 0`) (§3.3).
-pub open spec fn spec_unwritten_hash(h: nat) -> NodeHash
-    decreases h,
-{
-    if h == 0 {
-        NodeHash(keyed_digest(K_UNWRITTEN, Seq::empty()))
-    } else {
-        let child = spec_unwritten_hash((h - 1) as nat);
-        spec_hash_node(child, child)
-    }
+/// Blinded hash `U(pad, h, p)` of the unwritten padding block `(h, p)` (§3.3).
+pub open spec fn spec_hash_unwritten(pad: Seed, h: u8, p: u64) -> NodeHash {
+    NodeHash(keyed_digest(K_UNWRITTEN, pad.0@ + seq![h] + spec_be8(p)))
+}
+
+/// Per-signature padding pad `pad_n = BLAKE3_KEYED(K_PAD, k_root || BE8(n))[0..16]` (§3.3).
+pub open spec fn spec_hash_pad(k_root: [u8; 16], n: u64) -> Seed {
+    Seed(spec_first16(keyed_digest(K_PAD, k_root@ + spec_be8(n))))
 }
 
 pub open spec fn spec_hash_sign(
@@ -259,63 +264,6 @@ pub fn hash_node(left: &NodeHash, right: &NodeHash) -> (out: NodeHash)
     NodeHash(blake3_boundary::keyed_hash(&K_NODE, &buf))
 }
 
-/// Compute the height-0 unwritten padding leaf hash:
-/// `UNWRITTEN[0] = BLAKE3_KEYED(K_UNWRITTEN, b"")`.
-pub fn hash_unwritten_leaf() -> (out: NodeHash)
-    ensures out == spec_unwritten_hash(0),
-{
-    let empty: [u8; 0] = [];
-    assert(empty@ =~= Seq::<u8>::empty());
-    NodeHash(blake3_boundary::keyed_hash(&K_UNWRITTEN, &empty))
-}
-
-/// Iteratively hash an unwritten subtree digest from height `cur_h` up to `target_h` via
-/// `UNWRITTEN[h + 1] = hash_node(UNWRITTEN[h], UNWRITTEN[h])`.
-///
-/// # Preconditions
-///
-/// Callers must ensure `cur_h <= target_h < 64` and `cur_val == unwritten_hash(cur_h)`.
-/// If `cur_h > target_h`, this function returns `cur_val` unchanged without panicking.
-pub fn advance_unwritten_hash(cur_h: u8, cur_val: NodeHash, target_h: u8) -> (out: NodeHash)
-    requires
-        cur_h <= target_h,
-        target_h < 64,
-        cur_val == spec_unwritten_hash(cur_h as nat),
-    ensures
-        out == spec_unwritten_hash(target_h as nat),
-{
-    let mut h = cur_h;
-    let mut val = cur_val;
-    while h < target_h
-        invariant
-            h <= target_h,
-            target_h < 64,
-            val == spec_unwritten_hash(h as nat),
-        decreases target_h - h,
-    {
-        val = hash_node(&val, &val);
-        h += 1;
-    }
-    val
-}
-
-/// Compute the static Merkle hash `UNWRITTEN[h]` of a completely unwritten aligned subtree of
-/// height `h`.
-///
-/// Defined recursively by `UNWRITTEN[0] = hash_unwritten_leaf()` and
-/// `UNWRITTEN[h] = hash_node(UNWRITTEN[h - 1], UNWRITTEN[h - 1])`.
-///
-/// # Preconditions
-///
-/// Callers must pass `h < 64` (verified statically for Verus callers).
-pub fn unwritten_hash(h: u8) -> (out: NodeHash)
-    requires h < 64,
-    ensures out == spec_unwritten_hash(h as nat),
-{
-    let base = hash_unwritten_leaf();
-    advance_unwritten_hash(0, base, h)
-}
-
 /// Compute the 32-octet root signing message signed by Ed25519:
 /// `BLAKE3_KEYED(domain, root || seq_id || [height])`.
 pub fn hash_sign(
@@ -362,8 +310,9 @@ pub fn hash_seq(k_root: &[u8; 16]) -> (out: SequenceId)
     SequenceId(first16(&digest))
 }
 
-fn ggm_step(key: &[u8; 32], seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
-    ensures out == Seed(spec_first16(keyed_digest(*key, seed.0@ + seq![child_h] + spec_be8(child_p)))),
+/// Build the 25-octet message `seed(16) || BE1(h) || BE8(p)` shared by GGM steps and padding blocks.
+fn seed_block_msg(seed: &Seed, h: u8, p: u64) -> (out: [u8; 25])
+    ensures out@ == seed.0@ + seq![h] + spec_be8(p),
 {
     let mut buf: [u8; 25] = [0u8; 25];
     let mut i: usize = 0;
@@ -376,23 +325,78 @@ fn ggm_step(key: &[u8; 32], seed: &Seed, child_h: u8, child_p: u64) -> (out: See
         buf[i] = seed.0[i];
         i += 1;
     }
-    buf[16] = child_h;
-    let be = be8_bytes(child_p);
+    buf[16] = h;
+    let be = be8_bytes(p);
     let mut m: usize = 0;
     while m < 8
         invariant
             m <= 8,
             forall|j: int| 0 <= j < 16 ==> buf[j] == seed.0[j],
-            buf[16] == child_h,
+            buf[16] == h,
             forall|j: int| 0 <= j < m ==> buf[17 + j] == be[j],
         decreases 8 - m,
     {
         buf[17 + m] = be[m];
         m += 1;
     }
-    assert(buf@ =~= seed.0@ + seq![child_h] + spec_be8(child_p));
+    assert(buf@ =~= seed.0@ + seq![h] + spec_be8(p));
+    buf
+}
+
+fn ggm_step(key: &[u8; 32], seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
+    ensures out == Seed(spec_first16(keyed_digest(*key, seed.0@ + seq![child_h] + spec_be8(child_p)))),
+{
+    let buf = seed_block_msg(seed, child_h, child_p);
     let digest = blake3_boundary::keyed_hash(key, &buf);
     Seed(first16(&digest))
+}
+
+/// Derive the per-signature padding pad for a tree with `n` written leaves:
+/// `pad_n = BLAKE3_KEYED(K_PAD, k_root || BE8(n))[0..16]`.
+///
+/// The pad is derived from the writer's root seed directly (never from the GGM tree), so no
+/// disclosed GGM seed reveals it. It blinds the padding blocks of the tree signed at `n`.
+pub fn hash_pad(k_root: &[u8; 16], n: u64) -> (out: Seed)
+    ensures out == spec_hash_pad(*k_root, n),
+{
+    let mut buf: [u8; 24] = [0u8; 24];
+    let mut i: usize = 0;
+    while i < 16
+        invariant
+            i <= 16,
+            forall|j: int| 0 <= j < i ==> buf[j] == k_root[j],
+        decreases 16 - i,
+    {
+        buf[i] = k_root[i];
+        i += 1;
+    }
+    let be = be8_bytes(n);
+    let mut m: usize = 0;
+    while m < 8
+        invariant
+            m <= 8,
+            forall|j: int| 0 <= j < 16 ==> buf[j] == k_root[j],
+            forall|j: int| 0 <= j < m ==> buf[16 + j] == be[j],
+        decreases 8 - m,
+    {
+        buf[16 + m] = be[m];
+        m += 1;
+    }
+    assert(buf@ =~= k_root@ + spec_be8(n));
+    let digest = blake3_boundary::keyed_hash(&K_PAD, &buf);
+    Seed(first16(&digest))
+}
+
+/// Hash the unwritten padding block `(h, p)` of a tree blinded by `pad`:
+/// `U(pad, h, p) = BLAKE3_KEYED(K_UNWRITTEN, pad || BE1(h) || BE8(p))`.
+///
+/// Padding blocks are defined only for the blocks of `cover(n, 2^height - n)`; they are not
+/// recursively consistent (`U(pad, h, p)` is not the node hash of its two children).
+pub fn hash_unwritten(pad: &Seed, h: u8, p: u64) -> (out: NodeHash)
+    ensures out == spec_hash_unwritten(*pad, h, p),
+{
+    let buf = seed_block_msg(pad, h, p);
+    NodeHash(blake3_boundary::keyed_hash(&K_UNWRITTEN, &buf))
 }
 
 /// Derive the left child GGM seed at `(child_h, child_p)` from parent `seed`:
@@ -437,12 +441,32 @@ mod tests {
             K_UNWRITTEN,
             blake3::derive_key("twinpeaks-v1 unwritten", b"")
         );
+        assert_eq!(K_PAD, blake3::derive_key("twinpeaks-v1 pad", b""));
         assert_eq!(K_SEQ, blake3::derive_key("twinpeaks-v1 seq", b""));
         assert_eq!(K_GGM_L, blake3::derive_key("twinpeaks-v1 ggm-left", b""));
         assert_eq!(K_GGM_R, blake3::derive_key("twinpeaks-v1 ggm-right", b""));
         assert_eq!(K_SIGN_DEFAULT, blake3::derive_key("twinpeaks-v1 root", b""));
         assert_eq!(Domain::DEFAULT, Domain::from_context(b""));
         assert_ne!(Domain::DEFAULT, Domain::from_context(b"stockfoil-v1"));
+    }
+
+    #[test]
+    fn pad_and_unwritten_hashes_match_message_layouts() {
+        let k_root = [7u8; 16];
+        let n = 600u64;
+        let mut pad_msg = k_root.to_vec();
+        pad_msg.extend_from_slice(&n.to_be_bytes());
+        let pad = hash_pad(&k_root, n);
+        assert_eq!(pad.0[..], blake3::keyed_hash(&K_PAD, &pad_msg).as_bytes()[..16]);
+        assert_ne!(pad, hash_pad(&k_root, n + 1));
+
+        let mut uw_msg = pad.0.to_vec();
+        uw_msg.push(6);
+        uw_msg.extend_from_slice(&640u64.to_be_bytes());
+        assert_eq!(
+            hash_unwritten(&pad, 6, 640).0,
+            *blake3::keyed_hash(&K_UNWRITTEN, &uw_msg).as_bytes()
+        );
     }
 
     #[test]

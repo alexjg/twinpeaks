@@ -3,7 +3,7 @@
 use crate::block::{
     Peak, peak_subset, pow2, spec_cover, spec_peaks, spec_step_block, spec_tree_height,
 };
-use crate::domain::{Domain, spec_hash_leaf, spec_hash_sign, spec_unwritten_hash};
+use crate::domain::{Domain, spec_hash_leaf, spec_hash_sign, spec_hash_unwritten};
 use crate::ggm::{spec_derive_subseed, spec_stream_block_salts};
 use crate::merkle::spec_feed_blocks;
 use crate::proof::{PeakProof, SeedMode, spec_tree_bounds, spec_written_count};
@@ -19,6 +19,7 @@ pub struct AbstractPeakProof {
     pub seq_id: SequenceId,
     pub height: u8,
     pub unwritten: u64,
+    pub pad: Option<Seed>,
     pub first_hidden: bool,
     pub run_lengths: Seq<u64>,
     pub seed_mode: SeedMode,
@@ -38,6 +39,7 @@ pub open spec fn abstract_peak_proof<R>(
         seq_id: proof.seq_id,
         height: proof.height,
         unwritten: proof.unwritten,
+        pad: proof.pad,
         first_hidden: proof.first_hidden,
         run_lengths: proof.run_lengths@,
         seed_mode: proof.seed_mode,
@@ -69,10 +71,12 @@ pub open spec fn spec_revealed_total(is_hidden: bool, run_lengths: Seq<u64>) -> 
     }
 }
 
-/// Steps 1–4 of §5 Stateless Verification (public key, tree bounds, run lengths, seed mode).
+/// Steps 1–4 of §5 Stateless Verification (public key, tree bounds and padding pad, run lengths,
+/// seed mode).
 pub open spec fn spec_header_valid(proof: AbstractPeakProof) -> bool {
     &&& valid_public_key(proof.author.0)
     &&& spec_tree_bounds(proof.height, proof.unwritten)
+    &&& (proof.pad is Some <==> proof.unwritten > 0)
     &&& ({
         let n = spec_written_count(proof.height, proof.unwritten);
         &&& proof.run_lengths.len() >= 1
@@ -197,9 +201,16 @@ pub open spec fn spec_hidden_blocks(blocks: Seq<Peak>, hashes: Seq<NodeHash>) ->
     Seq::new(blocks.len(), |i: int| (blocks[i].height, hashes[i]))
 }
 
-/// Pair unwritten cover `blocks` with static domain-separated `UNWRITTEN[h]` hashes.
-pub open spec fn spec_unwritten_blocks(blocks: Seq<Peak>) -> Seq<(u8, NodeHash)> {
-    Seq::new(blocks.len(), |i: int| (blocks[i].height, spec_unwritten_hash(blocks[i].height as nat)))
+/// Pair unwritten cover `blocks` with their blinded padding hashes `U(pad, h, p)` (empty when
+/// `pad` is `None`).
+pub open spec fn spec_unwritten_blocks(pad: Option<Seed>, blocks: Seq<Peak>) -> Seq<(u8, NodeHash)> {
+    match pad {
+        Some(p) => Seq::new(
+            blocks.len(),
+            |i: int| (blocks[i].height, spec_hash_unwritten(p, blocks[i].height, blocks[i].start)),
+        ),
+        None => Seq::empty(),
+    }
 }
 
 /// §5 Step 5 left-to-right run parsing over `[0, n)`, returning `(blocks, rem_seeds, rem_hashes, rem_digests)`.
@@ -279,7 +290,7 @@ pub open spec fn spec_verify_proof(domain: Domain, proof: AbstractPeakProof) -> 
                 if rs.len() != 0 || rh.len() != 0 || rd.len() != 0 {
                     None
                 } else {
-                    let uw_blocks = spec_unwritten_blocks(spec_cover(n, proof.unwritten as nat));
+                    let uw_blocks = spec_unwritten_blocks(proof.pad, spec_cover(n, proof.unwritten as nat));
                     let final_stack = spec_feed_blocks(Seq::empty(), blocks + uw_blocks);
                     if final_stack.len() == 1 && final_stack[0].0 == proof.height {
                         let root = final_stack[0].1;

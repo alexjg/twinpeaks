@@ -19,7 +19,7 @@ open TwinPeaks
 /-- Free symbolic hash algebra (collision-free by constructor disjointness/injectivity). -/
 inductive SymHash where
   | leaf (digest : String) (salt : SymSeed) : SymHash
-  | unwritten : SymHash
+  | unwritten (pad : SymSeed) (h p : Nat) : SymHash
   | node (left right : SymHash) : SymHash
   | signMsg (domain : String) (root : SymHash) (seqId : Nat) (height : Nat) : SymHash
   deriving DecidableEq, Repr
@@ -34,6 +34,9 @@ structure SymSig where
 def symOps : CryptoOps String String SymHash SymSeed Nat Nat Nat SymSig where
   hashLeaf      := SymHash.leaf
   hashUnwritten := SymHash.unwritten
+  -- Symbolic stand-in for `pad_n = BLAKE3_KEYED(K_PAD, K_root || BE8(n))`: height 65 lies above
+  -- the GGM root (height 64), so no GGM tree seed equals or derives it.
+  hashPad       := fun s n => SymSeed.left s 65 n
   hashNode      := SymHash.node
   hashSign      := SymHash.signMsg
   hashSeq       := fun
@@ -89,10 +92,10 @@ def runWorkedExample : Option (WriterState String SymSeed × TrackerState String
   if looseA5.hashes.length != 3 then failure
   -- Full 8-commit proof via `mkFullTreeProof`:
   let leafFn := seqLeafFn symOps w5.commits "a5" tabASeedRoot
-  let root := treeHash (hashTreeLeaf symOps) symOps.hashNode (buildSequenceTree leafFn 8 3)
+  let root := padTreeHash symOps (symOps.hashPad tabASeedRoot 8) 8 (buildSequenceTree leafFn 3)
   let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId 3)
   let sPeak := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 3 0
-  let full8 := mkFullTreeProof authorPk tabASeqId 8 [sPeak] w5.commits sig
+  let full8 := mkFullTreeProof authorPk tabASeqId 8 [sPeak] none w5.commits sig
   if !verifyProof symOps appDomain full8 id then failure
   pure (w5, tr)
 
@@ -108,10 +111,10 @@ def fullTreeProof8 : PeakProof Nat Nat SymSeed SymHash Nat SymSig :=
   let sPk := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 3 0
   let tree := buildSequenceTree
     (fun idx => (seqALeaves.getD idx "",
-      deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 0 idx)) 8 3
-  let root := treeHash (hashTreeLeaf symOps) symOps.hashNode tree
+      deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 0 idx)) 3
+  let root := padTreeHash symOps (symOps.hashPad tabASeedRoot 8) 8 tree
   let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId 3)
-  mkFullTreeProof authorPk tabASeqId 8 [sPk] (List.range 8) sig
+  mkFullTreeProof authorPk tabASeqId 8 [sPk] none (List.range 8) sig
 
 #guard verifyProof symOps appDomain fullTreeProof8 (fun i => seqALeaves.getD i "") == true
 #guard verifyProof symOps otherDomain fullTreeProof8 (fun i => seqALeaves.getD i "") == false
@@ -196,7 +199,7 @@ def sparseHeight62Proof : PeakProof Nat Nat SymSeed SymHash String SymSig :=
   let finalStack := feedBlocks symOps.hashNode [] (allBlocks ++ [(0, hLeaf0), (0, hLeaf1)])
   let root := match finalStack with | [(_, r)] => r | _ => SymHash.leaf "err" (.root 0)
   let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId h)
-  { author := authorPk, seqId := tabASeqId, height := h, unwritten := 0,
+  { author := authorPk, seqId := tabASeqId, height := h, unwritten := 0, pad := none,
     firstHidden := true, runLengths := [hiddenLen, 2], seedMode := .prefix,
     seeds := [sPeak], hashes := fakeHashes, entries := ["d_penult", "d_last"], signature := sig }
 
@@ -229,8 +232,11 @@ def symScheme : Spec.Scheme String Nat Nat String :=
       !symScheme.isRedacted compact5 &&
       compact5.height == 3 &&
       compact5.unwritten == 3 &&
+      compact5.pad.isSome &&
       compact5.seeds.length == 2 &&
       symScheme.verify appDomain compact5 == some (authorPk, seq5Leaves) &&
+      -- Pad-presence rule: dropping the pad of an `unwritten > 0` proof is rejected.
+      symScheme.verify appDomain { compact5 with pad := none } == none &&
       -- Non-power-of-two boundary split & keyless reunification:
       (let inFrag1 := fun (c : String) => c ∈ ["c0", "c1", "c2"]
        match symScheme.slice compact5 inFrag1 false,
@@ -240,6 +246,7 @@ def symScheme : Spec.Scheme String Nat Nat String :=
          | some reunited =>
            symScheme.isCompact reunited &&
            reunited.unwritten == 3 &&
+           reunited.pad == compact5.pad &&
            symScheme.verify appDomain reunited == some (authorPk, seq5Leaves)
          | none => false
        | _, _ => false) &&
@@ -249,7 +256,10 @@ def symScheme : Spec.Scheme String Nat Nat String :=
        | [forked] =>
          symScheme.isRedacted forked &&
          forked.unwritten == 0 &&
+         forked.pad.isNone &&
          forked.runLengths == [3, 5] &&
+         -- Pad-presence rule: re-attaching a pad to an `unwritten = 0` proof is rejected.
+         symScheme.verify appDomain { forked with pad := compact5.pad } == none &&
          (symScheme.reunite forked forked).isNone &&
          symScheme.verify appDomain forked == some (authorPk, ["c0", "c1", "c2"])
        | _ => false)

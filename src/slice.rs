@@ -4,15 +4,17 @@
 //! restrict the proof to any non-empty subset of its currently revealed leaves in
 //! `O(entries.len() + hashes.len() + height)` time:
 //!
-//! - **Boundary slicing (`redact = false`):** Preserves [`SeedMode::Prefix`] (`peaks(n)` seeds)
-//!   and `proof.unwritten` while replacing newly hidden runs with their minimal dyadic cover hashes
-//!   in `hashes`. Used when splitting a sequence across transport or storage fragments that third
+//! - **Boundary slicing (`redact = false`):** Preserves [`SeedMode::Prefix`] (`peaks(n)` seeds),
+//!   `proof.unwritten`, and `proof.pad` while replacing newly hidden runs with their minimal dyadic
+//!   cover hashes in `hashes`. Used when splitting a sequence across transport or storage fragments that third
 //!   parties may later reunite into a single zero-hash proof via [`reunite_peak`](crate::reunite_peak).
 //! - **Cryptographic fork redaction (`redact = true`):** Emits [`SeedMode::Revealed`] (carrying
 //!   seeds *only* for retained revealed dyadic blocks), folds any trailing unwritten leaves into
-//!   the trailing hidden run (`unwritten = 0`), and zeroizes all wider input/intermediate seeds in
-//!   memory before returning. Excised digests remain blinded by 128-bit salts whose ancestor seeds
-//!   are gone, and the exact pre-fork leaf count `n` is hidden within `(2^(height - 1), 2^height]`.
+//!   the trailing hidden run (`unwritten = 0`, `pad = None`), and zeroizes all wider
+//!   input/intermediate seeds in memory before returning. Excised digests remain blinded by
+//!   128-bit salts whose ancestor seeds are gone, and because padding blocks are blinded by the
+//!   dropped per-signature pad, no hidden hash is recognisable as padding: the exact pre-fork leaf
+//!   count `n` is hidden within `(2^(height - 1), 2^height]`.
 //!
 //! Slicing is compositional: a sliced or redacted proof can be sliced again down to any non-empty
 //! subset of its remaining revealed leaves.
@@ -40,7 +42,13 @@
 //! }
 //! let snap = tracker.snapshot().unwrap();
 //! let full = PeakProof::full_peak(
-//!     author, writer.sequence_id(), snap.count, snap.seeds, leaves.clone(), snap.signature,
+//!     author,
+//!     writer.sequence_id(),
+//!     snap.count,
+//!     snap.seeds,
+//!     snap.pad,
+//!     leaves.clone(),
+//!     snap.signature,
 //! );
 //!
 //! // 1. Non-redacting boundary slice [2..5) keeps SeedMode::Prefix for later reunification:
@@ -53,6 +61,7 @@
 //! let forked = slice_proof_with(&full, |d| *d, |idx| idx <= 2, true).unwrap();
 //! assert_eq!(forked.seed_mode, SeedMode::Revealed);
 //! assert_eq!(forked.unwritten, 0);
+//! assert_eq!(forked.pad, None);
 //! assert_eq!(verify_proof(&domain, &forked, &IdentityResolver).unwrap().root, snap.root);
 //! ```
 use crate::block::{CoverIter, Peak, Peaks, peaks, step_block};
@@ -61,9 +70,7 @@ use crate::block::{
     peak_end_excl, peak_subset, peak_valid, pow2, pow2_64_eq, pow2_u64_shift,
     spec_cover_valid_tiling, valid_tiling,
 };
-#[cfg(verus_keep_ghost)]
-use crate::domain::spec_unwritten_hash;
-use crate::domain::{advance_unwritten_hash, hash_leaf, hash_unwritten_leaf, unwritten_hash};
+use crate::domain::{hash_leaf, hash_unwritten};
 use crate::ggm::{BlockSaltCursor, derive_subseed};
 use crate::merkle::TrackedMerkleStack;
 use crate::proof::{PeakProof, SeedMode, tree_written_count};
@@ -260,14 +267,16 @@ fn zeroize_cover_seeds(cover_seeds: &mut Vec<(Peak, Seed)>)
 /// [`verify_proof`](crate::verify_proof) first.
 ///
 /// - When `redact == true`, returns a [`SeedMode::Revealed`] proof with `unwritten == 0` and
-///   zeroizes all wider input/intermediate seeds before returning.
-/// - When `redact == false`, preserves [`SeedMode::Prefix`] and `proof.unwritten` so the resulting
-///   slice remains eligible for [`reunite_peak`](crate::reunite_peak).
+///   `pad == None` and zeroizes all wider input/intermediate seeds before returning.
+/// - When `redact == false`, preserves [`SeedMode::Prefix`], `proof.unwritten`, and `proof.pad`
+///   so the resulting slice remains eligible for [`reunite_peak`](crate::reunite_peak).
 ///
 /// # Errors
 ///
 /// - [`Error::InvalidPeak`] if `(proof.height, proof.unwritten)` violates tree bounds or merging
 ///   overflows the stack.
+/// - [`Error::InvalidPad`] if `proof.pad` is absent while `proof.unwritten > 0`, or present while
+///   `proof.unwritten == 0`.
 /// - [`Error::CannotPreserveWideSeeds`] if `redact == false` and `proof` is already redacted
 ///   (`SeedMode::Revealed`, or `SeedMode::LooseStep` with `n > 1`).
 /// - [`Error::InvalidRuns`], [`Error::InvalidSeeds`], [`Error::InvalidHashes`], or
@@ -288,8 +297,10 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
             &&& p.seq_id == proof.seq_id
             &&& p.height == proof.height
             &&& p.signature == proof.signature
-            &&& (redact ==> (p.seed_mode == SeedMode::Revealed && p.unwritten == 0))
-            &&& (!redact ==> (p.seed_mode == SeedMode::Prefix && p.unwritten == proof.unwritten))
+            &&& (redact ==> (p.seed_mode == SeedMode::Revealed && p.unwritten == 0 && p.pad is None))
+            &&& (!redact ==> (p.seed_mode == SeedMode::Prefix && p.unwritten == proof.unwritten
+                && p.pad == proof.pad))
+            &&& (p.pad is Some <==> p.unwritten > 0)
             &&& p.entries@.len() >= 1
             &&& p.run_lengths@.len() >= 1
             &&& spec_tree_bounds(p.height, p.unwritten)
@@ -301,6 +312,13 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         Some(n) => n,
         None => return Err(Error::InvalidPeak),
     };
+    let pad_ok = match proof.pad {
+        Some(_) => proof.unwritten > 0,
+        None => proof.unwritten == 0,
+    };
+    if !pad_ok {
+        return Err(Error::InvalidPad);
+    }
     if !redact {
         let can_preserve = match proof.seed_mode {
             SeedMode::Prefix => true,
@@ -617,17 +635,20 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
     // Replay the unwritten tail `[n, 2^height)` into `TrackedMerkleStack` so any merged
     // hidden block spanning excised commits + unwritten leaves is recorded!
     if proof.unwritten > 0 {
+        let mut pad = match proof.pad {
+            Some(p) => p,
+            None => {
+                zeroize_cover_seeds(&mut cover_seeds);
+                return Err(Error::InvalidPad);
+            }
+        };
         let mut uw_cover = CoverIter::new(n, proof.unwritten);
-        let mut uw_h: u8 = 0;
-        let mut uw_val = hash_unwritten_leaf();
         while uw_cover.rem > 0
             invariant
                 tracked.valid(),
                 (uw_cover.pos as nat) + (uw_cover.rem as nat) == (n as nat) + (proof.unwritten as nat),
                 (n as nat) + (proof.unwritten as nat) == tree_cap as nat,
                 (tree_cap as nat) < pow2(64),
-                uw_h < 64,
-                uw_val == spec_unwritten_hash(uw_h as nat),
                 forall|j: int| 0 <= j < cover_seeds@.len() ==> peak_valid(cover_seeds@[j].0),
             decreases uw_cover.rem,
         {
@@ -638,19 +659,15 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     Peak { height: 0, start: 0 }
                 }
             };
-            let h_val = if b.height >= uw_h {
-                let next_val = advance_unwritten_hash(uw_h, uw_val, b.height);
-                uw_h = b.height;
-                uw_val = next_val;
-                next_val
-            } else {
-                unwritten_hash(b.height)
-            };
+            let h_val = hash_unwritten(&pad, b.height, b.start);
             if tracked.push_and_merge(b, h_val).is_err() {
+                crate::trusted::zeroize_boundary::zeroize_seed(&mut pad.0);
                 zeroize_cover_seeds(&mut cover_seeds);
                 return Err(Error::InvalidPeak);
             }
         }
+        // The pad is not carried into a redacted output; erase the working copy either way.
+        crate::trusted::zeroize_boundary::zeroize_seed(&mut pad.0);
         if redact
             && push_segment(
                 &mut out_first_hidden,
@@ -679,6 +696,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
     // Steps 3 & 4: Emit hidden hashes from Step 1 table and output seeds.
     let out_seed_mode = if !redact { SeedMode::Prefix } else { SeedMode::Revealed };
     let out_unwritten = if !redact { proof.unwritten } else { 0u64 };
+    let out_pad = if !redact { proof.pad } else { None };
     let mut out_hashes: Vec<NodeHash> = Vec::new();
     let mut out_seeds: Vec<Seed> = Vec::new();
     if !redact {
@@ -784,6 +802,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
         seq_id: proof.seq_id,
         height: proof.height,
         unwritten: out_unwritten,
+        pad: out_pad,
         first_hidden: out_first_hidden,
         run_lengths: out_run_lengths,
         seed_mode: out_seed_mode,

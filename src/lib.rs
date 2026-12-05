@@ -98,7 +98,7 @@
 //!     so discarded commits remain blinded by 128-bit salts.
 //!
 //! - **Sequence Tracker & Snapshot ([`SequenceTracker`], [`StepOutcome`], [`TreeSnapshot`]):**
-//!   Lightweight per-`(author, seq_id)` state (`< 4 KiB`) kept by a receiver or compactor. As
+//!   Lightweight per-`(author, seq_id)` state (about 4 KiB) kept by a receiver or compactor. As
 //!   verified loose commits arrive in order, [`SequenceTracker::admit_step`] folds them into the
 //!   sequence frontier with **zero** extra Ed25519 checks and retires previous signatures. Calling
 //!   [`SequenceTracker::snapshot`] + [`PeakProof::full_peak`] exports **one** zero-hash
@@ -183,6 +183,7 @@
 //!     tab_a.sequence_id(),
 //!     snap.count,
 //!     snap.seeds,
+//!     snap.pad,
 //!     all_commits.clone(),
 //!     snap.signature,
 //! );
@@ -206,6 +207,7 @@
 //! let fork_proof = slice_proof_with(&fragment_proof, |d| *d, |idx| idx <= 1, true).unwrap();
 //! assert_eq!(fork_proof.seed_mode, SeedMode::Revealed);
 //! assert_eq!(fork_proof.unwritten, 0); // exact pre-fork commit count (5 vs 6..=8) is hidden
+//! assert_eq!(fork_proof.pad, None); // ...because the padding pad is dropped too
 //! assert_eq!(fork_proof.entries, vec![c0, c1]);
 //! assert_eq!(verify_proof(&domain, &fork_proof, &IdentityResolver).unwrap().root, snap.root);
 //! ```
@@ -275,8 +277,9 @@
 //! sequence is embedded in two parallel binary trees of height `H` (`2^H` leaves):
 //!
 //! - **Merkle digest tree:** Written positions `0..n` hold blinded commit leaves
-//!   `L_i = hash_leaf(commit_i, salt_i)`, while unused positions `n..2^H` hold static
-//!   domain-separated `UNWRITTEN` padding hashes.
+//!   `L_i = hash_leaf(commit_i, salt_i)`, while unused positions `n..2^H` are padding: each
+//!   aligned block `(h, p)` of the minimal cover of `[n, 2^H)` hashes to `U(pad, h, p)`, blinded by
+//!   a 16-byte per-signature `pad` derived from [`RootSeed`] and `n`.
 //! - **GGM seed tree:** Rooted at [`RootSeed`], splitting top-down into 16-byte subtree [`Seed`]s
 //!   and height-0 leaf blinding salts `salt_i`.
 //!
@@ -285,26 +288,28 @@
 //!                       /                                                   \
 //!             [0..4)                                                        [4..8)
 //!            /      \                                                      /      \
-//!       [0..2)      [2..4)                                            [4..6)      UNWRITTEN[1]
-//!        /  \        /  \                                              /  \         /      \
-//!      L0    L1    L2    L3                                          L4    L5     U0        U0
+//!       [0..2)      [2..4)                                            [4..6)      U(pad_6, 1, 6)
+//!        /  \        /  \                                              /  \
+//!      L0    L1    L2    L3                                          L4    L5
 //! ```
 //!
 //! - **Why arbitrary `n` needs only one signature:** Every step signs the single padded tree root
-//!   `R_n` (binding `Domain`, `seq_id`, and `height`, *not* `n`). Because `UNWRITTEN` subtrees have
-//!   known static hashes, a compacted proof for `n = 6` needs `0` Merkle hashes, `1` signature, and
-//!   just `2` subtree seeds covering `[0..4)` and `[4..6)`.
+//!   `R_n` (binding `Domain`, `seq_id`, and `height`, *not* `n`). Because the proof carries the
+//!   16-byte `pad` from which every padding hash is recomputed, a compacted proof for `n = 6` needs
+//!   `0` Merkle hashes, `1` signature, the `pad`, and just `2` subtree seeds covering `[0..4)` and
+//!   `[4..6)`.
 //! - **Why fork redaction hides the pre-fork commit count:** When `redact = true` prunes commits
 //!   `4..6` above, the excised written range `[4..6)` and the unwritten padding `[6..8)` merge into
-//!   one hidden subtree `[4..8)` with `unwritten = 0`—making a fork from `n = 5, 6, 7,` or `8`
+//!   one hidden subtree `[4..8)` with `unwritten = 0`, and the `pad` is dropped. Without the pad,
+//!   padding hashes look like any other hidden hash, making a fork from `n = 5, 6, 7,` or `8`
 //!   commits indistinguishable (`(2^(H - 1), 2^H]`).
 //!
-//! | Proof stage | [`SeedMode`] | `hashes` | `seeds` | `unwritten` |
-//! | --- | --- | --- | --- | --- |
-//! | Loose commit ([`Writer::step`]) | [`SeedMode::LooseStep`] | `popcount(k)` left siblings | 1 tip-block seed | `2^H - n` |
-//! | Compacted prefix ([`PeakProof::full_peak`]) | [`SeedMode::Prefix`] | `0` | `popcount(n)` prefix seeds | `2^H - n` |
-//! | Boundary slice (`redact = false`) | [`SeedMode::Prefix`] | hidden subtree cover | `popcount(n)` prefix seeds | `2^H - n` |
-//! | Redacted fork (`redact = true`) | [`SeedMode::Revealed`] | hidden subtree cover | 1 per revealed block | `0` |
+//! | Proof stage | [`SeedMode`] | `hashes` | `seeds` | `unwritten` | `pad` |
+//! | --- | --- | --- | --- | --- | --- |
+//! | Loose commit ([`Writer::step`]) | [`SeedMode::LooseStep`] | `popcount(k)` left siblings | 1 tip-block seed | `2^H - n` | `Some` iff `unwritten > 0` |
+//! | Compacted prefix ([`PeakProof::full_peak`]) | [`SeedMode::Prefix`] | `0` | `popcount(n)` prefix seeds | `2^H - n` | `Some` iff `unwritten > 0` |
+//! | Boundary slice (`redact = false`) | [`SeedMode::Prefix`] | hidden subtree cover | `popcount(n)` prefix seeds | `2^H - n` | `Some` iff `unwritten > 0` |
+//! | Redacted fork (`redact = true`) | [`SeedMode::Revealed`] | hidden subtree cover | 1 per revealed block | `0` | `None` |
 //!
 //! ---
 //!
@@ -328,7 +333,7 @@
 //!   `std::error::Error` for [`Error`].
 //! - `rand` *(default)* — enables `RootSeed::random()` via OS entropy (`getrandom`).
 //! - `default-features = false` — `#![no_std]` + `alloc`. Stateless verification ([`verify_proof`]
-//!   and [`ProofVerifier`]) performs **zero heap allocations** and uses `< 4 KiB` of stack space.
+//!   and [`ProofVerifier`]) performs **zero heap allocations** and uses under 8 KiB of fixed working state (excluding the Ed25519 check).
 //!
 //! ## Modules
 //!

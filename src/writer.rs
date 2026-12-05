@@ -62,7 +62,7 @@
 use crate::block::{MAX_LEAVES, Peak, tree_height};
 #[cfg(verus_keep_ghost)]
 use crate::block::{peak_end_excl, peak_valid, pow2, pow2_64_eq, pow2_pos, pow2_u64_shift};
-use crate::domain::{Domain, hash_leaf, hash_node, hash_seq, hash_sign};
+use crate::domain::{Domain, hash_leaf, hash_node, hash_pad, hash_seq, hash_sign};
 use crate::ggm::derive_subseed;
 use crate::merkle::MerkleStack;
 use crate::proof::{AdoptedRun, AdoptionRecord, PeakProof, SeedMode};
@@ -88,6 +88,7 @@ pub struct PreparedStep {
     next_n: u64,
     height: u8,
     unwritten: u64,
+    pad: Option<Seed>,
     root: NodeHash,
     message: [u8; 32],
     next_peaks: [Peak; 64],
@@ -146,7 +147,8 @@ impl PreparedStep {
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct StepOutput {
     /// Canonical single-entry [`SeedMode::LooseStep`] proof for the writer's own digest at leaf
-    /// `k = next_n - 1`, carrying `popcount(k)` left-sibling hashes and 1 step seed.
+    /// `k = next_n - 1`, carrying `popcount(k)` left-sibling hashes, 1 step seed, and the
+    /// padding pad `pad_{next_n}` when `next_n` is not a power of two.
     pub own_proof: PeakProof<Digest>,
     /// Sequence Merkle root `R_{k + 1}` after appending `adopted` and `own`.
     pub own_root: NodeHash,
@@ -236,7 +238,7 @@ fn writer_push_leaf(
 }
 
 /// Fold frontier blocks `peaks[0..len]` followed by the implicit unwritten tail `[n, 2^height)`
-/// into the single sequence Merkle root `R_n`.
+/// (blinded by `pad`) into the single sequence Merkle root `R_n`.
 #[verifier::spinoff_prover]
 fn compute_tree_root(
     peaks: &[Peak; 64],
@@ -245,6 +247,7 @@ fn compute_tree_root(
     n: u64,
     height: u8,
     unwritten: u64,
+    pad: Option<Seed>,
 ) -> (out: Option<NodeHash>)
     requires
         len <= 64,
@@ -271,7 +274,7 @@ fn compute_tree_root(
         }
         i += 1;
     }
-    if fold_unwritten_tail(n, unwritten, &mut stack).is_err() {
+    if fold_unwritten_tail(n, unwritten, pad, &mut stack).is_err() {
         return None;
     }
     stack.finish(height)
@@ -432,8 +435,18 @@ impl Writer {
         proof { pow2_u64_shift(height); }
         let tree_cap: u64 = 1u64 << height;
         let unwritten = tree_cap - next_n;
+        // Per-signature padding pad, derived from the root seed (never from the GGM tree).
+        let pad = if unwritten > 0 { Some(hash_pad(&k_root.0, next_n)) } else { None };
 
-        let root = match compute_tree_root(&next_peaks, &next_roots, next_len, next_n, height, unwritten) {
+        let root = match compute_tree_root(
+            &next_peaks,
+            &next_roots,
+            next_len,
+            next_n,
+            height,
+            unwritten,
+            pad,
+        ) {
             Some(r) => r,
             None => return None,
         };
@@ -467,6 +480,7 @@ impl Writer {
             next_n,
             height,
             unwritten,
+            pad,
             root,
             message,
             next_peaks,
@@ -544,6 +558,7 @@ impl Writer {
             seq_id: self.seq_id,
             height: prepared.height,
             unwritten: prepared.unwritten,
+            pad: prepared.pad,
             first_hidden,
             run_lengths,
             seed_mode: SeedMode::LooseStep,

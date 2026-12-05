@@ -2,20 +2,20 @@
 //!
 //! A single left-to-right verification pass authenticates every [`PeakProof`] variant—canonical
 //! loose commits (`SeedMode::LooseStep`), full-prefix proofs (`SeedMode::Prefix`), boundary slices,
-//! and redacted fork proofs (`SeedMode::Revealed`)—using **zero heap allocations** and `< 4 KiB` of
+//! and redacted fork proofs (`SeedMode::Revealed`)—using **zero heap allocations** and under 8 KiB of
 //! stack space (`MerkleStack` + `BlockSaltCursor` + optional `SpineCache`):
 //!
-//! 1. Validate the author public key, tree bounds (`height < 64`, `unwritten < 2^height`),
-//!    non-empty run partition summing to `n = 2^height - unwritten`, and seed count for
-//!    `proof.seed_mode`.
+//! 1. Validate the author public key, tree bounds (`height < 64`, `unwritten < 2^height`), padding
+//!    pad presence (`pad.is_some()` iff `unwritten > 0`), non-empty run partition summing to
+//!    `n = 2^height - unwritten`, and seed count for `proof.seed_mode`.
 //! 2. Walk `run_lengths` left-to-right across `[0, n)`:
 //!    - Hidden runs consume one pre-hashed subtree [`NodeHash`] per block in `cover(pos, c)` from
 //!      `proof.hashes`.
 //!    - Revealed runs derive or read each cover block's [`Seed`], stream leaf salts via
 //!      [`BlockSaltCursor`], resolve leaf digests via [`DigestResolver`], and push
 //!      `hash_leaf(digest, salt)` into [`MerkleStack`].
-//! 3. Fold trailing unwritten padding `[n, 2^height)` using domain-separated `UNWRITTEN[h]` subtree
-//!    hashes (`<= height - 1` compressions).
+//! 3. Fold trailing unwritten padding `[n, 2^height)` using one blinded padding hash
+//!    `U(pad, h, p)` per block of `cover(n, unwritten)` (`<= height` compressions).
 //! 4. Extract the single root at `proof.height` and enforce strict Ed25519 verification over
 //!    `hash_sign(domain, root, seq_id, height)`.
 //!
@@ -79,11 +79,9 @@ use crate::block::{
     pow2_strict_mono, pow2_u64_shift, spec_cover, spec_cover_valid_tiling, spec_peaks,
     spec_step_block, spec_step_block_valid, spec_tree_height, valid_tiling,
 };
-use crate::domain::{
-    Domain, advance_unwritten_hash, hash_leaf, hash_sign, hash_unwritten_leaf, unwritten_hash,
-};
+use crate::domain::{Domain, hash_leaf, hash_sign, hash_unwritten};
 #[cfg(verus_keep_ghost)]
-use crate::domain::{spec_hash_sign, spec_unwritten_hash};
+use crate::domain::spec_hash_sign;
 use crate::ggm::{BlockSaltCursor, SpineCache};
 #[cfg(verus_keep_ghost)]
 use crate::ggm::{spec_derive_subseed, spec_stream_block_salts_len};
@@ -327,7 +325,8 @@ impl WideCoverCursor {
     }
 }
 
-/// Validate Steps 1–4 of §5 Stateless Verification (public key, tree bounds, run lengths, seed mode).
+/// Validate Steps 1–4 of §5 Stateless Verification (public key, tree bounds and padding pad, run
+/// lengths, seed mode).
 #[verifier::spinoff_prover]
 fn validate_header<R, Res: DigestResolver<R>>(
     proof: &PeakProof<R>,
@@ -370,6 +369,13 @@ fn validate_header<R, Res: DigestResolver<R>>(
         Some(n) => n,
         None => return Err(Error::InvalidPeak),
     };
+    let pad_ok = match proof.pad {
+        Some(_) => proof.unwritten > 0,
+        None => proof.unwritten == 0,
+    };
+    if !pad_ok {
+        return Err(Error::InvalidPad);
+    }
     if proof.run_lengths.is_empty() {
         return Err(Error::InvalidRuns);
     }
@@ -861,12 +867,15 @@ fn verify_revealed_run<R, Res: DigestResolver<R>>(
     Ok(())
 }
 
-/// Fold the implicit unwritten tail `[n, n + unwritten)` using domain-separated `UNWRITTEN[h]`
-/// hashes (`<= H - 1` BLAKE3 compressions total).
+/// Fold the implicit unwritten tail `[n, n + unwritten)` using one blinded padding hash
+/// `U(pad, h, p)` per block of `cover(n, unwritten)` (`<= H` BLAKE3 compressions total).
+///
+/// Fails with [`Error::InvalidPad`] unless `pad.is_some()` iff `unwritten > 0`.
 #[verifier::spinoff_prover]
 pub(crate) fn fold_unwritten_tail(
     n: u64,
     unwritten: u64,
+    pad: Option<Seed>,
     stack: &mut MerkleStack,
 ) -> (out: Result<(), Error>)
     requires
@@ -874,36 +883,44 @@ pub(crate) fn fold_unwritten_tail(
         old(stack).valid(),
     ensures
         final(stack).valid(),
+        out is Ok ==> (pad is Some <==> unwritten > 0),
         out is Ok ==> final(stack).view() == spec_feed_blocks(
             old(stack).view(),
-            spec_unwritten_blocks(spec_cover(n as nat, unwritten as nat)),
+            spec_unwritten_blocks(pad, spec_cover(n as nat, unwritten as nat)),
         ),
 {
-    if unwritten == 0 {
-        proof {
-            let bs = spec_cover(n as nat, 0);
-            assert(bs.len() == 0);
-            assert(spec_unwritten_blocks(bs).len() == 0);
+    let pad_seed = match pad {
+        Some(p) => {
+            if unwritten == 0 {
+                return Err(Error::InvalidPad);
+            }
+            p
         }
-        return Ok(());
-    }
+        None => {
+            if unwritten != 0 {
+                return Err(Error::InvalidPad);
+            }
+            proof {
+                assert(spec_unwritten_blocks(pad, spec_cover(n as nat, 0)).len() == 0);
+                assert(spec_feed_blocks(old(stack).view(), Seq::empty()) == old(stack).view());
+            }
+            return Ok(());
+        }
+    };
     let ghost full_bs = spec_cover(n as nat, unwritten as nat);
     let mut cover = CoverIter::new(n, unwritten);
-    let mut uw_h: u8 = 0;
-    let mut uw_val = hash_unwritten_leaf();
     let ghost mut done: int = 0;
     let ghost mut fed: Seq<(u8, NodeHash)> = Seq::empty();
     while cover.rem > 0
         invariant
             stack.valid(),
+            pad == Some(pad_seed),
             (cover.pos as nat) + (cover.rem as nat) == (n as nat) + (unwritten as nat),
             (n as nat) + (unwritten as nat) < pow2(64),
-            uw_h < 64,
-            uw_val == spec_unwritten_hash(uw_h as nat),
             0 <= done <= full_bs.len(),
             done + cover.spec_remaining().len() == full_bs.len(),
             full_bs.skip(done) =~= cover.spec_remaining(),
-            fed == spec_unwritten_blocks(full_bs.take(done)),
+            fed == spec_unwritten_blocks(pad, full_bs.take(done)),
             stack.view() == spec_feed_blocks(old(stack).view(), fed),
         decreases cover.rem,
     {
@@ -914,14 +931,7 @@ pub(crate) fn fold_unwritten_tail(
                 Peak { height: 0, start: 0 }
             }
         };
-        let h_val = if b.height >= uw_h {
-            let next_val = advance_unwritten_hash(uw_h, uw_val, b.height);
-            uw_h = b.height;
-            uw_val = next_val;
-            next_val
-        } else {
-            unwritten_hash(b.height)
-        };
+        let h_val = hash_unwritten(&pad_seed, b.height, b.start);
         let ghost prev_stack = stack.view();
         stack.push_and_merge(b.height, h_val)?;
         proof {
@@ -930,7 +940,7 @@ pub(crate) fn fold_unwritten_tail(
             spec_feed_blocks_append(old(stack).view(), fed, seq![(b.height, h_val)]);
             spec_feed_blocks_step(prev_stack, (b.height, h_val), Seq::empty());
             assert(full_bs[done] == b);
-            assert(next_fed =~= spec_unwritten_blocks(full_bs.take(done + 1)));
+            assert(next_fed =~= spec_unwritten_blocks(pad, full_bs.take(done + 1)));
             fed = next_fed;
             done = done + 1;
         }
@@ -945,7 +955,7 @@ pub(crate) fn fold_unwritten_tail(
 
 /// Statelessly verify `proof` in a single left-to-right pass under `domain`.
 ///
-/// Allocates zero heap memory (`< 4 KiB` stack) and executes
+/// Allocates zero heap memory (under 8 KiB of fixed working state, excluding the Ed25519 check) and executes
 /// `O(proof.entries.len() + proof.hashes.len() + proof.height)` keyed-BLAKE3 compressions plus one
 /// strict Ed25519 signature check.
 ///
@@ -954,6 +964,8 @@ pub(crate) fn fold_unwritten_tail(
 /// - [`Error::InvalidPublicKey`] if `proof.author` is not a valid canonical Ed25519 public key.
 /// - [`Error::InvalidPeak`] if `proof.height >= 64`, `proof.unwritten >= 2^proof.height`, or a
 ///   `SeedMode::LooseStep` proof has non-minimal `height != ceil_log2(n)`.
+/// - [`Error::InvalidPad`] if `proof.pad` is absent while `proof.unwritten > 0`, or present while
+///   `proof.unwritten == 0`.
 /// - [`Error::InvalidRuns`] if `proof.run_lengths` is empty, contains `0`, overflows `u64`, or
 ///   does not sum to `n = 2^proof.height - proof.unwritten`.
 /// - [`Error::InvalidEntries`] if the proof reveals zero leaves or `proof.entries.len()` does not
@@ -1166,9 +1178,9 @@ pub fn verify_proof<R, Res: DigestResolver<R>>(
         return Err(Error::InvalidEntries);
     }
 
-    fold_unwritten_tail(n, proof.unwritten, &mut stack)?;
+    fold_unwritten_tail(n, proof.unwritten, proof.pad, &mut stack)?;
     proof {
-        let uw_blocks = spec_unwritten_blocks(spec_cover(n as nat, proof.unwritten as nat));
+        let uw_blocks = spec_unwritten_blocks(proof.pad, spec_cover(n as nat, proof.unwritten as nat));
         spec_feed_blocks_append(Seq::empty(), fed_blocks, uw_blocks);
     }
 
@@ -1234,13 +1246,13 @@ pub struct ProofVerifier {
 
 #[cfg(not(verus_keep_ghost))]
 impl ProofVerifier {
-    /// Validate header invariants (`PublicKey`, tree bounds, run partition, and `SeedMode` count)
-    /// and construct a resumable verifier for `proof`.
+    /// Validate header invariants (`PublicKey`, tree bounds, padding pad presence, run partition,
+    /// and `SeedMode` count) and construct a resumable verifier for `proof`.
     ///
     /// # Errors
     ///
     /// Returns the same header validation errors as [`verify_proof`] (`InvalidPublicKey`,
-    /// `InvalidPeak`, `InvalidRuns`, `InvalidEntries`, `InvalidSeeds`).
+    /// `InvalidPeak`, `InvalidPad`, `InvalidRuns`, `InvalidEntries`, `InvalidSeeds`).
     pub fn new<R, Res: DigestResolver<R>>(
         proof: &PeakProof<R>,
         resolver: &Res,
@@ -1348,7 +1360,7 @@ impl ProofVerifier {
                 if self.entry_idx != proof.entries.len() {
                     return Err(Error::InvalidEntries);
                 }
-                fold_unwritten_tail(self.n, proof.unwritten, &mut self.stack)?;
+                fold_unwritten_tail(self.n, proof.unwritten, proof.pad, &mut self.stack)?;
                 self.unwritten_done = true;
             }
             let root = self.stack.finish(proof.height).ok_or(Error::InvalidPeak)?;

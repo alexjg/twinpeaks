@@ -1,7 +1,7 @@
 use ed25519_dalek::{Signer, SigningKey};
 use twinpeaks::block::{CoverIter, peaks, tree_height};
 use twinpeaks::compact::{CoverCandidate, select_greedy_cover};
-use twinpeaks::domain::{hash_leaf, hash_sign};
+use twinpeaks::domain::{K_UNWRITTEN, hash_leaf, hash_node, hash_sign, hash_unwritten};
 use twinpeaks::ggm::derive_subseed;
 use twinpeaks::merkle::MerkleStack;
 use twinpeaks::{
@@ -123,6 +123,7 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
         writer.sequence_id(),
         7,
         snap7.seeds.clone(),
+        snap7.pad,
         leaves[0..7].to_vec(),
         snap7.signature,
     );
@@ -173,6 +174,7 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
         writer.sequence_id(),
         8,
         snap8.seeds.clone(),
+        snap8.pad,
         leaves[0..8].to_vec(),
         snap8.signature,
     );
@@ -227,6 +229,7 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
         writer.sequence_id(),
         11,
         snap11.seeds.clone(),
+        snap11.pad,
         leaves[0..11].to_vec(),
         snap11.signature,
     );
@@ -275,6 +278,7 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
     assert!(synced.advance_from_verified_peak(
         &vp_full7,
         &full7.seeds,
+        full7.pad,
         full7.signature,
         &leaves[0..7]
     ));
@@ -283,6 +287,7 @@ fn worked_example_two_tab_adoption_collapse_forks_and_reunification() {
     assert!(synced.advance_from_verified_peak(
         &vp_full11,
         &full11.seeds,
+        full11.pad,
         full11.signature,
         &leaves[7..11]
     ));
@@ -342,6 +347,7 @@ fn height_62_sparse_proof_verifies_and_slices_in_microseconds() {
         seq_id,
         height: h,
         unwritten: 0,
+        pad: None,
         first_hidden: true,
         run_lengths: vec![hidden_len, 2],
         seed_mode: SeedMode::Prefix,
@@ -393,12 +399,58 @@ fn tamper_and_greedy_cover_checks() {
         Err(Error::InvalidSignature)
     );
 
-    // Tampered unwritten count on n = 3 (H = 2, unwritten = 1 -> 0) fails run sum check
+    // Tampered unwritten count on n = 3 (H = 2, unwritten = 1 -> 0, pad dropped) fails run sum check
     let mut bad_uw = out2.own_proof.clone();
     bad_uw.unwritten = 0;
+    bad_uw.pad = None;
     assert_eq!(
         verify_proof(&domain, &bad_uw, &IdentityResolver),
         Err(Error::InvalidRuns)
+    );
+
+    // Pad presence rule: `pad.is_some()` iff `unwritten > 0`.
+    assert_eq!(out2.own_proof.unwritten, 1);
+    assert!(out2.own_proof.pad.is_some());
+    let mut missing_pad = out2.own_proof.clone();
+    missing_pad.pad = None;
+    assert_eq!(
+        verify_proof(&domain, &missing_pad, &IdentityResolver),
+        Err(Error::InvalidPad)
+    );
+    assert!(matches!(
+        ProofVerifier::new(&missing_pad, &IdentityResolver),
+        Err(Error::InvalidPad)
+    ));
+    assert_eq!(
+        slice_proof_with(&missing_pad, |d| *d, |_| true, true),
+        Err(Error::InvalidPad)
+    );
+    assert_eq!(out1.own_proof.unwritten, 0);
+    assert_eq!(out1.own_proof.pad, None);
+    let mut extra_pad = out1.own_proof.clone();
+    extra_pad.pad = Some(Seed([0u8; 16]));
+    assert_eq!(
+        verify_proof(&domain, &extra_pad, &IdentityResolver),
+        Err(Error::InvalidPad)
+    );
+    assert!(matches!(
+        ProofVerifier::new(&extra_pad, &IdentityResolver),
+        Err(Error::InvalidPad)
+    ));
+    assert_eq!(
+        slice_proof_with(&extra_pad, |d| *d, |_| true, true),
+        Err(Error::InvalidPad)
+    );
+    // A present but wrong pad changes the root and fails the signature check.
+    let mut wrong_pad = out2.own_proof.clone();
+    wrong_pad.pad = Some(Seed([0u8; 16]));
+    assert_eq!(
+        verify_proof(&domain, &wrong_pad, &IdentityResolver),
+        Err(Error::InvalidSignature)
+    );
+    assert_eq!(
+        verify_budgeted(&domain, &wrong_pad, &IdentityResolver, 1),
+        Err(Error::InvalidSignature)
     );
 
     // Empty slice rejected
@@ -433,4 +485,91 @@ fn tamper_and_greedy_cover_checks() {
     ];
     assert_eq!(select_greedy_cover(4, &candidates), Some(vec![2]));
     assert_eq!(select_greedy_cover(5, &candidates), None);
+}
+
+#[test]
+fn redacted_fork_hides_padding_and_leaf_count() {
+    // H = 10, n = 600: cover(600, 424) = [(3, 600), (5, 608), (7, 640), (8, 768)], so the blocks
+    // (7, 640) and (8, 768) lie wholly in the unwritten region.
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let author = PublicKey(sk.verifying_key().to_bytes());
+    let domain = Domain::from_context(b"pad-hiding-test");
+    let mut writer = Writer::new(domain, author, RootSeed::from_bytes([77u8; 16]));
+    let mut tracker = SequenceTracker::new(domain, author, writer.sequence_id());
+
+    let n: u64 = 600;
+    let leaves: Vec<Digest> = (0..n).map(|i| digest(&format!("pad-{i}"))).collect();
+    for &d in &leaves {
+        let out = writer.step(&[], d, sign_with(&sk)).unwrap();
+        let vp = verify_proof(&domain, &out.own_proof, &IdentityResolver).unwrap();
+        match tracker.admit_step(d, &[], &out.extra_seeds, &out.own_proof, vp.root, true) {
+            StepOutcome::Advanced { .. } => {}
+            StepOutcome::Fallback(_) => panic!("expected contiguous advance"),
+        }
+    }
+    let snap = tracker.snapshot().unwrap();
+    assert_eq!((snap.count, snap.height, snap.unwritten), (600, 10, 424));
+    let pad = snap.pad.expect("n = 600 is not a power of two");
+    let full = PeakProof::full_peak(
+        author,
+        writer.sequence_id(),
+        snap.count,
+        snap.seeds.clone(),
+        snap.pad,
+        leaves.clone(),
+        snap.signature,
+    );
+    assert_eq!(
+        verify_proof(&domain, &full, &IdentityResolver).unwrap().root,
+        snap.root
+    );
+
+    // Fork keeping leaves 0..=520: the hidden suffix [521, 1024) absorbs the padding.
+    let forked = slice_proof_with(&full, |d| *d, |i| i <= 520, true).unwrap();
+    assert_eq!(forked.seed_mode, SeedMode::Revealed);
+    assert_eq!(forked.unwritten, 0);
+    assert_eq!(forked.pad, None);
+    assert_eq!(forked.run_lengths, vec![521, 503]);
+    assert_eq!(
+        verify_proof(&domain, &forked, &IdentityResolver)
+            .unwrap()
+            .root,
+        snap.root
+    );
+    assert_eq!(
+        verify_budgeted(&domain, &forked, &IdentityResolver, 3).unwrap().root,
+        snap.root
+    );
+
+    let hidden: Vec<(u8, u64, NodeHash)> = CoverIter::new(521, 503)
+        .zip(forked.hashes.iter())
+        .map(|(b, h)| (b.height, b.start, *h))
+        .collect();
+    assert_eq!(hidden.len(), forked.hashes.len());
+    assert_eq!(
+        hidden.iter().map(|&(h, p, _)| (h, p)).collect::<Vec<_>>(),
+        vec![(0, 521), (1, 522), (2, 524), (4, 528), (5, 544), (6, 576), (7, 640), (8, 768)]
+    );
+
+    // No hidden hash equals a publicly computable padding value: neither the old recursive
+    // UNWRITTEN[h] constants nor a padding hash under any pad the verifier could guess.
+    let mut public_padding = Vec::new();
+    let mut u = NodeHash(*blake3::keyed_hash(&K_UNWRITTEN, b"").as_bytes());
+    for _ in 0..=10 {
+        public_padding.push(u);
+        u = hash_node(&u, &u);
+    }
+    for &(h, p, x) in &hidden {
+        assert!(!public_padding.contains(&x), "hidden block ({h}, {p}) is a public constant");
+        assert_ne!(x, hash_unwritten(&Seed([0u8; 16]), h, p));
+    }
+
+    // The wholly-unwritten blocks are recognisable only with the dropped per-signature pad.
+    assert_eq!(hidden[6].2, hash_unwritten(&pad, 7, 640));
+    assert_eq!(hidden[7].2, hash_unwritten(&pad, 8, 768));
+
+    // The pad is per-n: the loose proof at a different n carries an unrelated pad.
+    let out_next = writer.step(&[], digest("pad-next"), sign_with(&sk)).unwrap();
+    assert_eq!(out_next.own_proof.unwritten, 423);
+    assert_ne!(out_next.own_proof.pad, Some(pad));
 }

@@ -36,7 +36,13 @@
 //! }
 //! let snap = tracker.snapshot().unwrap();
 //! let full = PeakProof::full_peak(
-//!     author, writer.sequence_id(), snap.count, snap.seeds, leaves.clone(), snap.signature,
+//!     author,
+//!     writer.sequence_id(),
+//!     snap.count,
+//!     snap.seeds,
+//!     snap.pad,
+//!     leaves.clone(),
+//!     snap.signature,
 //! );
 //!
 //! // Split into two non-redacting boundary fragments [0..3) and [3..6):
@@ -104,6 +110,7 @@ pub fn reunite_peak<R, Res: DigestResolver<R>>(
             &&& p.seq_id == source_proof.seq_id
             &&& p.height == source_proof.height
             &&& p.unwritten == source_proof.unwritten
+            &&& p.pad == source_proof.pad
             &&& p.seed_mode == SeedMode::Prefix
             &&& p.hashes@.len() == 0
             &&& p.entries@ == full_entries@
@@ -137,6 +144,7 @@ pub fn reunite_peak<R, Res: DigestResolver<R>>(
         seq_id: source_proof.seq_id,
         height: source_proof.height,
         unwritten: source_proof.unwritten,
+        pad: source_proof.pad,
         first_hidden: false,
         run_lengths,
         seed_mode: SeedMode::Prefix,

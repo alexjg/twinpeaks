@@ -1,9 +1,10 @@
 /-
   §8.1 Third-party Run-Interval Slicing & Redaction (`sliceProof`) for Plain Merkle Trees:
   - `O(|entries| + |hashes| + height)` run-interval partitioning (never `O(2^height)`),
-  - Step 1 replays `[0, n)` AND `[n, 2^height)` (`UNWRITTEN`) into `feedBlocksTracked`,
+  - Step 1 replays `[0, n)` AND the blinded padding blocks `U(pad, h, p)` of `[n, 2^height)` into
+    `feedBlocksTracked`,
   - When `redact = true`, appends `(true, unwritten)` so excised commits and unwritten padding
-    coalesce into one hidden suffix (`unwritten = 0`, hiding pre-fork `n`),
+    coalesce into one hidden suffix (`unwritten = 0`, `pad = none`, hiding pre-fork `n`),
   - Step 3 hash lookup totality via `slicing_records_maximal_subblock`,
   - Step 4 nested seed-cover lookup totality via `parsed.revealedCover`,
   - `redact = true` seed confinement (`sliceProof_redact_seeds_confined`), and
@@ -297,7 +298,7 @@ def sliceProof {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Typ
           if !parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty then
             none
           else
-            let allBlocks := parsed.blocks ++ unwrittenBlocks ops n proof.unwritten
+            let allBlocks := parsed.blocks ++ unwrittenBlocks ops proof.pad n proof.unwritten
             let (_, recorded) := feedBlocksTracked ops.hashNode [] [] allBlocks
             match partitionInputRuns keep 0 runs proof.entries with
             | none => none
@@ -314,12 +315,14 @@ def sliceProof {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Typ
                   | some (outHashes, derivedSeeds) =>
                     let outSeedMode := if redact then SeedMode.revealed else SeedMode.prefix
                     let outUnwritten := if redact then 0 else proof.unwritten
+                    let outPad := if redact then none else proof.pad
                     let outSeeds := if redact then derivedSeeds else proof.seeds
                     let sliced : PeakProof PubKey SeqId Seed Hash DigestRef Sig := {
                       author      := proof.author
                       seqId       := proof.seqId
                       height      := proof.height
                       unwritten   := outUnwritten
+                      pad         := outPad
                       firstHidden := outFirstHid
                       runLengths  := outRunLengths
                       seedMode    := outSeedMode
@@ -341,7 +344,8 @@ theorem sliceProof_header_eq {Domain Digest Hash Seed SeqId PubKey PrivKey Sig D
     (h : sliceProof ops proof resolve keep redact = some (out, rev)) :
     out.author = proof.author ∧ out.seqId = proof.seqId ∧
     out.height = proof.height ∧ out.signature = proof.signature ∧
-    (redact = false → out.seedMode = .prefix ∧ out.unwritten = proof.unwritten ∧ out.seeds = proof.seeds) := by
+    (redact = false → out.seedMode = .prefix ∧ out.unwritten = proof.unwritten ∧ out.seeds = proof.seeds ∧
+      out.pad = proof.pad) := by
   unfold sliceProof at h
   by_cases h1 : (!headerChecksOk ops proof) = true
   · simp only [h1, ↓reduceIte] at h; cases h
@@ -373,7 +377,7 @@ theorem sliceProof_header_eq {Domain Digest Hash Seed SeqId PubKey PrivKey Sig D
                 | some cs =>
                   rw [h8] at h; dsimp only at h
                   cases h9 : emitOutputRuns ops.ggmLeft ops.ggmRight
-                      (feedBlocksTracked ops.hashNode [] [] (parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten)).2
+                      (feedBlocksTracked ops.hashNode [] [] (parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten)).2
                       parsed.revealedCover redact 0 (expandRuns cs.1 cs.2) with
                   | none => rw [h9] at h; cases h
                   | some em =>
@@ -390,7 +394,7 @@ theorem sliceProof_redact_mode {Domain Digest Hash Seed SeqId PubKey PrivKey Sig
     (out : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
     (rev : List (Nat × DigestRef × Seed))
     (h : sliceProof ops proof resolve keep true = some (out, rev)) :
-    out.seedMode = .revealed ∧ out.unwritten = 0 := by
+    out.seedMode = .revealed ∧ out.unwritten = 0 ∧ out.pad = none := by
   unfold sliceProof at h
   simp only [Bool.not_true, Bool.false_and, Bool.false_eq_true, ↓reduceIte] at h
   split at h; · cases h
@@ -403,7 +407,7 @@ theorem sliceProof_redact_mode {Domain Digest Hash Seed SeqId PubKey PrivKey Sig
   split at h; · cases h
   simp only [Option.some.injEq, Prod.mk.injEq] at h
   rcases h with ⟨rfl, _⟩
-  exact ⟨rfl, rfl⟩
+  exact ⟨rfl, rfl, rfl⟩
 
 theorem sliceProof_preserves_redacted {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
@@ -1495,7 +1499,7 @@ theorem sliceProof_empty
               exact Classical.byContradiction fun hne => hrem (Or.inr hne)
             have hrev_eq : parsed.revealed = revealed := by
               cases hstk : feedBlocks ops.hashNode []
-                  ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                  ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                     fun bh => (bh.1.h, bh.2)) with
               | nil => rw [hstk] at hver; cases hver
               | cons hd tl =>
@@ -1576,7 +1580,7 @@ theorem sliceProof_verifies
           have hremE : parsed.remEntries = [] := by
             simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hrem
             exact Classical.byContradiction fun hne' => hrem (Or.inr hne')
-          let allBlocks := parsed.blocks ++ unwrittenBlocks ops n proof.unwritten
+          let allBlocks := parsed.blocks ++ unwrittenBlocks ops proof.pad n proof.unwritten
           -- Unpack `feedBlocks` and Ed25519 signature check from `hver`:
           cases hstk : feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) with
           | nil => change (match feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) with | _ => _) = _ at hver; rw [hstk] at hver; cases hver
@@ -1600,8 +1604,8 @@ theorem sliceProof_verifies
                     parsed hpr with ⟨htParsed, hrevMem⟩
                 rw [sumLengths_expandRuns, hsum_rl] at htParsed
                 have htAll : ValidTiling 0 (2 ^ proof.height) (allBlocks.map Prod.fst) := by
-                  have htU : ValidTiling (0 + n) proof.unwritten ((unwrittenBlocks ops n proof.unwritten).map Prod.fst) := by
-                    simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops n proof.unwritten
+                  have htU : ValidTiling (0 + n) proof.unwritten ((unwrittenBlocks ops proof.pad n proof.unwritten).map Prod.fst) := by
+                    simpa [Nat.zero_add] using headerChecksOk_unwrittenBlocks_validTiling ops proof hhdr n
                   have htApp := ValidTiling.append htParsed htU
                   have heqSize : n + proof.unwritten = 2 ^ proof.height := by dsimp [n]; omega
                   rw [heqSize] at htApp
@@ -1900,9 +1904,7 @@ theorem sliceProof_verifies
                       · have hbf : (redact && decide (proof.unwritten > 0)) = false := by
                           cases redact <;> simp at hru ⊢; omega
                         simp only [hbf, Bool.false_eq_true, ↓reduceIte]; exact h1
-                  · dsimp [unwrittenBlocks] at hu_b
-                    rw [List.mem_map] at hu_b
-                    rcases hu_b with ⟨b', hb', rfl⟩
+                  · have hb' := (mem_unwrittenBlocks ops hu_b).1
                     have hbnd := ValidTiling.mem_bounds (cover_validTiling n proof.unwritten) hb'
                     cases hred : redact with
                     | false =>
@@ -1993,11 +1995,13 @@ theorem sliceProof_verifies
                     hrev_cov hkept_eq with
                   ⟨outHashes, derivedSeeds, outParsed, hemit, hparse_out, hremSO, hremHO, hremEO, hrevO, hsubO, hsecO⟩
                 let outSeeds := if redact then derivedSeeds else proof.seeds
+                let outPad := if redact then none else proof.pad
                 let sliced : PeakProof PubKey SeqId Seed Hash DigestRef Sig := {
                   author      := proof.author
                   seqId       := proof.seqId
                   height      := proof.height
                   unwritten   := outUnwritten
+                  pad         := outPad
                   firstHidden := outFirstHid
                   runLengths  := outRunLengths
                   seedMode    := outSeedMode
@@ -2025,6 +2029,10 @@ theorem sliceProof_verifies
                   change (match emitOutputRuns ops.ggmLeft ops.ggmRight tracked.2 parsed.revealedCover redact 0 outRuns with | _ => _) = _
                   rw [hemit]
                 · -- `verifyProofDetail` evaluates to `some (root, keptList)`!
+                  have hpad_o : outPad.isSome = (outUnwritten != 0) := by
+                    cases redact with
+                    | true => rfl
+                    | false => exact headerChecksOk_pad ops proof hhdr
                   have hout_hdr : headerChecksOk ops sliced = true := by
                     unfold headerChecksOk
                     have huw_o : outUnwritten < 2 ^ proof.height := by
@@ -2040,7 +2048,7 @@ theorem sliceProof_verifies
                     have hall_rl : outRunLengths.all (fun c => decide (1 ≤ c)) = true :=
                       List.all_eq_true.mpr (fun c hc => decide_eq_true (hout_rl_pos c hc))
                     dsimp only [sliced]
-                    simp [hpub, hh64, huw_o, hne_rl, hall_rl, hsum_o, hne_e]
+                    simp [hpub, hh64, huw_o, hne_rl, hall_rl, hsum_o, hne_e, hpad_o]
                   have hout_wc : wideCoverForProof sliced = some (wideCoverOut, if redact then derivedSeeds else []) := by
                     cases redact with
                     | true => rfl
@@ -2060,7 +2068,7 @@ theorem sliceProof_verifies
                   simp only [hremSO, hremHO, hremEO, List.isEmpty_nil, Bool.not_true, Bool.or_self,
                     Bool.false_eq_true, ↓reduceIte]
                   let nOut := 2 ^ proof.height - outUnwritten
-                  let outAllBlocks := outParsed.blocks ++ unwrittenBlocks ops nOut outUnwritten
+                  let outAllBlocks := outParsed.blocks ++ unwrittenBlocks ops outPad nOut outUnwritten
                   have htOutP := (parseRuns_validTiling ops resolve wideCoverOut 0 outRuns
                       (if redact then derivedSeeds else []) outHashes (keptList.map fun t => t.2.1)
                       outParsed hparse_out).1
@@ -2072,8 +2080,12 @@ theorem sliceProof_verifies
                     | false => simp
                   rw [hsum_o] at htOutP
                   have htOutAll : ValidTiling 0 (2 ^ proof.height) (outAllBlocks.map Prod.fst) := by
-                    have htU : ValidTiling (0 + nOut) outUnwritten ((unwrittenBlocks ops nOut outUnwritten).map Prod.fst) := by
-                      simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops nOut outUnwritten
+                    have htU : ValidTiling (0 + nOut) outUnwritten ((unwrittenBlocks ops outPad nOut outUnwritten).map Prod.fst) := by
+                      simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops outPad nOut outUnwritten
+                        (by
+                          by_cases hz : outUnwritten = 0
+                          · exact Or.inr hz
+                          · left; rw [hpad_o]; simpa using hz)
                     have htApp := ValidTiling.append htOutP htU
                     have heqSize : nOut + outUnwritten = 2 ^ proof.height := by
                       dsimp [nOut, outUnwritten]; cases redact with
@@ -2087,11 +2099,11 @@ theorem sliceProof_verifies
                     rcases hbh with h1 | h2
                     · exact hsubO bh h1
                     · cases hred : redact with
-                      | true => simp [outUnwritten, hred, unwrittenBlocks, cover] at h2
+                      | true => simp [outPad, hred, unwrittenBlocks] at h2
                       | false =>
                         have hbm : bh ∈ et.blocks := by
                           rw [het_blocks]; apply List.mem_append_right
-                          simpa [nOut, outUnwritten, hred, n] using h2
+                          simpa [nOut, outUnwritten, outPad, hred, n] using h2
                         exact hmem_sub et bh hbm
                   have hte_out := tilingEval_of_subtrees ops.hashNode et (Nat.dvd_zero _) htOutAll hsub_all
                   have hfb_out := hte_out.feedBlocks_eq ops.hashNode [] (by intro _ hm; cases hm)

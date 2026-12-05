@@ -185,11 +185,11 @@ structure ValidTracker {Domain Commit Hash Seed SeqId PubKey PrivKey Sig : Type}
     (domain : Domain) (author : PubKey) where
   state : TrackerState Commit Hash Seed SeqId Sig
   hinv  : state.leaves = [] ∨
-    (∃ sid h uw root sig,
+    (∃ sid h uw pad root sig,
       state.seqId = some sid ∧
-      state.latest = some (h, uw, root, sig) ∧
+      state.latest = some (h, uw, pad, root, sig) ∧
       verifyProof ops domain
-        (mkFullTreeProof author sid state.leaves.length (state.frontier.map (·.seed)) state.leaves sig)
+        (mkFullTreeProof author sid state.leaves.length (state.frontier.map (·.seed)) pad state.leaves sig)
         id = true)
 
 /-- Concrete `Spec.Scheme` instance for Plain-Merkle-Tree Twin Peaks! -/
@@ -247,21 +247,22 @@ def twinPeaksScheme {Domain Commit Hash SeqId PubKey PrivKey Sig : Type}
                     | cons _ _ => rw [hs] at h; cases h
                     | nil =>
                       rw [hs] at h; dsimp only at h
-                      cases hta : tryAdvanceFrontier ops tr.state.frontier k d sStep proof.height proof.unwritten root with
+                      cases hta : tryAdvanceFrontier ops tr.state.frontier k d sStep proof.height proof.unwritten proof.pad root with
                       | none => rw [hta] at h; cases h
                       | some nextF =>
                         rw [hta] at h; dsimp only at h
                         change (if verifyProof ops domain
                             (mkFullTreeProof author proof.seqId (tr.state.leaves ++ [d]).length
-                              (nextF.map (·.seed)) (tr.state.leaves ++ [d]) proof.signature) id = true
+                              (nextF.map (·.seed)) proof.pad (tr.state.leaves ++ [d]) proof.signature) id = true
                           then _ else _) = Sum.inl next at h
                         by_cases hfull : verifyProof ops domain
                             (mkFullTreeProof author proof.seqId (tr.state.leaves ++ [d]).length
-                              (nextF.map (·.seed)) (tr.state.leaves ++ [d]) proof.signature) id = true
+                              (nextF.map (·.seed)) proof.pad (tr.state.leaves ++ [d]) proof.signature) id = true
                         · simp only [hfull, ↓reduceIte, Sum.inl.injEq] at h
                           subst h
                           right
-                          exact ⟨proof.seqId, proof.height, proof.unwritten, root, proof.signature, rfl, rfl, hfull⟩
+                          exact ⟨proof.seqId, proof.height, proof.unwritten, proof.pad, root, proof.signature,
+                            rfl, rfl, hfull⟩
                         · simp only [hfull, Bool.false_eq_true, ↓reduceIte] at h; cases h
                 · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at h; cases h⟩
     | Sum.inr fb => .standalone fb
@@ -485,21 +486,20 @@ structure SoundCrypto {Domain Commit Hash SeqId PubKey PrivKey Sig : Type}
   euf        : EufCma ops signedTrees
   honestSeed : ∀ st ∈ signedTrees,
     ∃ rootSeed : SymSeed,
-      ∀ idx d s, (idx, TreeLeaf.written d s) ∈ treeLeaves st.tree →
+      ∀ idx d s, idx < st.n → (idx, (d, s)) ∈ treeLeaves st.tree →
         s = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 idx
 
-/-- Written `(commit, secret)` entry extractor shared by `signedTreeToBatch` and `pairwise_mem_sublist`. -/
-def leafWrittenEntry {Commit Seed : Type} (p : Nat × TreeLeaf Commit Seed) : Option (Commit × Seed) :=
-  match p.2 with
-  | .written d s => some (d, s)
-  | .unwritten   => none
+/-- Written `(commit, secret)` entry extractor (leaf indices `< n`) shared by `signedTreeToBatch`
+    and `pairwise_mem_sublist`. -/
+def leafWrittenEntry {Commit Seed : Type} (n : Nat) (p : Nat × (Commit × Seed)) : Option (Commit × Seed) :=
+  if p.1 < n then some p.2 else none
 
 def signedTreeToBatch {Domain Commit Hash SeqId PubKey : Type}
     (st : SignedTree Domain Commit Hash SymSeed SeqId PubKey) :
     Spec.SignedBatch Domain PubKey Commit SymSeed :=
   { domain  := st.domain
     author  := st.author
-    entries := (treeLeaves st.tree).filterMap leafWrittenEntry }
+    entries := (treeLeaves st.tree).filterMap (leafWrittenEntry st.n) }
 
 /-- Helper: indices in `treeLeaves (t : DyadicTree L h p)` are strictly increasing! -/
 private theorem treeLeaves_pairwise {L : Type} {h p : Nat} (t : DyadicTree L h p) :
@@ -521,53 +521,57 @@ private theorem treeLeaves_pairwise {L : Type} {h p : Nat} (t : DyadicTree L h p
 
 /-- Helper: any strictly increasing list of `(idx, d, s)` whose `(idx, .written d s)` all belong
     to `treeLeaves t` has `map (·.2.1)` a `Sublist` of `(signedTreeToBatch st).commits`! -/
-private theorem pairwise_mem_sublist {Commit Seed : Type}
-    (xs : List (Nat × Commit × Seed)) (ys : List (Nat × TreeLeaf Commit Seed))
+private theorem pairwise_mem_sublist {Commit Seed : Type} (n : Nat)
+    (xs : List (Nat × Commit × Seed)) (ys : List (Nat × (Commit × Seed)))
     (hpx : xs.Pairwise (fun a b => a.1 < b.1))
     (hpy : ys.Pairwise (fun a b => a.1 < b.1))
-    (hsub : ∀ t ∈ xs, (t.1, TreeLeaf.written t.2.1 t.2.2) ∈ ys) :
+    (hsub : ∀ t ∈ xs, t.1 < n ∧ (t.1, (t.2.1, t.2.2)) ∈ ys) :
     (xs.map fun t => t.2.1).Sublist
-      ((ys.filterMap leafWrittenEntry).map Prod.fst) := by
+      ((ys.filterMap (leafWrittenEntry n)).map Prod.fst) := by
   induction hpy generalizing xs with
   | nil =>
     cases xs with
     | nil => exact List.Sublist.slnil
-    | cons x _ => cases hsub x (List.mem_cons_self ..)
+    | cons x _ => cases (hsub x (List.mem_cons_self ..)).2
   | @cons y ytl hyrel _ ihy =>
     cases xs with
     | nil => exact List.nil_sublist _
     | cons x xtl =>
-      have hx_in := hsub x (List.mem_cons_self ..)
+      have hx_lt := (hsub x (List.mem_cons_self ..)).1
+      have hx_in := (hsub x (List.mem_cons_self ..)).2
       simp only [List.mem_cons] at hx_in
       rcases hx_in with hxy | hx_tl
-      · -- `y = (x.1, .written x.2.1 x.2.2)`!
+      · -- `y = (x.1, (x.2.1, x.2.2))`!
         rw [← hxy]
-        simp only [List.filterMap_cons, List.map_cons]
+        simp only [List.filterMap_cons, List.map_cons, leafWrittenEntry, hx_lt, ↓reduceIte]
         apply List.Sublist.cons₂
         rcases List.pairwise_cons.mp hpx with ⟨hxrel, hpx_tl⟩
         apply ihy xtl hpx_tl
         intro t ht
-        have ht_in := hsub t (List.mem_cons_of_mem _ ht)
+        have ht_lt := (hsub t (List.mem_cons_of_mem _ ht)).1
+        have ht_in := (hsub t (List.mem_cons_of_mem _ ht)).2
         simp only [List.mem_cons] at ht_in
         rcases ht_in with heq | htl_m
         · rw [← hxy] at heq; injection heq with hidx; have := hxrel t ht; omega
-        · exact htl_m
+        · exact ⟨ht_lt, htl_m⟩
       · -- `x` is in `ytl`, so `y.1 < x.1` and every `t ∈ x :: xtl` is also in `ytl`!
-        have hall_tl : ∀ t ∈ x :: xtl, (t.1, TreeLeaf.written t.2.1 t.2.2) ∈ ytl := by
+        have hall_tl : ∀ t ∈ x :: xtl, t.1 < n ∧ (t.1, (t.2.1, t.2.2)) ∈ ytl := by
           intro t ht
-          have ht_in := hsub t ht
+          have ht_lt := (hsub t ht).1
+          have ht_in := (hsub t ht).2
           simp only [List.mem_cons] at ht_in
           rcases ht_in with heq | htl_m
           · have hlt_x : y.1 < x.1 := hyrel _ hx_tl
             rcases List.mem_cons.mp ht with rfl | ht'
             · have := congrArg Prod.fst heq; dsimp at this; omega
             · have h1 := (List.pairwise_cons.mp hpx).1 t ht'; have := congrArg Prod.fst heq; dsimp at this; omega
-          · exact htl_m
+          · exact ⟨ht_lt, htl_m⟩
         have ih_sub := ihy (x :: xtl) hpx hall_tl
         rw [List.filterMap_cons]
-        cases hy2 : y.2 with
-        | unwritten => simp [leafWrittenEntry, hy2]; exact ih_sub
-        | written d s => simp only [leafWrittenEntry, hy2, List.map_cons]; exact List.Sublist.cons d ih_sub
+        by_cases hy1 : y.1 < n
+        · simp only [leafWrittenEntry, hy1, ↓reduceIte, List.map_cons]
+          exact List.Sublist.cons _ ih_sub
+        · simp only [leafWrittenEntry, hy1, ↓reduceIte]; exact ih_sub
 
 /-- **Main Refinement Theorem:**
     Plain-Merkle-tree Twin Peaks satisfies **every** law of `Spec.SatisfiesSpec`,
@@ -637,7 +641,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                 have hrev_eq : parsed.revealed = rev := by
                   simp only [hrem] at hver
                   cases hstk : feedBlocks ops.hashNode []
-                      ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                      ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                         fun bh => (bh.1.h, bh.2)) with
                   | nil => rw [hstk] at hver; cases hver
                   | cons hd tl =>
@@ -668,7 +672,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
               · simp [hrem] at hver
               · simp only [hrem] at hver
                 cases hstk : feedBlocks ops.hashNode []
-                    ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                    ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                       fun bh => (bh.1.h, bh.2)) with
                 | nil => rw [hstk] at hver; cases hver
                 | cons hd tl =>
@@ -686,8 +690,8 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                     · simp only [hc, ↓reduceIte] at hver; cases hver
       refine ⟨by intro h; exact hrev_ne (List.map_eq_nil_iff.mp h),
         signedTreeToBatch st, List.mem_map.mpr ⟨st, hst_mem, rfl⟩, hdom, hauth_st, ?_⟩
-      exact pairwise_mem_sublist rev (treeLeaves st.tree) hrev_pw (treeLeaves_pairwise st.tree).1
-        (fun t ht => (hrev_in t.1 t.2.1 t.2.2 ht).2)
+      exact pairwise_mem_sublist st.n rev (treeLeaves st.tree) hrev_pw (treeLeaves_pairwise st.tree).1
+        (fun t ht => hrev_in t.1 t.2.1 t.2.2 ht)
   · -- 2. `sign_complete`
     intro domain sk w c hmax
     have hmax' : (w.commits ++ [] ++ [c]).length ≤ 2 ^ 63 := by simp at hmax ⊢; exact hmax
@@ -712,8 +716,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
           e.seed = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed e.peak.h e.peak.p ∧
           ∀ (fb : Commit),
             e.root = treeHash (hashTreeLeaf ops) ops.hashNode
-              (buildTree (fun i => if i < acc.length then
-                let ds := seqLeafFn ops acc fb seed i; .written ds.1 ds.2 else .unwritten) e.peak.h e.peak.p)) →
+              (buildTree (seqLeafFn ops acc fb seed) e.peak.h e.peak.p)) →
         ∃ trEnd,
           Spec.Scheme.streamSession.go (twinPeaksScheme ops) domain sk ⟨acc, seed⟩ tr rest = some trEnd ∧
           trEnd.state.leaves = acc ++ rest := by
@@ -736,7 +739,8 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
         let sb := stepBlock n
         let sStep := deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed sb.h sb.p
         let leafFn := seqLeafFn ops nextAcc c seed
-        let root := treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree leafFn n h)
+        let pad := ops.hashPad seed n
+        let root := padTreeHash ops pad n (buildSequenceTree leafFn h)
         have hnext_len : nextAcc.length = n := by simp [nextAcc, n, k]
         have hn1 : 1 ≤ n := by omega
         have hnle : n ≤ 2 ^ h := treeHeight_le_pow2 n hn1
@@ -764,24 +768,16 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
           dsimp [mergedF]; rw [hmap_filter (fun b => decide (sb.p ≤ b.p)) tr.state.frontier, hfpk]
         -- Helper: `buildTree` for `acc` vs `nextAcc` agrees on any block `b` with `b.endExcl ≤ k`!
         have htree_prefix_eq : ∀ (b : Peak) (fb₁ fb₂ : Commit), b.endExcl ≤ k →
-            buildTree (fun i => if i < k then let ds := seqLeafFn ops acc fb₁ seed i; TreeLeaf.written ds.1 ds.2 else TreeLeaf.unwritten) b.h b.p =
-            buildTree (fun i => if i < n then let ds := seqLeafFn ops nextAcc fb₂ seed i; TreeLeaf.written ds.1 ds.2 else TreeLeaf.unwritten) b.h b.p := by
+            buildTree (seqLeafFn ops acc fb₁ seed) b.h b.p =
+            buildTree (seqLeafFn ops nextAcc fb₂ seed) b.h b.p := by
           intro b fb₁ fb₂ hbe
-          rcases b with ⟨bh, bp⟩
-          induction bh generalizing bp with
-          | zero =>
-            dsimp [Peak.endExcl, Peak.size] at hbe
-            have hlt_k : bp < k := by omega
-            have hlt_n : bp < n := by omega
-            simp only [buildTree, hlt_k, hlt_n, ↓reduceIte, seqLeafFn, nextAcc,
-              List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt_k,
-              List.getElem?_eq_getElem (show bp < (acc ++ [c]).length by simp; omega),
-              Option.getD_some, List.getElem_append_left hlt_k]
-          | succ c' ihb =>
-            simp only [buildTree]
-            have h1 : (Peak.mk c' bp).endExcl ≤ k := by dsimp [Peak.endExcl, Peak.size] at hbe ⊢; rw [Nat.pow_succ] at hbe; omega
-            have h2 : (Peak.mk c' (bp + 2 ^ c')).endExcl ≤ k := by dsimp [Peak.endExcl, Peak.size] at hbe ⊢; rw [Nat.pow_succ] at hbe; omega
-            rw [ihb bp h1, ihb (bp + 2 ^ c') h2]
+          apply buildTree_congr
+          intro i _ hi
+          have hlt_k : i < k := by dsimp [Peak.endExcl, Peak.size] at hbe; omega
+          simp only [seqLeafFn, nextAcc,
+            List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt_k,
+            List.getElem?_eq_getElem (show i < (acc ++ [c]).length by simp; omega),
+            Option.getD_some, List.getElem_append_left hlt_k]
         -- Seed consistency holds for every `e ∈ mergedF`!
         have hseeds_ok : mergedF.all (fun e =>
             decide (e.peak.h ≤ sb.h ∧ sb.p ≤ e.peak.p ∧ e.peak.endExcl ≤ sb.endExcl ∧
@@ -804,8 +800,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
         have hsaltK_eq : saltK = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed 0 k :=
           deriveSubseed_trans ops.ggmLeft ops.ggmRight ⟨64, 0⟩ sb ⟨0, k⟩ seed
             (Nat.dvd_zero _) hsb_al (Nat.zero_le _) hsb_le64 (by simpa [n, k] using stepBlock_contains_last n hn1) hsb_sub64
-        let sbRoot := treeHash (hashTreeLeaf ops) ops.hashNode
-          (buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) sb.h sb.p)
+        let sbRoot := treeHash (hashTreeLeaf ops) ops.hashNode (buildTree leafFn sb.h sb.p)
         have hfold_sb : feedBlocks ops.hashNode [] (mergedF.map (fun e => (e.peak.h, e.root)) ++ [(0, ops.hashLeaf c saltK)]) =
             [(sb.h, sbRoot)] := by
           let bs_sb : List (Peak × Hash) := mergedF.map (fun e => (e.peak, e.root)) ++ [(⟨0, k⟩, ops.hashLeaf c saltK)]
@@ -834,8 +829,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
             simp [bs_sb, List.map_append, List.map_map, Function.comp_def]
           rw [← hmap_eq, hfb0]
           have hm0 : ∀ b x, (b, x) ∈ bs_sb →
-              x = treeHash (hashTreeLeaf ops) ops.hashNode
-                (buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) b.h b.p) := by
+              x = treeHash (hashTreeLeaf ops) ops.hashNode (buildTree leafFn b.h b.p) := by
             intro b x hm
             dsimp only [bs_sb] at hm; rw [List.mem_append] at hm
             rcases hm with hml | hmr
@@ -851,7 +845,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
               have hget_c : nextAcc.getD k c = c := by
                 dsimp [nextAcc]; rw [List.getD_eq_getElem?_getD,
                   List.getElem?_eq_getElem (by simp [k]), List.getElem_append_right (Nat.le_refl _)]; simp
-              simp only [buildTree, treeHash, hklt, ↓reduceIte, hashTreeLeaf, leafFn, seqLeafFn, hget_c, hsaltK_eq]
+              simp only [buildTree, treeHash, hashTreeLeaf, leafFn, seqLeafFn, hget_c, hsaltK_eq]
           rw [tilingEval_eq_buildTree (hashTreeLeaf ops) ops.hashNode _ hev0 hm0]
         -- Fold `nextFrontier ++ unwrittenBlocks` to `root`!
         let nextFrontier := keptF ++ [⟨sb, sbRoot, sStep⟩]
@@ -862,7 +856,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
             e.seed = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed e.peak.h e.peak.p ∧
             ∀ (fb : Commit),
               e.root = treeHash (hashTreeLeaf ops) ops.hashNode
-                (buildTree (fun i => if i < n then let ds := seqLeafFn ops nextAcc fb seed i; .written ds.1 ds.2 else .unwritten) e.peak.h e.peak.p) := by
+                (buildTree (seqLeafFn ops nextAcc fb seed) e.peak.h e.peak.p) := by
           intro e he
           dsimp only [nextFrontier] at he; rw [List.mem_append] at he
           rcases he with hk_m | hsb_m
@@ -872,117 +866,68 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
             exact ⟨(hfe e he_in).1, fun fb => by rw [(hfe e he_in).2 fb, htree_prefix_eq e.peak fb fb (by have := hbnd.2.2; dsimp [k]; omega)]⟩
           · simp only [List.mem_singleton] at hsb_m; subst hsb_m
             refine ⟨rfl, fun fb => ?_⟩
-            have htree_fb : ∀ (h₀ p₀ : Nat),
-                buildTree (fun i => if i < n then let ds := leafFn i; TreeLeaf.written ds.1 ds.2 else TreeLeaf.unwritten) h₀ p₀ =
-                buildTree (fun i => if i < n then let ds := seqLeafFn ops nextAcc fb seed i; TreeLeaf.written ds.1 ds.2 else TreeLeaf.unwritten) h₀ p₀ := by
-              intro h₀
-              induction h₀ with
-              | zero =>
-                intro p₀; dsimp [buildTree]
-                by_cases hlt : p₀ < n
-                · have hlt' : p₀ < nextAcc.length := by rw [hnext_len]; exact hlt
-                  simp [hlt, leafFn, seqLeafFn, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt']
-                · simp [hlt]
-              | succ c' ih0 => intro p₀; simp only [buildTree]; rw [ih0 p₀, ih0 (p₀ + 2 ^ c')]
+            have htree_fb : buildTree leafFn sb.h sb.p = buildTree (seqLeafFn ops nextAcc fb seed) sb.h sb.p := by
+              apply buildTree_congr
+              intro i _ hi
+              have hlt' : i < nextAcc.length := by
+                rw [hnext_len]; dsimp [Peak.endExcl, Peak.size] at hsb_end; omega
+              simp [leafFn, seqLeafFn, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt']
             dsimp [sbRoot]; rw [htree_fb]
         have hfold_root : feedBlocks ops.hashNode []
             (nextFrontier.map (fun e => (e.peak.h, e.root)) ++
-              (unwrittenBlocks ops n (2 ^ h - n)).map (fun bh => (bh.1.h, bh.2))) = [(h, root)] := by
-          let allB : List (Peak × Hash) := nextFrontier.map (fun e => (e.peak, e.root)) ++ unwrittenBlocks ops n (2 ^ h - n)
-          have htL : ValidTiling 0 n ((nextFrontier.map fun e => (e.peak, e.root)).map Prod.fst) := by
+              (unwrittenBlocks ops (some pad) n (2 ^ h - n)).map (fun bh => (bh.1.h, bh.2))) = [(h, root)] := by
+          let W : List (Peak × Hash) := nextFrontier.map (fun e => (e.peak, e.root))
+          have htL : ValidTiling 0 n (W.map Prod.fst) := by
             rw [List.map_map]; change ValidTiling 0 n (nextFrontier.map (·.peak)); rw [hnf_pks]; exact cover_validTiling 0 n
-          have htU : ValidTiling (0 + n) (2 ^ h - n) ((unwrittenBlocks ops n (2 ^ h - n)).map Prod.fst) := by
-            simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops n (2 ^ h - n)
-          have htAll : ValidTiling 0 (2 ^ h) (allB.map Prod.fst) := by
-            have h1 := ValidTiling.append htL htU
-            rw [show n + (2 ^ h - n) = 2 ^ h by omega] at h1
-            simpa [allB, List.map_append] using h1
-          rcases validTiling_exists_eval ops.hashNode h 0 (Nat.dvd_zero _) allB htAll with ⟨r1, hev1, hfb1⟩
-          have hmap_eq : allB.map (fun bh => (bh.1.h, bh.2)) =
+          have hmap_eq : (W ++ unwrittenBlocks ops (some pad) n (2 ^ h - n)).map (fun bh => (bh.1.h, bh.2)) =
               nextFrontier.map (fun e => (e.peak.h, e.root)) ++
-                (unwrittenBlocks ops n (2 ^ h - n)).map (fun bh => (bh.1.h, bh.2)) := by
-            simp [allB, List.map_append, List.map_map, Function.comp_def]
-          rw [← hmap_eq, hfb1]
-          have hm1 : ∀ b x, (b, x) ∈ allB →
-              x = treeHash (hashTreeLeaf ops) ops.hashNode
-                (buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) b.h b.p) := by
-            intro b x hm
-            dsimp only [allB] at hm; rw [List.mem_append] at hm
-            rcases hm with hl | hu
-            · rw [List.mem_map] at hl; rcases hl with ⟨e, he, heq⟩
-              injection heq with h1 h2; subst h1; subst h2
-              exact (hnf_entries e he).2 c
-            · dsimp [unwrittenBlocks] at hu; rw [List.mem_map] at hu
-              rcases hu with ⟨b', hb', heq⟩; simp only [Prod.mk.injEq] at heq; rcases heq with ⟨rfl, rfl⟩
-              have hbnd := ValidTiling.mem_bounds (cover_validTiling n (2 ^ h - n)) hb'
-              have htu : ∀ h₀ p₀, n ≤ p₀ →
-                  buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) h₀ p₀ =
-                  buildTree (fun _ => (TreeLeaf.unwritten : TreeLeaf Commit SymSeed)) h₀ p₀ := by
-                intro h₀; induction h₀ with
-                | zero => intro p₀ hp₀; simp [buildTree, Nat.not_lt.mpr hp₀]
-                | succ c' ihu => intro p₀ hp₀; simp only [buildTree]; rw [ihu p₀ hp₀, ihu (p₀ + 2 ^ c') (Nat.le_trans hp₀ (Nat.le_add_right _ _))]
-              rw [htu b'.h b'.p hbnd.2.1, treeHash_unwritten]
-          rw [tilingEval_eq_buildTree (hashTreeLeaf ops) ops.hashNode _ hev1 hm1]; rfl
+                (unwrittenBlocks ops (some pad) n (2 ^ h - n)).map (fun bh => (bh.1.h, bh.2)) := by
+            simp [W, List.map_append, List.map_map, Function.comp_def]
+          rw [← hmap_eq]
+          refine feedBlocks_honest_root ops pad leafFn n h hnle W htL ?_
+          intro b x hm
+          rw [List.mem_map] at hm; rcases hm with ⟨e, he, heq⟩
+          injection heq with h1 h2; subst h1; subst h2
+          exact (hnf_entries e he).2 c
         -- Also `fullTree_verifies` shows `verifyProof` on `mkFullTreeProof` returns `true`!
         have hfull_ver : verifyProof ops domain
-            (mkFullTreeProof (ops.pubOf sk) (ops.hashSeq seed) n (nextFrontier.map (·.seed)) nextAcc proof.signature)
+            (mkFullTreeProof (ops.pubOf sk) (ops.hashSeq seed) nextAcc.length (nextFrontier.map (·.seed))
+              proof.pad nextAcc proof.signature)
             id = true := by
           have hseeds_eq : nextFrontier.map (·.seed) =
-              (peaks n).map (fun b => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed b.h b.p) := by
-            rw [← hnf_pks, List.map_map]
+              (peaks nextAcc.length).map (fun b => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed b.h b.p) := by
+            rw [hnext_len, ← hnf_pks, List.map_map]
             apply List.map_congr_left
             intro e he; exact (hnf_entries e he).1
-          rw [hseeds_eq]
+          have hpad_eq : proof.pad =
+              mkPad (2 ^ treeHeight nextAcc.length - nextAcc.length) (ops.hashPad seed nextAcc.length) := by
+            simp [proof, stepRes, writerSignStep, mkLooseTreeProof, nextAcc]
+          rw [hseeds_eq, hpad_eq]
           have hfv := fullTree_verifies ops hlawful domain sk seed nextAcc (by simp [nextAcc])
             (by rw [hnext_len]; simp at hlen; omega)
-          have hleaf_eq : ∀ (h₀ p₀ : Nat),
-              buildTree (fun i => if i < nextAcc.length then let ds := (nextAcc.getD i (nextAcc.head (by simp [nextAcc])), deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed 0 i); TreeLeaf.written ds.1 ds.2 else TreeLeaf.unwritten) h₀ p₀ =
-              buildTree (fun i => if i < n then let ds := leafFn i; TreeLeaf.written ds.1 ds.2 else TreeLeaf.unwritten) h₀ p₀ := by
-            intro h₀; induction h₀ with
-            | zero =>
-              intro p₀; dsimp [buildTree]
-              by_cases hlt : p₀ < n
-              · have hlt' : p₀ < nextAcc.length := by rw [hnext_len]; exact hlt
-                simp [hlt, hlt', leafFn, seqLeafFn, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hlt']
-              · have hnot' : ¬ (p₀ < nextAcc.length) := by rw [hnext_len]; exact hlt
-                simp [hlt, hnot']
-            | succ c' ih0 => intro p₀; simp only [buildTree]; rw [ih0 p₀, ih0 (p₀ + 2 ^ c')]
+          have hroot_eq : padTreeHash ops (ops.hashPad seed nextAcc.length) nextAcc.length
+                (buildSequenceTree (seqLeafFn ops nextAcc c seed) (treeHeight nextAcc.length)) =
+              padTreeHash ops (ops.hashPad seed nextAcc.length) nextAcc.length
+                (buildSequenceTree
+                  (fun i => (nextAcc.getD i (nextAcc.head (by simp [nextAcc])), deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed 0 i))
+                  (treeHeight nextAcc.length)) := by
+            apply padTreeHash_buildTree_congr
+            intro i hi
+            simp [seqLeafFn, List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi]
           have hsig_eq : proof.signature = ops.sign sk (ops.hashSign domain
-              (treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree
+              (padTreeHash ops (ops.hashPad seed nextAcc.length) nextAcc.length (buildSequenceTree
                 (fun i => (nextAcc.getD i (nextAcc.head (by simp [nextAcc])), deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed 0 i))
-                nextAcc.length (treeHeight nextAcc.length)))
+                (treeHeight nextAcc.length)))
               (ops.hashSeq seed) (treeHeight nextAcc.length)) := by
             dsimp only [proof, stepRes, writerSignStep, mkLooseTreeProof]
             have hnext_app : acc ++ [] ++ [c] = nextAcc := by simp [nextAcc]
-            have htree_eq : buildSequenceTree (seqLeafFn ops nextAcc c seed) nextAcc.length (treeHeight nextAcc.length) =
-                buildSequenceTree (fun i => (nextAcc.getD i (nextAcc.head (by simp [nextAcc])), deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed 0 i))
-                  nextAcc.length (treeHeight nextAcc.length) := by
-              dsimp only [buildSequenceTree]
-              have hle_rev := hleaf_eq (treeHeight nextAcc.length) 0
-              rw [hnext_len] at hle_rev ⊢
-              exact hle_rev.symm
-            rw [hnext_app, htree_eq]
+            rw [hnext_app, ← hroot_eq]
           rw [hsig_eq]
           unfold verifyProof
-          have hgoal_eq : @mkFullTreeProof PubKey SeqId SymSeed Hash Commit Sig (ops.pubOf sk) (ops.hashSeq seed) n
-              ((peaks n).map fun b => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed b.h b.p) nextAcc
-              (ops.sign sk (ops.hashSign domain
-                (treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree
-                  (fun i => (nextAcc.getD i (nextAcc.head (by simp [nextAcc])), deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed 0 i))
-                  nextAcc.length (treeHeight nextAcc.length)))
-                (ops.hashSeq seed) (treeHeight nextAcc.length))) =
-            @mkFullTreeProof PubKey SeqId SymSeed Hash Commit Sig (ops.pubOf sk) (ops.hashSeq seed) nextAcc.length
-              ((peaks nextAcc.length).map fun b => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed b.h b.p) nextAcc
-              (ops.sign sk (ops.hashSign domain
-                (treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree
-                  (fun i => (nextAcc.getD i (nextAcc.head (by simp [nextAcc])), deriveSubseed ops.ggmLeft ops.ggmRight 64 0 seed 0 i))
-                  nextAcc.length (treeHeight nextAcc.length)))
-                (ops.hashSeq seed) (treeHeight nextAcc.length))) := by
-            rw [hnext_len]
-          rw [hgoal_eq, hfv]; rfl
+          rw [hfv]; rfl
         -- Therefore `ingestProof` returns `Sum.inl nextTr`!
         have hing_eq : ingestProof ops domain (ops.pubOf sk) tr.state proof =
-            Sum.inl ⟨some (ops.hashSeq seed), nextAcc, nextFrontier, some (h, 2 ^ h - n, root, proof.signature)⟩ := by
+            Sum.inl ⟨some (ops.hashSeq seed), nextAcc, nextFrontier, some (h, 2 ^ h - n, proof.pad, root, proof.signature)⟩ := by
           unfold ingestProof
           have hauth_eq : proof.author = ops.pubOf sk := rfl
           have hmode_eq : proof.seedMode = .looseStep := rfl
@@ -998,8 +943,8 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
             have hk_s : n - 1 = k := rfl
             change verifyProofDetail ops domain stepRes.2.1 id = _
             rw [h1, hlen_app, hk_s]
-            simp only [hnext_eq_app, root, leafFn, h]
-          have hta : tryAdvanceFrontier ops tr.state.frontier k c sStep proof.height proof.unwritten root =
+            simp only [hnext_eq_app, root, leafFn, h, pad]
+          have hta : tryAdvanceFrontier ops tr.state.frontier k c sStep proof.height proof.unwritten proof.pad root =
               some nextFrontier := by
             unfold tryAdvanceFrontier
             change (if !mergedF.all _ then none else _) = _
@@ -1011,10 +956,12 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
             simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
             have hproof_h : proof.height = h := by simp [proof, stepRes, writerSignStep, mkLooseTreeProof, h, n, k]
             have hproof_uw : proof.unwritten = 2 ^ h - n := by simp [proof, stepRes, writerSignStep, mkLooseTreeProof, h, n, k]
-            rw [hproof_h, hproof_uw]
+            have hproof_pad : proof.pad = mkPad (2 ^ h - n) pad := by
+              simp [proof, stepRes, writerSignStep, mkLooseTreeProof, h, n, k, pad]
+            rw [hproof_h, hproof_uw, hproof_pad, unwrittenBlocks_mkPad]
             change (match feedBlocks ops.hashNode []
                 (nextFrontier.map (fun e => (e.peak.h, e.root)) ++
-                  (unwrittenBlocks ops n (2 ^ h - n)).map (fun bh => (bh.1.h, bh.2))) with | _ => _) = _
+                  (unwrittenBlocks ops (some pad) n (2 ^ h - n)).map (fun bh => (bh.1.h, bh.2))) with | _ => _) = _
             rw [hfold_root]
             simp [sb, n, nextFrontier, keptF]
           simp only [hauth_eq, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hver_p]
@@ -1034,8 +981,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
           have hproof_uw : proof.unwritten = 2 ^ h - n := by simp [proof, stepRes, writerSignStep, mkLooseTreeProof, h, n, k]
           have hfull_ver' : verifyProof ops domain
               (mkFullTreeProof (ops.pubOf sk) (ops.hashSeq seed) nextAcc.length
-                (nextFrontier.map (·.seed)) nextAcc proof.signature) id = true := by
-            rw [hnext_len]; exact hfull_ver
+                (nextFrontier.map (·.seed)) proof.pad nextAcc proof.signature) id = true := hfull_ver
           have hite_t : ∀ {α : Type} (b : Bool) (x y : α), b = true → (if b = true then x else y) = x := by
             intro α b x y hb; simp [hb]
           refine (hite_t _ _ _ ?_).trans ?_
@@ -1043,8 +989,8 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
           · simp only [hproof_seq, hproof_h, hproof_uw, show acc ++ [c] = nextAcc from rfl]
         -- Finish the step by induction!
         have hing_scheme : (twinPeaksScheme ops).ingest tr proof =
-            .compacted ⟨⟨some (ops.hashSeq seed), nextAcc, nextFrontier, some (h, 2 ^ h - n, root, proof.signature)⟩,
-              Or.inr ⟨ops.hashSeq seed, h, 2 ^ h - n, root, proof.signature, rfl, rfl, by simpa [hnext_len] using hfull_ver⟩⟩ := by
+            .compacted ⟨⟨some (ops.hashSeq seed), nextAcc, nextFrontier, some (h, 2 ^ h - n, proof.pad, root, proof.signature)⟩,
+              Or.inr ⟨ops.hashSeq seed, h, 2 ^ h - n, proof.pad, root, proof.signature, rfl, rfl, hfull_ver⟩⟩ := by
           dsimp only [twinPeaksScheme]
           split
           · next next' h' => rw [hing_eq] at h'; injection h' with heq; subst heq; rfl
@@ -1052,11 +998,11 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
         have hstep_w : (writerSignStep ops domain sk ⟨acc, seed⟩ [] c).1 = ⟨nextAcc, seed⟩ := by
           simp [writerSignStep, nextAcc]
         rcases ih nextAcc
-            ⟨⟨some (ops.hashSeq seed), nextAcc, nextFrontier, some (h, 2 ^ h - n, root, proof.signature)⟩,
-              Or.inr ⟨ops.hashSeq seed, h, 2 ^ h - n, root, proof.signature, rfl, rfl, by simpa [hnext_len] using hfull_ver⟩⟩
+            ⟨⟨some (ops.hashSeq seed), nextAcc, nextFrontier, some (h, 2 ^ h - n, proof.pad, root, proof.signature)⟩,
+              Or.inr ⟨ops.hashSeq seed, h, 2 ^ h - n, proof.pad, root, proof.signature, rfl, rfl, hfull_ver⟩⟩
             (by rw [hnext_len]; simp at hlen; omega) rfl (by intro h'; simp [nextAcc] at h')
             (fun _ => rfl) (by simpa [hnext_len] using hnf_pks)
-            (fun e he => ⟨(hnf_entries e he).1, fun fb => by rw [hnext_len]; exact (hnf_entries e he).2 fb⟩) with
+            (fun e he => ⟨(hnf_entries e he).1, fun fb => (hnf_entries e he).2 fb⟩) with
           ⟨trEnd, hgo_end, hlv_end⟩
         refine ⟨trEnd, ?_, by simpa [nextAcc, List.append_assoc] using hlv_end⟩
         rw [show ((twinPeaksScheme ops).sign domain sk ⟨acc, seed⟩ c).2 = proof from rfl]
@@ -1114,17 +1060,17 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
             | cons _ _ => rw [hs] at hing; cases hing
             | nil =>
               rw [hs] at hing; dsimp only at hing
-              cases hta : tryAdvanceFrontier ops tr.state.frontier k c sStep proof.height proof.unwritten root with
+              cases hta : tryAdvanceFrontier ops tr.state.frontier k c sStep proof.height proof.unwritten proof.pad root with
               | none => rw [hta] at hing; cases hing
               | some nextF =>
                 rw [hta] at hing; dsimp only at hing
                 change (if verifyProof ops domain
                     (mkFullTreeProof proof.author proof.seqId (tr.state.leaves ++ [c]).length
-                      (nextF.map (·.seed)) (tr.state.leaves ++ [c]) proof.signature) id = true
+                      (nextF.map (·.seed)) proof.pad (tr.state.leaves ++ [c]) proof.signature) id = true
                   then _ else _) = Sum.inl next at hing
                 by_cases hfull : verifyProof ops domain
                     (mkFullTreeProof proof.author proof.seqId (tr.state.leaves ++ [c]).length
-                      (nextF.map (·.seed)) (tr.state.leaves ++ [c]) proof.signature) id = true
+                      (nextF.map (·.seed)) proof.pad (tr.state.leaves ++ [c]) proof.signature) id = true
                 · simp only [hfull, ↓reduceIte, Sum.inl.injEq] at hing
                   subst hing; rfl
                 · simp only [hfull, Bool.false_eq_true, ↓reduceIte] at hing; cases hing
@@ -1158,17 +1104,17 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
               | cons _ _ => rw [hs] at hing; injection hing with hf; cases hm0 : proof.seedMode <;> simp only [hm0] at hf ⊢ <;> first | exact hf.symm | (cases hsp0 : sliceProof ops proof id (fun _ => true) true <;> simp only [hsp0] at hf ⊢ <;> exact hf.symm)
               | nil =>
                 rw [hs] at hing; dsimp only at hing
-                cases hta : tryAdvanceFrontier ops tr.state.frontier k c sStep proof.height proof.unwritten root with
+                cases hta : tryAdvanceFrontier ops tr.state.frontier k c sStep proof.height proof.unwritten proof.pad root with
                 | none => rw [hta] at hing; injection hing with hf; cases hm0 : proof.seedMode <;> simp only [hm0] at hf ⊢ <;> first | exact hf.symm | (cases hsp0 : sliceProof ops proof id (fun _ => true) true <;> simp only [hsp0] at hf ⊢ <;> exact hf.symm)
                 | some nextF =>
                   rw [hta] at hing; dsimp only at hing
                   change (if verifyProof ops domain
                       (mkFullTreeProof proof.author proof.seqId (tr.state.leaves ++ [c]).length
-                        (nextF.map (·.seed)) (tr.state.leaves ++ [c]) proof.signature) id = true
+                        (nextF.map (·.seed)) proof.pad (tr.state.leaves ++ [c]) proof.signature) id = true
                     then _ else _) = Sum.inr fb at hing
                   by_cases hfull : verifyProof ops domain
                       (mkFullTreeProof proof.author proof.seqId (tr.state.leaves ++ [c]).length
-                        (nextF.map (·.seed)) (tr.state.leaves ++ [c]) proof.signature) id = true
+                        (nextF.map (·.seed)) proof.pad (tr.state.leaves ++ [c]) proof.signature) id = true
                   · simp only [hfull, ↓reduceIte] at hing; cases hing
                   · simp only [hfull, Bool.false_eq_true, ↓reduceIte] at hing; injection hing with hf; cases hm0 : proof.seedMode <;> simp only [hm0] at hf ⊢ <;> first | exact hf.symm | (cases hsp0 : sliceProof ops proof id (fun _ => true) true <;> simp only [hsp0] at hf ⊢ <;> exact hf.symm)
           · simp only [hcond, Bool.false_eq_true, ↓reduceIte] at hing; injection hing with hf; cases hm0 : proof.seedMode <;> simp only [hm0] at hf ⊢ <;> first | exact hf.symm | (cases hsp0 : sliceProof ops proof id (fun _ => true) true <;> simp only [hsp0] at hf ⊢ <;> exact hf.symm)
@@ -1192,7 +1138,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
   · -- 4. `compact_single` (**1 single proof for ANY non-empty session!**)
     intro domain author tr
     dsimp [twinPeaksScheme]
-    rcases tr.hinv with hnil | ⟨sid, h, uw, root, sig, hsid, hlat, hvf⟩
+    rcases tr.hinv with hnil | ⟨sid, h, uw, pad, root, sig, hsid, hlat, hvf⟩
     · have hcomp_nil : compactTracker author tr.state = [] := by
         unfold compactTracker; rw [hnil]; cases tr.state.seqId <;> cases tr.state.latest <;> rfl
       rw [hcomp_nil, hnil]
@@ -1203,7 +1149,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
         rw [hcomp_nil, hempty]
         exact ⟨Spec.Scheme.AuthenticatesAll.nil, (by intro _ hm; cases hm), (by intro hne; exact absurd rfl hne)⟩
       · let fp : PeakProof PubKey SeqId SymSeed Hash Commit Sig :=
-          mkFullTreeProof author sid tr.state.leaves.length (tr.state.frontier.map (·.seed)) tr.state.leaves sig
+          mkFullTreeProof author sid tr.state.leaves.length (tr.state.frontier.map (·.seed)) pad tr.state.leaves sig
         have hcomp_one : compactTracker author tr.state = [fp] := by
           unfold compactTracker; rw [hsid, hlat]
           have hne_b : tr.state.leaves.isEmpty = false := List.isEmpty_eq_false_iff.mpr hempty
@@ -1240,7 +1186,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                         wcP.2 fp.hashes fp.entries parsed hpr hremE
                       simp only [hrem] at hv
                       cases hstk : feedBlocks ops.hashNode []
-                          ((parsed.blocks ++ unwrittenBlocks ops (2 ^ fp.height - fp.unwritten) fp.unwritten).map
+                          ((parsed.blocks ++ unwrittenBlocks ops fp.pad (2 ^ fp.height - fp.unwritten) fp.unwritten).map
                             fun bh => (bh.1.h, bh.2)) with
                       | nil => rw [hstk] at hv; cases hv
                       | cons hd tl =>
@@ -1292,7 +1238,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
               · simp [hrem] at hver
               · simp only [hrem] at hver
                 cases hstk : feedBlocks ops.hashNode []
-                    ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                    ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                       fun bh => (bh.1.h, bh.2)) with
                 | nil => rw [hstk] at hver; cases hver
                 | cons hd tl =>
@@ -1353,7 +1299,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
               · simp [hrem] at hver
               · simp only [hrem] at hver
                 cases hstk : feedBlocks ops.hashNode []
-                    ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                    ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                       fun bh => (bh.1.h, bh.2)) with
                 | nil => rw [hstk] at hver; cases hver
                 | cons hd tl =>
@@ -1458,17 +1404,14 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
       -- Find leaf index `j` of `(c, secret)` in `treeLeaves st.tree`:
       change (c, secret) ∈ (treeLeaves st.tree).filterMap _ at hmem_b
       rw [List.mem_filterMap] at hmem_b
-      rcases hmem_b with ⟨⟨j, lv⟩, hjl, hlv_eq⟩
-      cases lv with
-      | unwritten => dsimp only [leafWrittenEntry] at hlv_eq; cases hlv_eq
-      | written d₀ s₀ =>
-        dsimp only [leafWrittenEntry] at hlv_eq
-        simp only [Option.some.injEq, Prod.mk.injEq] at hlv_eq
+      rcases hmem_b with ⟨⟨j, ⟨d₀, s₀⟩⟩, hjl, hlv_eq⟩
+      by_cases hjn : j < st.n
+      · simp only [leafWrittenEntry, hjn, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hlv_eq
         rcases hlv_eq with ⟨hd0, hs0⟩
         subst d₀; subst s₀
         have hsec_eq : secret = deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed 0 j := by
-          rw [← hggmL, ← hggmR]; exact hhonest j c secret hjl
-        have hj_bounds := (treeLeaves_pairwise st.tree).2 (j, .written c secret) hjl
+          rw [← hggmL, ← hggmR]; exact hhonest j c secret hjn hjl
+        have hj_bounds := (treeLeaves_pairwise st.tree).2 (j, (c, secret)) hjl
         have hst_h_le64 : st.height < 64 := by
           rw [hst_heq]
           unfold verifyProofDetail at hver
@@ -1551,7 +1494,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                 have hrev_eq : parsed.revealed = rev := by
                   simp only [hrem] at hver
                   cases hstk : feedBlocks ops.hashNode []
-                      ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                      ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                         fun bh => (bh.1.h, bh.2)) with
                   | nil => rw [hstk] at hver; cases hver
                   | cons hd tl =>
@@ -1589,7 +1532,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                 rcases hb_idx b.p hbp_c with ⟨r₀, hr₀⟩
                 rw [hrev_eq] at hr₀
                 have hleaf_bp := (hrev_in b.p r₀ _ hr₀).2
-                have hsalt_bp := hhonest b.p r₀ _ hleaf_bp
+                have hsalt_bp := hhonest b.p r₀ _ (hrev_in b.p r₀ _ hr₀).1 hleaf_bp
                 -- Both `s` and `deriveSubseed 64 0 rootSeed b.h b.p` derive `deriveSubseed 64 0 rootSeed 0 b.p` in `b.h` steps!
                 have hs_eq_target : deriveSubseed SymSeed.left SymSeed.right b.h b.p s 0 b.p =
                     deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed 0 b.p := by
@@ -1635,6 +1578,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
           j ⟨Nat.zero_le _, by dsimp [Peak.endExcl, Peak.size]; exact hj64⟩
           (fun b' hb' => by rw [List.mem_singleton.mp hb']; exact hnot_j)
           (by rw [derivableFrom_iff_descendant]; exact ⟨_, List.mem_cons_self .., hdesc⟩)
+      · simp [leafWrittenEntry, hjn] at hlv_eq
   · -- 7. `boundary_split_reunites`
     intro domain proof author commits inLeft leftProof rightProof hauth hcomp hnotred hleft hright
     -- Because `proof` is compact (`hashes = []`), not redacted (`seedMode != .revealed`), and splits
@@ -1695,7 +1639,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                     have hme := parseRuns_revealed_entries ops id wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr hremE
                     simp only [hrem] at hver
                     cases hstk : feedBlocks ops.hashNode []
-                        ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                        ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                           fun bh => (bh.1.h, bh.2)) with
                     | nil => rw [hstk] at hver; cases hver
                     | cons hd tl =>
@@ -1739,7 +1683,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                           · simp [hrem] at hver
                           · simp only [hrem] at hver
                             cases hstk : feedBlocks ops.hashNode []
-                                ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                                ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                                   fun bh => (bh.1.h, bh.2)) with
                             | nil => rw [hstk] at hver; cases hver
                             | cons hd tl =>
@@ -1782,7 +1726,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                           · simp [hrem] at hver
                           · simp only [hrem] at hver
                             cases hstk : feedBlocks ops.hashNode []
-                                ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+                                ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                                   fun bh => (bh.1.h, bh.2)) with
                             | nil => rw [hstk] at hver; cases hver
                             | cons hd tl =>
@@ -1837,7 +1781,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                 have hrev_eq : parsed.revealed = rev := by
                   simp only [hrem] at hver
                   cases hstk : feedBlocks ops.hashNode []
-                      ((parsed.blocks ++ unwrittenBlocks ops n proof.unwritten).map fun bh => (bh.1.h, bh.2)) with
+                      ((parsed.blocks ++ unwrittenBlocks ops proof.pad n proof.unwritten).map fun bh => (bh.1.h, bh.2)) with
                   | nil => rw [hstk] at hver; cases hver
                   | cons hd tl =>
                     cases tl with
@@ -1933,6 +1877,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
           sp.author = proof.author ∧ sp.seqId = proof.seqId ∧
           sp.height = proof.height ∧ sp.unwritten = proof.unwritten ∧
           sp.seedMode = .prefix ∧ sp.seeds = proof.seeds ∧ sp.signature = proof.signature ∧
+          sp.pad = proof.pad ∧
           ∃ rSp, parseRuns ops id (some ((peaks n).zip proof.seeds)) 0
               (expandRuns sp.firstHidden sp.runLengths) [] sp.hashes sp.entries = some rSp ∧
             rSp.revealed = rev.filter (fun t => pred t.2.1) := by
@@ -1962,8 +1907,8 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
           subst sl
           rcases sliceProof_header_eq ops proof id keepIdx false sl' r' hsp with
             ⟨hfa, hfs, hfh, hfsig, hf_red⟩
-          rcases hf_red rfl with ⟨hfm, hfu, hfsd⟩
-          refine ⟨hfa, hfs, hfh, hfu, hfm, hfsd, hfsig, ?_⟩
+          rcases hf_red rfl with ⟨hfm, hfu, hfsd, hfpad⟩
+          refine ⟨hfa, hfs, hfh, hfu, hfm, hfsd, hfsig, hfpad, ?_⟩
           unfold verifyProofDetail at hvs
           cases hhdr : headerChecksOk ops sl' with
           | false => simp [hhdr] at hvs
@@ -1988,7 +1933,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                 · simp [hrem] at hvs
                 · simp only [hrem] at hvs
                   cases hstk : feedBlocks ops.hashNode []
-                      ((parsed.blocks ++ unwrittenBlocks ops (2 ^ sl'.height - sl'.unwritten) sl'.unwritten).map
+                      ((parsed.blocks ++ unwrittenBlocks ops sl'.pad (2 ^ sl'.height - sl'.unwritten) sl'.unwritten).map
                         fun bh => (bh.1.h, bh.2)) with
                   | nil => rw [hstk] at hvs; cases hvs
                   | cons hd tl =>
@@ -2001,11 +1946,11 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
                       · simp only [hcd, ↓reduceIte] at hvs; injection hvs with hp
                         exact ⟨parsed, rfl, (congrArg Prod.snd hp).trans hcongr⟩
                       · simp only [hcd, ↓reduceIte] at hvs; cases hvs
-      rcases hslice_info inLeft leftProof hleft with ⟨hLa, hLs, hLh, hLu, hLm, hLsd, hLsig, rL, hprL, hrevL⟩
-      rcases hslice_info (fun c => !inLeft c) rightProof hright with ⟨hRa, hRs, hRh, hRu, hRm, hRsd, hRsig, rR, hprR, hrevR⟩
+      rcases hslice_info inLeft leftProof hleft with ⟨hLa, hLs, hLh, hLu, hLm, hLsd, hLsig, hLpad, rL, hprL, hrevL⟩
+      rcases hslice_info (fun c => !inLeft c) rightProof hright with ⟨hRa, hRs, hRh, hRu, hRm, hRsd, hRsig, hRpad, rR, hprR, hrevR⟩
       have hreun : reuniteSlices ops leftProof rightProof = some proof := by
         unfold reuniteSlices
-        rw [hLm, hRm, hLa, hRa, hLs, hRs, hLh, hRh, hLu, hRu, hLsd, hRsd, hLsig, hRsig]
+        rw [hLm, hRm, hLa, hRa, hLs, hRs, hLh, hRh, hLu, hRu, hLsd, hRsd, hLsig, hRsig, hLpad, hRpad]
         have hn_ne0 : (n == 0) = false := beq_false_of_ne (by dsimp [n]; omega)
         have hnot64 : ¬ (proof.height ≥ 64) := by omega
         have hnotuw : ¬ (proof.unwritten ≥ 2 ^ proof.height) := by omega
@@ -2081,7 +2026,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
             p.firstHidden = false → p.runLengths = [2 ^ p.height - p.unwritten] →
             p.seedMode = .prefix → p.hashes = [] → p.entries = commits →
             { author := p.author, seqId := p.seqId, height := p.height, unwritten := p.unwritten,
-              firstHidden := false, runLengths := [2 ^ p.height - p.unwritten],
+              pad := p.pad, firstHidden := false, runLengths := [2 ^ p.height - p.unwritten],
               seedMode := .prefix, seeds := p.seeds, hashes := [], entries := commits,
               signature := p.signature } = p := by
           intro p h1 h2 h3 h4 h5; cases p; dsimp at h1 h2 h3 h4 h5; subst h1; subst h2; subst h3; subst h4; subst h5; rfl

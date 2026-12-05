@@ -1,5 +1,6 @@
 /-
-  Plain binary Merkle tree `PeakProof` with `UNWRITTEN` padding, `SeedMode`,
+  Plain binary Merkle tree `PeakProof` with per-signature blinded padding (`padTreeHash`,
+  `U(pad, h, p)` on the blocks of `cover(n, 2^H - n)`), `SeedMode`,
   domain-separated §5 stateless single-pass verification, completeness of full-tree
   proofs (for arbitrary `n`), loose proofs, fallback proofs, and collision-resistant +
   EUF-CMA soundness (§9.1).
@@ -9,12 +10,15 @@ import TwinPeaks.Impl.Merkle
 
 namespace TwinPeaks
 
-/-- Abstract cryptographic operations (§2), including `hashUnwritten` and application `Domain`
-    separation on `hashSign` (binding `(domain, root, seqId, height)` without binding `n`). -/
+/-- Abstract cryptographic operations (§2), including the blinded padding-block hash
+    `hashUnwritten pad h p = U(pad, h, p)`, the per-signature padding pad
+    `hashPad K_root n = pad_n`, and application `Domain` separation on `hashSign` (binding
+    `(domain, root, seqId, height)` without binding `n`). -/
 structure CryptoOps (Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type) where
   hashLeaf      : Digest → Seed → Hash
   hashNode      : Hash → Hash → Hash
-  hashUnwritten : Hash
+  hashUnwritten : Seed → Nat → Nat → Hash
+  hashPad       : Seed → Nat → Seed
   hashSign      : Domain → Hash → SeqId → Nat → Hash
   hashSeq       : Seed → SeqId
   ggmLeft       : Seed → Nat → Nat → Seed
@@ -30,41 +34,81 @@ structure LawfulCrypto {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
   valid_pubOf : ∀ sk, ops.validPub (ops.pubOf sk) = true
   verify_sign : ∀ sk msg, ops.verify (ops.pubOf sk) msg (ops.sign sk msg) = true
 
-/-- Leaf value of a complete binary Merkle tree over `[0, 2^H)`: either a written `(digest, salt)`
-    or an `unwritten` padding slot (§3.3). -/
-inductive TreeLeaf (Digest Seed : Type) where
-  | written (digest : Digest) (salt : Seed)
-  | unwritten
-  deriving DecidableEq, Repr
-
-/-- Hash a `TreeLeaf` using `ops.hashLeaf` or `ops.hashUnwritten` (§3.3). -/
+/-- Hash a written `(digest, salt)` leaf (§3.3). -/
 def hashTreeLeaf {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) :
-    TreeLeaf Digest Seed → Hash
-  | .written d s => ops.hashLeaf d s
-  | .unwritten   => ops.hashUnwritten
+    Digest × Seed → Hash :=
+  fun ds => ops.hashLeaf ds.1 ds.2
 
-/-- Static hash `UNWRITTEN[h]` of an aligned unwritten subtree of height `h` (§3.3). -/
-def unwrittenHash {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) : Nat → Hash
-  | 0     => ops.hashUnwritten
-  | h + 1 => ops.hashNode (unwrittenHash ops h) (unwrittenHash ops h)
+/-- Hash of the honest tree signed at written count `n` with padding pad `pad` (§3.3): walking
+    top-down, the first node `(h, p)` lying wholly in `[n, ∞)` is a padding block (a block of
+    `cover(n, 2^H - n)`) and hashes to `U(pad, h, p)`; every other node is a plain Merkle node
+    or written leaf. Leaf values at indices `≥ n` are never hashed. -/
+def padTreeHash {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat) :
+    {h p : Nat} → DyadicTree (Digest × Seed) h p → Hash
+  | 0, p, .leaf _ v => if n ≤ p then ops.hashUnwritten pad 0 p else hashTreeLeaf ops v
+  | h + 1, p, .node l r =>
+    if n ≤ p then ops.hashUnwritten pad (h + 1) p
+    else ops.hashNode (padTreeHash ops pad n l) (padTreeHash ops pad n r)
 
-theorem treeHash_unwritten {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (h p : Nat) :
-    treeHash (hashTreeLeaf ops) ops.hashNode
-      (buildTree (fun _ => (TreeLeaf.unwritten : TreeLeaf Digest Seed)) h p) =
-    unwrittenHash ops h := by
+/-- A node wholly in `[n, ∞)` reached by `padTreeHash` is a padding block. -/
+theorem padTreeHash_of_le {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat)
+    {h p : Nat} (t : DyadicTree (Digest × Seed) h p) (hle : n ≤ p) :
+    padTreeHash ops pad n t = ops.hashUnwritten pad h p := by
+  cases t with
+  | leaf _ v => simp [padTreeHash, hle]
+  | node l r => simp [padTreeHash, hle]
+
+/-- On a block wholly inside the written prefix `[0, n)`, `padTreeHash` is the plain Merkle hash. -/
+theorem padTreeHash_written {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat)
+    {h p : Nat} (t : DyadicTree (Digest × Seed) h p) (hle : p + 2 ^ h ≤ n) :
+    padTreeHash ops pad n t = treeHash (hashTreeLeaf ops) ops.hashNode t := by
+  induction t with
+  | leaf p₀ v =>
+    have hlt : ¬ n ≤ p₀ := by simp at hle; omega
+    simp [padTreeHash, treeHash, hlt]
+  | @node h' p' l r ihl ihr =>
+    have hpow : 2 ^ (h' + 1) = 2 ^ h' + 2 ^ h' := by rw [Nat.pow_succ]; omega
+    have hpos := Nat.two_pow_pos h'
+    have hlt : ¬ n ≤ p' := by omega
+    simp only [padTreeHash, treeHash, hlt, ↓reduceIte]
+    rw [ihl (by omega), ihr (by omega)]
+
+/-- `buildTree` only depends on the leaf generator inside its block. -/
+theorem buildTree_congr {L : Type} (f g : Nat → L) (h p : Nat)
+    (hfg : ∀ i, p ≤ i → i < p + 2 ^ h → f i = g i) :
+    buildTree f h p = buildTree g h p := by
   induction h generalizing p with
-  | zero => rfl
+  | zero => simp only [buildTree]; rw [hfg p (Nat.le_refl _) (by simp)]
   | succ c ih =>
-    simp only [buildTree, treeHash, unwrittenHash, ih]
+    simp only [buildTree]
+    have hpow : 2 ^ (c + 1) = 2 ^ c + 2 ^ c := by rw [Nat.pow_succ]; omega
+    rw [ih p (fun i h1 h2 => hfg i h1 (by omega)),
+      ih (p + 2 ^ c) (fun i h1 h2 => hfg i (by omega) (by omega))]
 
-/-- Build the canonical height-`H` plain Merkle tree for a written prefix (`[0, n)`)
-    padded with `.unwritten` on `[n, 2^H)` (§3.3). -/
+/-- `padTreeHash` of a built tree only depends on the written leaves `[0, n)`. -/
+theorem padTreeHash_buildTree_congr {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat)
+    (f g : Nat → Digest × Seed) (hfg : ∀ i, i < n → f i = g i) (h p : Nat) :
+    padTreeHash ops pad n (buildTree f h p) = padTreeHash ops pad n (buildTree g h p) := by
+  induction h generalizing p with
+  | zero =>
+    by_cases hle : n ≤ p
+    · simp [buildTree, padTreeHash, hle]
+    · simp only [buildTree, padTreeHash, hle, ↓reduceIte]; rw [hfg p (by omega)]
+  | succ c ih =>
+    by_cases hle : n ≤ p
+    · simp [buildTree, padTreeHash, hle]
+    · simp only [buildTree, padTreeHash, hle, ↓reduceIte]; rw [ih p, ih (p + 2 ^ c)]
+
+/-- Build the canonical height-`H` plain Merkle tree over leaves `leafFn 0, leafFn 1, …` (§3.3);
+    only the written prefix `[0, n)` is ever hashed, by `padTreeHash`. -/
 def buildSequenceTree {Digest Seed : Type}
-    (leafFn : Nat → Digest × Seed) (n H : Nat) : DyadicTree (TreeLeaf Digest Seed) H 0 :=
-  buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) H 0
+    (leafFn : Nat → Digest × Seed) (H : Nat) : DyadicTree (Digest × Seed) H 0 :=
+  buildTree leafFn H 0
 
 /-- If every block `(b, x) ∈ bs` matches `treeHash (buildTree f b.h b.p)`, then any
     `TilingEval` of `bs` over `(H, P)` evaluates to `treeHash (buildTree f H P)`. -/
@@ -81,6 +125,103 @@ theorem tilingEval_eq_buildTree {L Hash : Type}
     simp only [buildTree, treeHash]
     rw [ih₁ (fun b x hm => hmatch b x (List.mem_append_left _ hm)),
         ih₂ (fun b x hm => hmatch b x (List.mem_append_right _ hm))]
+
+/-- Padded analogue of `tilingEval_eq_buildTree`: if every block matches `padTreeHash` of its
+    subtree and every block starting at or after `n` is maximal among aligned blocks inside
+    `[n, E)`, then the tiling evaluates to `padTreeHash` of the whole tree. -/
+theorem tilingEval_eq_padTree {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n E : Nat)
+    (f : Nat → Digest × Seed) {H P : Nat} {bs : List (Peak × Hash)} {root : Hash}
+    (hev : TilingEval ops.hashNode H P bs root)
+    (hP : 2 ^ H ∣ P) (hE : P + 2 ^ H ≤ E)
+    (hmatch : ∀ b x, (b, x) ∈ bs → x = padTreeHash ops pad n (buildTree f b.h b.p))
+    (hmax : ∀ b x, (b, x) ∈ bs → n ≤ b.p → ∀ big : Peak, big.Aligned → n ≤ big.p →
+      big.endExcl ≤ E → b.SubsetOf big → big.h ≤ b.h) :
+    root = padTreeHash ops pad n (buildTree f H P) := by
+  induction hev with
+  | single h₀ P₀ x =>
+    exact hmatch ⟨h₀, P₀⟩ x (List.mem_cons_self ..)
+  | @split h' P' bs₁ bs₂ r₁ r₂ hev₁ hev₂ ih₁ ih₂ =>
+    have hpow : 2 ^ (h' + 1) = 2 ^ h' + 2 ^ h' := by rw [Nat.pow_succ]; omega
+    have hP_c : 2 ^ h' ∣ P' := Nat.dvd_trans (Nat.pow_dvd_pow 2 (by omega)) hP
+    have hP_mid : 2 ^ h' ∣ (P' + 2 ^ h') := Nat.dvd_add hP_c (Nat.dvd_refl _)
+    have hlt : ¬ n ≤ P' := by
+      intro hle
+      have hvt := hev₁.validTiling hP_c
+      have hne : bs₁ ≠ [] := by
+        intro hnil; rw [hnil] at hvt
+        have hnil' : ∀ {p r : Nat}, ValidTiling p r [] → r = 0 := fun h => by cases h; rfl
+        have := hnil' hvt; have := Nat.two_pow_pos h'; omega
+      rcases List.exists_mem_of_ne_nil bs₁ hne with ⟨⟨b, x⟩, hbx⟩
+      rcases hvt.mem_bounds (List.mem_map_of_mem (f := Prod.fst) hbx) with ⟨_, hlo, hhi⟩
+      have hbig := hmax b x (List.mem_append_left _ hbx) (by dsimp at hlo; omega)
+        ⟨h' + 1, P'⟩ hP hle (by dsimp [Peak.endExcl, Peak.size]; omega)
+        (by dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hlo hhi ⊢; omega)
+      have hsz : 2 ^ b.h ≤ 2 ^ h' := by dsimp [Peak.endExcl, Peak.size] at hlo hhi; omega
+      have := (Nat.pow_le_pow_iff_right (by omega : 1 < 2)).mp hsz
+      dsimp at hbig; omega
+    simp only [buildTree, padTreeHash, hlt, ↓reduceIte]
+    rw [ih₁ hP_c (by omega) (fun b x hm => hmatch b x (List.mem_append_left _ hm))
+          (fun b x hm => hmax b x (List.mem_append_left _ hm)),
+        ih₂ hP_mid (by omega) (fun b x hm => hmatch b x (List.mem_append_right _ hm))
+          (fun b x hm => hmax b x (List.mem_append_right _ hm))]
+
+/-- **Collision-Resistant Padded Merkle Extraction:** if an untrusted `TilingEval` reproduces
+    `padTreeHash` of an honest tree, every height-0 block `(⟨0, idx⟩, x)` of the untrusted tiling
+    is either the honest written leaf at `idx < n` or the honest padding leaf `U(pad, 0, idx)`. -/
+theorem tilingEval_sound_against_padTree {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (hNodeInj : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂)
+    (hNodeNeU : ∀ l r s h p, ops.hashNode l r ≠ ops.hashUnwritten s h p)
+    (pad : Seed) (n : Nat)
+    {h P : Nat} (t : DyadicTree (Digest × Seed) h P)
+    {bs : List (Peak × Hash)} {root : Hash}
+    (hev : TilingEval ops.hashNode h P bs root)
+    (hroot : root = padTreeHash ops pad n t) :
+    ∀ idx x, (⟨0, idx⟩, x) ∈ bs →
+      ∃ v, (idx, v) ∈ treeLeaves t ∧
+        ((idx < n ∧ x = hashTreeLeaf ops v) ∨ x = ops.hashUnwritten pad 0 idx) := by
+  induction t generalizing bs root with
+  | leaf p₀ v =>
+    cases hev with
+    | single _ _ _ =>
+      intro idx x hmem
+      simp only [List.mem_singleton, Prod.mk.injEq, Peak.mk.injEq] at hmem
+      rcases hmem with ⟨⟨_, hidx⟩, hx⟩
+      subst hidx hx
+      refine ⟨v, by simp [treeLeaves], ?_⟩
+      by_cases hle : n ≤ idx
+      · right; simpa [padTreeHash, hle] using hroot
+      · left; exact ⟨by omega, by simpa [padTreeHash, hle] using hroot⟩
+  | @node h' p' l r ihl ihr =>
+    by_cases hle : n ≤ p'
+    · have hroot' : root = ops.hashUnwritten pad (h' + 1) p' := by
+        simpa [padTreeHash, hle] using hroot
+      cases hev with
+      | single _ _ _ =>
+        intro idx x hmem
+        simp only [List.mem_singleton, Prod.mk.injEq, Peak.mk.injEq] at hmem
+        rcases hmem with ⟨⟨hh, _⟩, _⟩
+        omega
+      | split _ _ => exact absurd hroot' (hNodeNeU _ _ _ _ _)
+    · change root = (if n ≤ p' then ops.hashUnwritten pad (h' + 1) p'
+          else ops.hashNode (padTreeHash ops pad n l) (padTreeHash ops pad n r)) at hroot
+      simp only [hle, ↓reduceIte] at hroot
+      cases hev with
+      | single _ _ _ =>
+        intro idx x hmem
+        simp only [List.mem_singleton, Prod.mk.injEq, Peak.mk.injEq] at hmem
+        rcases hmem with ⟨⟨hh, _⟩, _⟩
+        omega
+      | split hev₁ hev₂ =>
+        rcases hNodeInj _ _ _ _ hroot with ⟨hr₁, hr₂⟩
+        intro idx x hmem
+        simp only [List.mem_append] at hmem
+        rcases hmem with hm₁ | hm₂
+        · rcases ihl hev₁ hr₁ idx x hm₁ with ⟨v, hv, hx⟩
+          exact ⟨v, List.mem_append_left _ hv, hx⟩
+        · rcases ihr hev₂ hr₂ idx x hm₂ with ⟨v, hv, hx⟩
+          exact ⟨v, List.mem_append_right _ hv, hx⟩
 
 /-- Every member of a `ValidTiling` is aligned. -/
 theorem validTiling_mem_aligned {pos rem : Nat} {bs : List Peak}
@@ -100,12 +241,14 @@ inductive SeedMode where
   | looseStep
   deriving DecidableEq, Repr
 
-/-- Logical plain-Merkle-tree `PeakProof` (§4.1). -/
+/-- Logical plain-Merkle-tree `PeakProof` (§4.1). `pad` carries the per-signature padding pad
+    and must be present iff `unwritten > 0`. -/
 structure PeakProof (PubKey SeqId Seed Hash DigestRef Sig : Type) where
   author      : PubKey
   seqId       : SeqId
   height      : Nat
   unwritten   : Nat
+  pad         : Option Seed
   firstHidden : Bool
   runLengths  : List Nat
   seedMode    : SeedMode
@@ -114,6 +257,11 @@ structure PeakProof (PubKey SeqId Seed Hash DigestRef Sig : Type) where
   entries     : List DigestRef
   signature   : Sig
   deriving Repr
+
+/-- The proof-level padding pad for a tree with `unwritten` padding leaves: `none` when there is
+    no padding (§4.1). -/
+def mkPad {Seed : Type} (unwritten : Nat) (pad : Seed) : Option Seed :=
+  if unwritten = 0 then none else some pad
 
 /-- Expand `(firstHidden, runLengths)` into alternating `(isHidden, length)` runs. -/
 def expandRuns : Bool → List Nat → List (Bool × Nat)
@@ -418,7 +566,8 @@ def parseRuns {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type
             revealedCover := curCov ++ tail.revealedCover
           }
 
-/-- Steps 1–3 of §5 Stateless Verification (public key, tree bounds, run sum = `n`). -/
+/-- Steps 1–3 of §5 Stateless Verification (public key, tree bounds, run sum = `n`, and the
+    padding pad present iff `unwritten > 0`). -/
 def headerChecksOk {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig) : Bool :=
@@ -428,7 +577,8 @@ def headerChecksOk {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef :
   !proof.runLengths.isEmpty &&
   proof.runLengths.all (fun c => decide (1 ≤ c)) &&
   (sumLengths proof.runLengths == 2 ^ proof.height - proof.unwritten) &&
-  !proof.entries.isEmpty
+  !proof.entries.isEmpty &&
+  (proof.pad.isSome == (proof.unwritten != 0))
 
 theorem headerChecksOk_unpack {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
@@ -444,8 +594,18 @@ theorem headerChecksOk_unpack {Domain Digest Hash Seed SeqId PubKey PrivKey Sig 
   unfold headerChecksOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true',
     List.isEmpty_eq_false_iff, List.all_eq_true] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, _⟩
   exact ⟨h1, h2, h3, h4, h5, h6, h7⟩
+
+/-- The padding pad accepted by the header check is present iff `unwritten > 0` (§5 Step 2). -/
+theorem headerChecksOk_pad {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (h : headerChecksOk ops proof = true) :
+    proof.pad.isSome = (proof.unwritten != 0) := by
+  unfold headerChecksOk at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  exact h.2
 
 /-- Validate `seedMode` and build `(wideCover, initSeeds)` (§5 Step 4). -/
 def wideCoverForProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
@@ -471,21 +631,117 @@ def wideCoverForProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
       else none
     | _ => none
 
-/-- Implicit unwritten tail blocks `[n, 2^height)` with static `UNWRITTEN[h]` hashes (§5 Step 7). -/
+/-- Implicit unwritten tail blocks: each block `(h, p)` of `cover(n, unwritten)` paired with its
+    blinded padding hash `U(pad, h, p)` (§5 Step 7); empty without a pad. -/
 def unwrittenBlocks {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (n unwritten : Nat) : List (Peak × Hash) :=
-  (cover n unwritten).map (fun b => (b, unwrittenHash ops b.h))
+    (pad : Option Seed) (n unwritten : Nat) : List (Peak × Hash) :=
+  match pad with
+  | some s => (cover n unwritten).map (fun b => (b, ops.hashUnwritten s b.h b.p))
+  | none => []
+
+theorem cover_zero (n : Nat) : cover n 0 = [] := by
+  rw [cover.eq_def]; simp
 
 theorem unwrittenBlocks_validTiling {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (n unwritten : Nat) :
-    ValidTiling n unwritten ((unwrittenBlocks ops n unwritten).map Prod.fst) := by
-  unfold unwrittenBlocks
-  rw [List.map_map]
-  have hcomp : (Prod.fst ∘ fun b : Peak => (b, unwrittenHash ops b.h)) = id := rfl
-  rw [hcomp, List.map_id]
-  exact cover_validTiling n unwritten
+    (pad : Option Seed) (n unwritten : Nat) (hpad : pad.isSome = true ∨ unwritten = 0) :
+    ValidTiling n unwritten ((unwrittenBlocks ops pad n unwritten).map Prod.fst) := by
+  cases pad with
+  | none =>
+    have hu : unwritten = 0 := by simpa using hpad
+    subst hu
+    exact ValidTiling.nil n
+  | some s =>
+    unfold unwrittenBlocks
+    rw [List.map_map]
+    have hcomp : (Prod.fst ∘ fun b : Peak => (b, ops.hashUnwritten s b.h b.p)) = id := rfl
+    rw [hcomp, List.map_id]
+    exact cover_validTiling n unwritten
+
+theorem mem_unwrittenBlocks {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    {pad : Option Seed} {n unwritten : Nat} {bh : Peak × Hash}
+    (h : bh ∈ unwrittenBlocks ops pad n unwritten) :
+    bh.1 ∈ cover n unwritten ∧ ∃ s, pad = some s ∧ bh.2 = ops.hashUnwritten s bh.1.h bh.1.p := by
+  cases pad with
+  | none => cases h
+  | some s =>
+    simp only [unwrittenBlocks, List.mem_map] at h
+    rcases h with ⟨b, hb, rfl⟩
+    exact ⟨hb, s, rfl, rfl⟩
+
+/-- The header's pad-presence check makes the unwritten tail a valid tiling of `[n, n + unwritten)`. -/
+theorem headerChecksOk_unwrittenBlocks_validTiling
+    {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (h : headerChecksOk ops proof = true) (n : Nat) :
+    ValidTiling n proof.unwritten ((unwrittenBlocks ops proof.pad n proof.unwritten).map Prod.fst) := by
+  apply unwrittenBlocks_validTiling
+  have hp := headerChecksOk_pad ops proof h
+  cases hpad : proof.pad with
+  | none => right; rw [hpad] at hp; simpa using hp
+  | some _ => left; rfl
+
+/-- The proof-level pad `mkPad` folds the same padding blocks as the raw pad. -/
+theorem unwrittenBlocks_mkPad {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (pad : Seed) (n unwritten : Nat) :
+    unwrittenBlocks ops (mkPad unwritten pad) n unwritten = unwrittenBlocks ops (some pad) n unwritten := by
+  by_cases hu : unwritten = 0
+  · subst hu; simp [mkPad, unwrittenBlocks, cover_zero]
+  · simp [mkPad, hu]
+
+theorem mkPad_isSome {Seed : Type} (unwritten : Nat) (pad : Seed) :
+    (mkPad unwritten pad).isSome = (unwritten != 0) := by
+  by_cases hu : unwritten = 0
+  · subst hu; simp [mkPad]
+  · simp [mkPad, hu]
+
+/-- **Honest root folding:** feeding any tiling `W` of the written prefix `[0, n)` by honest
+    written subtrees, followed by the blinded padding blocks of `cover(n, 2^H - n)`, produces the
+    honest padded root. -/
+theorem feedBlocks_honest_root {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (pad : Seed) (f : Nat → Digest × Seed) (n H : Nat) (hle : n ≤ 2 ^ H)
+    (W : List (Peak × Hash)) (hW : ValidTiling 0 n (W.map Prod.fst))
+    (hWx : ∀ b x, (b, x) ∈ W → x = treeHash (hashTreeLeaf ops) ops.hashNode (buildTree f b.h b.p)) :
+    feedBlocks ops.hashNode [] ((W ++ unwrittenBlocks ops (some pad) n (2 ^ H - n)).map
+        fun bh => (bh.1.h, bh.2)) =
+      [(H, padTreeHash ops pad n (buildSequenceTree f H))] := by
+  let allB := W ++ unwrittenBlocks ops (some pad) n (2 ^ H - n)
+  have htU : ValidTiling (0 + n) (2 ^ H - n) ((unwrittenBlocks ops (some pad) n (2 ^ H - n)).map Prod.fst) := by
+    simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops (some pad) n (2 ^ H - n) (Or.inl rfl)
+  have htAll : ValidTiling 0 (2 ^ H) (allB.map Prod.fst) := by
+    have h1 := ValidTiling.append hW htU
+    rw [show n + (2 ^ H - n) = 2 ^ H by omega] at h1
+    simpa [allB, List.map_append] using h1
+  rcases validTiling_exists_eval ops.hashNode H 0 (Nat.dvd_zero _) allB htAll with ⟨r, hev, hfb⟩
+  change feedBlocks ops.hashNode [] (allB.map fun bh => (bh.1.h, bh.2)) = _
+  rw [hfb]
+  have hroot := tilingEval_eq_padTree ops pad n (2 ^ H) f hev (Nat.dvd_zero _) (by omega)
+    (by
+      intro b x hm
+      rcases List.mem_append.mp hm with hw | hu
+      · rw [hWx b x hw]
+        have hbnd := hW.mem_bounds (List.mem_map_of_mem (f := Prod.fst) hw)
+        exact (padTreeHash_written ops pad n _ (by dsimp [Peak.endExcl, Peak.size] at hbnd; omega)).symm
+      · simp only [unwrittenBlocks, List.mem_map, Prod.mk.injEq] at hu
+        rcases hu with ⟨b', hb', rfl, rfl⟩
+        have hbnd := (cover_validTiling n (2 ^ H - n)).mem_bounds hb'
+        exact (padTreeHash_of_le ops pad n _ hbnd.2.1).symm)
+    (by
+      intro b x hm hnb big hbig_al hbig_lo hbig_hi hsub
+      rcases List.mem_append.mp hm with hw | hu
+      · have hbnd := hW.mem_bounds (List.mem_map_of_mem (f := Prod.fst) hw)
+        have := b.size_pos
+        dsimp [Peak.endExcl] at hbnd; omega
+      · simp only [unwrittenBlocks, List.mem_map, Prod.mk.injEq] at hu
+        rcases hu with ⟨b', hb', rfl, rfl⟩
+        exact cover_block_maximal n (2 ^ H - n) hb' big hbig_al hbig_lo (by omega) hsub)
+  rw [hroot]
+  rfl
 
 /-- Exact §5 Stateless Verification of a `PeakProof` under `domain`, returning `(root, revealed)`. -/
 def verifyProofDetail {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
@@ -507,7 +763,7 @@ def verifyProofDetail {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRe
         if !parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty then
           none
         else
-          let allBlocks := parsed.blocks ++ unwrittenBlocks ops n proof.unwritten
+          let allBlocks := parsed.blocks ++ unwrittenBlocks ops proof.pad n proof.unwritten
           let finalStack := feedBlocks ops.hashNode []
             (allBlocks.map fun bh => (bh.1.h, bh.2))
           match finalStack with
@@ -699,7 +955,8 @@ structure CollisionResistant {Domain Digest Hash Seed SeqId PubKey PrivKey Sig :
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) : Prop where
   node_inj : ∀ l₁ r₁ l₂ r₂, ops.hashNode l₁ r₁ = ops.hashNode l₂ r₂ → l₁ = l₂ ∧ r₁ = r₂
   leaf_inj : ∀ d₁ s₁ d₂ s₂, ops.hashLeaf d₁ s₁ = ops.hashLeaf d₂ s₂ → d₁ = d₂ ∧ s₁ = s₂
-  leaf_ne_unwritten : ∀ d s, ops.hashLeaf d s ≠ ops.hashUnwritten
+  leaf_ne_unwritten : ∀ d s pad h p, ops.hashLeaf d s ≠ ops.hashUnwritten pad h p
+  node_ne_unwritten : ∀ l r pad h p, ops.hashNode l r ≠ ops.hashUnwritten pad h p
   sign_inj : ∀ dom₁ r₁ s₁ h₁ dom₂ r₂ s₂ h₂,
     ops.hashSign dom₁ r₁ s₁ h₁ = ops.hashSign dom₂ r₂ s₂ h₂ →
       dom₁ = dom₂ ∧ r₁ = r₂ ∧ s₁ = s₂ ∧ h₁ = h₂
@@ -711,9 +968,9 @@ structure SignedTree (Domain Digest Hash Seed SeqId PubKey : Type) where
   seqId  : SeqId
   n      : Nat
   height : Nat
-  tree   : DyadicTree (TreeLeaf Digest Seed) height 0
+  pad    : Seed
+  tree   : DyadicTree (Digest × Seed) height 0
   hn_le  : n ≤ 2 ^ height
-  honest_unwritten : ∀ idx v, (idx, v) ∈ treeLeaves tree → n ≤ idx → v = .unwritten
 
 /-- EUF-CMA unforgeability of signatures relative to `signedTrees`. -/
 def EufCma {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
@@ -724,7 +981,7 @@ def EufCma {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     ops.verify pk msg sig = true →
     ∃ st ∈ signedTrees,
       st.author = pk ∧
-      msg = ops.hashSign st.domain (treeHash (hashTreeLeaf ops) ops.hashNode st.tree)
+      msg = ops.hashSign st.domain (padTreeHash ops st.pad st.n st.tree)
               st.seqId st.height
 
 /-- **§9.1 Verification Soundness Theorem:**
@@ -746,9 +1003,9 @@ theorem verifyProof_sound
       st.author = proof.author ∧
       st.seqId = proof.seqId ∧
       st.height = proof.height ∧
-      root = treeHash (hashTreeLeaf ops) ops.hashNode st.tree ∧
+      root = padTreeHash ops st.pad st.n st.tree ∧
       ∀ idx r salt, (idx, r, salt) ∈ revealed →
-        idx < st.n ∧ (idx, TreeLeaf.written (resolve r) salt) ∈ treeLeaves st.tree := by
+        idx < st.n ∧ (idx, (resolve r, salt)) ∈ treeLeaves st.tree := by
   unfold verifyProofDetail at hver
   cases hhdr : headerChecksOk ops proof with
   | false => simp [hhdr] at hver
@@ -769,7 +1026,7 @@ theorem verifyProof_sound
         · simp [hrem] at hver
         · simp only [hrem] at hver
           cases hstk : feedBlocks ops.hashNode []
-              ((parsed.blocks ++ unwrittenBlocks ops (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+              ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
                 fun bh => (bh.1.h, bh.2)) with
           | nil => rw [hstk] at hver; cases hver
           | cons hd tl =>
@@ -789,19 +1046,19 @@ theorem verifyProof_sound
                 rcases hcond with ⟨rfl, hsig⟩
                 rcases heuf proof.author _ proof.signature hpub hsig with ⟨st, hst_mem, hst_auth, hmsg⟩
                 rcases hcr.sign_inj _ _ _ _ _ _ _ _ hmsg with ⟨hdom, hroot_eq, hseq, hheq⟩
-                rcases st with ⟨sdom, sauth, sseq, sn, sh, stree, shn, shuw⟩
+                rcases st with ⟨sdom, sauth, sseq, sn, sh, spad, stree, shn⟩
                 dsimp at hdom hroot_eq hseq hheq hst_auth
                 subst hdom; subst hseq; subst hheq
-                refine ⟨⟨domain, sauth, proof.seqId, sn, proof.height, stree, shn, shuw⟩, hst_mem, rfl, hst_auth, rfl, rfl, hroot_eq, ?_⟩
+                refine ⟨⟨domain, sauth, proof.seqId, sn, proof.height, spad, stree, shn⟩, hst_mem, rfl, hst_auth, rfl, rfl, hroot_eq, ?_⟩
                 let n := 2 ^ proof.height - proof.unwritten
-                let allBlocks := parsed.blocks ++ unwrittenBlocks ops n proof.unwritten
+                let allBlocks := parsed.blocks ++ unwrittenBlocks ops proof.pad n proof.unwritten
                 rcases parseRuns_validTiling ops resolve wideCover 0
                     (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries
                     parsed hpr with ⟨htParsed, hrevMem⟩
                 rw [sumLengths_expandRuns, hsum] at htParsed
                 have htAll : ValidTiling 0 (2 ^ proof.height) (allBlocks.map Prod.fst) := by
-                  have htU : ValidTiling (0 + n) proof.unwritten ((unwrittenBlocks ops n proof.unwritten).map Prod.fst) := by
-                    simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops n proof.unwritten
+                  have htU : ValidTiling (0 + n) proof.unwritten ((unwrittenBlocks ops proof.pad n proof.unwritten).map Prod.fst) := by
+                    simpa [Nat.zero_add] using headerChecksOk_unwrittenBlocks_validTiling ops proof hhdr n
                   have htApp := ValidTiling.append htParsed htU
                   have heqSize : n + proof.unwritten = 2 ^ proof.height := by dsimp [n]; omega
                   rw [heqSize] at htApp
@@ -812,26 +1069,19 @@ theorem verifyProof_sound
                 rw [hstk] at hfb_eval
                 injection hfb_eval with hhead_eq
                 injection hhead_eq with _ hroot_match
-                have heval_eq : evalRoot = treeHash (hashTreeLeaf ops) ops.hashNode stree := by
+                have heval_eq : evalRoot = padTreeHash ops spad sn stree := by
                   rw [← hroot_match, hroot_eq]
-                have hsound := tilingEval_sound_against_tree (hashTreeLeaf ops) ops.hashNode
-                  hcr.node_inj stree heval heval_eq
+                have hsound := tilingEval_sound_against_padTree ops hcr.node_inj hcr.node_ne_unwritten
+                  spad sn stree heval heval_eq
                 intro idx ref salt hrm
                 have hblkMem : (⟨0, idx⟩, ops.hashLeaf (resolve ref) salt) ∈ allBlocks :=
                   List.mem_append_left _ (hrevMem idx ref salt hrm)
-                rcases hsound idx (ops.hashLeaf (resolve ref) salt) hblkMem with ⟨lv, hleaf_in, hsub_hash⟩
-                cases lv with
-                | unwritten =>
-                  dsimp [hashTreeLeaf] at hsub_hash
-                  exact absurd hsub_hash (hcr.leaf_ne_unwritten (resolve ref) salt)
-                | written d₀ s₀ =>
-                  dsimp [hashTreeLeaf] at hsub_hash
+                rcases hsound idx (ops.hashLeaf (resolve ref) salt) hblkMem with
+                  ⟨⟨d₀, s₀⟩, hleaf_in, ⟨hlt_n, hsub_hash⟩ | hpad_hash⟩
+                · dsimp [hashTreeLeaf] at hsub_hash
                   rcases hcr.leaf_inj (resolve ref) salt d₀ s₀ hsub_hash with ⟨rfl, rfl⟩
-                  have hlt_n : idx < sn := by
-                    refine Classical.byContradiction fun hge => ?_
-                    have := shuw idx (.written (resolve ref) salt) hleaf_in (by omega)
-                    cases this
                   exact ⟨hlt_n, hleaf_in⟩
+                · exact absurd hpad_hash (hcr.leaf_ne_unwritten _ _ _ _ _)
               · simp [hcond] at hver
 
 /-! ### Completeness of Canonical Full-Tree Proofs (for ANY `n`) (§4.2) -/
@@ -839,13 +1089,14 @@ theorem verifyProof_sound
 /-- Construct a canonical 0-hash full-tree proof for ANY `n` (`1 ≤ n ≤ 2^63`)! -/
 def mkFullTreeProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
     (author : PubKey) (seqId : SeqId) (n : Nat)
-    (prefixSeeds : List Seed) (entries : List DigestRef) (sig : Sig) :
+    (prefixSeeds : List Seed) (pad : Option Seed) (entries : List DigestRef) (sig : Sig) :
     PeakProof PubKey SeqId Seed Hash DigestRef Sig :=
   let h := treeHeight n
   { author      := author
     seqId       := seqId
     height      := h
     unwritten   := 2 ^ h - n
+    pad         := pad
     firstHidden := false
     runLengths  := [n]
     seedMode    := .prefix
@@ -854,69 +1105,31 @@ def mkFullTreeProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
     entries     := entries
     signature   := sig }
 
-/-- Helper: folding unit leaf hashes `[0, n)` + unwritten tail `[n, 2^H)` via `feedBlocks`
-    reproduces `treeHash (buildSequenceTree leafFn n H)`. -/
+/-- Helper: folding unit leaf hashes `[0, n)` + blinded padding tail `[n, 2^H)` via `feedBlocks`
+    reproduces `padTreeHash (buildSequenceTree leafFn H)`. -/
 theorem unitBlocks_match_sequenceTree {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (leafFn : Nat → Digest × Seed) (n H : Nat) (hle : n ≤ 2 ^ H)
+    (pad : Seed) (leafFn : Nat → Digest × Seed) (n H : Nat) (hle : n ≤ 2 ^ H)
     (leaves : List (Digest × Seed))
     (hlen : leaves.length = n)
     (hget : ∀ i (hi : i < n), leaves[i]'(by omega) = leafFn i) :
     let leafBlocks := unitBlocks 0 (leaves.map fun ds => ops.hashLeaf ds.1 ds.2)
-    let allBlocks := leafBlocks ++ unwrittenBlocks ops n (2 ^ H - n)
+    let allBlocks := leafBlocks ++ unwrittenBlocks ops (some pad) n (2 ^ H - n)
     feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) =
-      [(H, treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree leafFn n H))] := by
+      [(H, padTreeHash ops pad n (buildSequenceTree leafFn H))] := by
   intro leafBlocks allBlocks
   have htLeaf : ValidTiling 0 n (leafBlocks.map Prod.fst) := by
     have := unitBlocks_validTiling 0 (leaves.map fun ds => ops.hashLeaf ds.1 ds.2)
     simpa [leafBlocks, List.length_map, hlen] using this
-  have htAll : ValidTiling 0 (2 ^ H) (allBlocks.map Prod.fst) := by
-    have htU : ValidTiling (0 + n) (2 ^ H - n) ((unwrittenBlocks ops n (2 ^ H - n)).map Prod.fst) := by
-      simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops n (2 ^ H - n)
-    have h1 := ValidTiling.append htLeaf htU
-    have heq : n + (2 ^ H - n) = 2 ^ H := by omega
-    rw [heq] at h1
-    simpa [allBlocks, List.map_append] using h1
-  rcases validTiling_exists_eval ops.hashNode H 0 (Nat.dvd_zero _) allBlocks htAll with
-    ⟨evalRoot, heval, hfb⟩
-  rw [hfb]
-  have hmatch : ∀ b x, (b, x) ∈ allBlocks →
-      x = treeHash (hashTreeLeaf ops) ops.hashNode
-        (buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) b.h b.p) := by
-    intro b x hmem
-    rw [List.mem_append] at hmem
-    rcases hmem with hl | hu
-    · rw [unitBlocks_mem_iff] at hl
-      rcases hl with ⟨i, hi, rfl, hx⟩
-      rw [List.length_map, hlen] at hi
-      simp only [List.getElem_map] at hx
-      rw [hget i hi] at hx
-      simp only [Nat.zero_add, buildTree, treeHash, hi, ↓reduceIte, hashTreeLeaf]
-      exact hx
-    · dsimp [unwrittenBlocks] at hu
-      rw [List.mem_map] at hu
-      rcases hu with ⟨b', hb', heq⟩
-      simp only [Prod.mk.injEq] at heq
-      rcases heq with ⟨rfl, rfl⟩
-      have hbnd := ValidTiling.mem_bounds (cover_validTiling n (2 ^ H - n)) hb'
-      have htree_eq : ∀ (h₀ p₀ : Nat), n ≤ p₀ →
-          buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) h₀ p₀ =
-          buildTree (fun _ => (TreeLeaf.unwritten : TreeLeaf Digest Seed)) h₀ p₀ := by
-        intro h₀
-        induction h₀ with
-        | zero =>
-          intro p₀ hp₀
-          have hnot : ¬ (p₀ < n) := by omega
-          simp [buildTree, hnot]
-        | succ c ih =>
-          intro p₀ hp₀
-          simp only [buildTree]
-          rw [ih p₀ hp₀, ih (p₀ + 2 ^ c) (Nat.le_trans hp₀ (Nat.le_add_right p₀ (2 ^ c)))]
-      rw [htree_eq b'.h b'.p hbnd.2.1, treeHash_unwritten]
-  have heq_root := tilingEval_eq_buildTree (hashTreeLeaf ops) ops.hashNode
-    (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) heval hmatch
-  rw [heq_root]
-  rfl
+  refine feedBlocks_honest_root ops pad leafFn n H hle leafBlocks htLeaf ?_
+  intro b x hmem
+  rw [unitBlocks_mem_iff] at hmem
+  rcases hmem with ⟨i, hi, rfl, hx⟩
+  rw [List.length_map, hlen] at hi
+  simp only [List.getElem_map] at hx
+  rw [hget i hi] at hx
+  simp only [Nat.zero_add, buildTree, treeHash, hashTreeLeaf]
+  exact hx
 
 /-- **Full-Tree Proof Completeness (for ANY `1 ≤ n ≤ 2^63`):**
     A single 0-hash `SeedMode.prefix` proof with `prefixSeeds = (peaks n).map (deriveSubseed 64 0 rootSeed)`
@@ -933,15 +1146,16 @@ theorem fullTree_verifies
     let d0 : Digest := commits.head hne
     let leafFn : Nat → Digest × Seed := fun i =>
       (commits.getD i d0, deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i)
-    let root := treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree leafFn n h)
+    let pad := ops.hashPad rootSeed n
+    let root := padTreeHash ops pad n (buildSequenceTree leafFn h)
     let sig := ops.sign sk (ops.hashSign domain root seqId h)
     let prefixSeeds := (peaks n).map (fun b => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed b.h b.p)
-    let proof := mkFullTreeProof (ops.pubOf sk) seqId n prefixSeeds commits sig
+    let proof := mkFullTreeProof (ops.pubOf sk) seqId n prefixSeeds (mkPad (2 ^ h - n) pad) commits sig
     verifyProofDetail ops domain proof id =
       some (root, (unitBlocks 0 (commits.zip ((List.range n).map
         (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i)))).map
         (fun x => (x.1.p, x.2.1, x.2.2))) := by
-  intro n h seqId d0 leafFn root sig prefixSeeds proof
+  intro n h seqId d0 leafFn pad root sig prefixSeeds proof
   have hn1 : 1 ≤ n := by cases commits with | nil => contradiction | cons _ _ => simp [n]
   have hh64 : h < 64 := treeHeight_lt_64 n hn1 hmax
   have hnle : n ≤ 2 ^ h := treeHeight_le_pow2 n hn1
@@ -953,7 +1167,7 @@ theorem fullTree_verifies
     have hne_bool : commits.isEmpty = false := List.isEmpty_eq_false_iff.mpr hne
     unfold headerChecksOk
     dsimp only [proof, mkFullTreeProof, sumLengths]
-    simp [hlaw.valid_pubOf, hh64', huw', hn1, hne_bool, hsub]
+    simp [hlaw.valid_pubOf, hh64', huw', hn1, hne_bool, hsub, mkPad_isSome, h]
   have hwc : wideCoverForProof proof = some (some ((peaks n).zip prefixSeeds), []) := by
     unfold wideCoverForProof
     have hsub : 2 ^ h - (2 ^ h - n) = n := by omega
@@ -1048,7 +1262,7 @@ theorem fullTree_verifies
   dsimp only [proof, mkFullTreeProof]
   rw [hsub]
   simp only [List.isEmpty_nil, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
-  have hfb := unitBlocks_match_sequenceTree ops leafFn n h hnle
+  have hfb := unitBlocks_match_sequenceTree ops pad leafFn n h hnle
     (commits.zip ((List.range n).map
       (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i)))
     (by rw [List.length_zip, List.length_map, List.length_range, Nat.min_self])
@@ -1057,14 +1271,14 @@ theorem fullTree_verifies
       simp only [List.getElem_zip, List.getElem_map, List.getElem_range, leafFn,
         List.getD_eq_getElem?_getD, List.getElem?_eq_getElem hi, Option.getD_some])
   dsimp only [h] at hfb
-  rw [hfb]
+  rw [unwrittenBlocks_mkPad, hfb]
   simp [hlaw.verify_sign, sig, root, h]
 
 /-- Construct a canonical loose-form proof (`SeedMode.looseStep`, `hashes = cover(0, k)`,
     `seeds = [seed(stepBlock(k + 1))]`) for leaf `k` (`n = k + 1 ≤ 2^63`) (§4.2). -/
 def mkLooseTreeProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
     (author : PubKey) (seqId : SeqId) (k : Nat)
-    (stepSeed : Seed) (leftHashes : List Hash) (entry : DigestRef) (sig : Sig) :
+    (stepSeed : Seed) (pad : Seed) (leftHashes : List Hash) (entry : DigestRef) (sig : Sig) :
     PeakProof PubKey SeqId Seed Hash DigestRef Sig :=
   let n := k + 1
   let h := treeHeight n
@@ -1072,6 +1286,7 @@ def mkLooseTreeProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
     seqId       := seqId
     height      := h
     unwritten   := 2 ^ h - n
+    pad         := mkPad (2 ^ h - n) pad
     firstHidden := k != 0
     runLengths  := if k == 0 then [1] else [k, 1]
     seedMode    := .looseStep
@@ -1081,7 +1296,7 @@ def mkLooseTreeProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
     signature   := sig }
 
 /-- Convert a canonical loose-form proof to its §7.2 `SeedMode.revealed` fallback proof
-    (`seeds = [salt[k]]`, keeping `hashes` and `unwritten` unchanged). -/
+    (`seeds = [salt[k]]`, keeping `hashes`, `unwritten`, and `pad` unchanged). -/
 def convertLooseToFallback {PubKey SeqId Seed Hash DigestRef Sig : Type}
     (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
     (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig) :
@@ -1108,17 +1323,17 @@ theorem looseTree_verifies
     let n := k + 1
     let h := treeHeight n
     let seqId := ops.hashSeq rootSeed
-    let root := treeHash (hashTreeLeaf ops) ops.hashNode (buildSequenceTree leafFn n h)
+    let pad := ops.hashPad rootSeed n
+    let root := padTreeHash ops pad n (buildSequenceTree leafFn h)
     let sig := ops.sign sk (ops.hashSign domain root seqId h)
     let leftHashes := (peaks k).map (fun b =>
-      treeHash (hashTreeLeaf ops) ops.hashNode
-        (buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) b.h b.p))
+      treeHash (hashTreeLeaf ops) ops.hashNode (buildTree leafFn b.h b.p))
     let sb := stepBlock n
     let stepSeed := deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed sb.h sb.p
-    let proof := mkLooseTreeProof (ops.pubOf sk) seqId k stepSeed leftHashes (leafFn k).1 sig
+    let proof := mkLooseTreeProof (ops.pubOf sk) seqId k stepSeed pad leftHashes (leafFn k).1 sig
     verifyProofDetail ops domain proof id =
       some (root, [(k, (leafFn k).1, (leafFn k).2)]) := by
-  intro n h seqId root sig leftHashes sb stepSeed proof
+  intro n h seqId pad root sig leftHashes sb stepSeed proof
   have hn1 : 1 ≤ n := by omega
   have hh64 : h < 64 := treeHeight_lt_64 n hn1 hmax
   have hnle : n ≤ 2 ^ h := treeHeight_le_pow2 n hn1
@@ -1152,7 +1367,7 @@ theorem looseTree_verifies
   -- produces `[(h, root)]`!
   have hfb_loose :
       let allB := (peaks k).zip leftHashes ++ [(⟨0, k⟩, ops.hashLeaf (leafFn k).1 (leafFn k).2)] ++
-                  unwrittenBlocks ops n (2 ^ h - n)
+                  unwrittenBlocks ops (some pad) n (2 ^ h - n)
       feedBlocks ops.hashNode [] (allB.map fun bh => (bh.1.h, bh.2)) = [(h, root)] := by
     intro allB
     have hmapL : ((peaks k).zip leftHashes).map Prod.fst = peaks k :=
@@ -1163,57 +1378,26 @@ theorem looseTree_verifies
       simpa [Nat.zero_add, hcov_k1] using cover_validTiling k 1
     have htLK : ValidTiling 0 n ((((peaks k).zip leftHashes) ++ [(Peak.mk 0 k, ops.hashLeaf (leafFn k).1 (leafFn k).2)]).map Prod.fst) := by
       simpa [List.map_append, n] using ValidTiling.append htL htK
-    have htU : ValidTiling (0 + n) (2 ^ h - n) ((unwrittenBlocks ops n (2 ^ h - n)).map Prod.fst) := by
-      simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops n (2 ^ h - n)
-    have htAll : ValidTiling 0 (2 ^ h) (allB.map Prod.fst) := by
-      have h1 := ValidTiling.append htLK htU
-      have heq : n + (2 ^ h - n) = 2 ^ h := by omega
-      rw [heq] at h1
-      simpa [allB, List.map_append] using h1
-    rcases validTiling_exists_eval ops.hashNode h 0 (Nat.dvd_zero _) allB htAll with
-      ⟨evalRoot, heval, hfb⟩
-    rw [hfb]
-    have hmatch : ∀ b x, (b, x) ∈ allB →
-        x = treeHash (hashTreeLeaf ops) ops.hashNode
-          (buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) b.h b.p) := by
-      intro b x hm
-      dsimp only [allB] at hm
-      rw [List.mem_append, List.mem_append] at hm
-      rcases hm with (hL | hK) | hU
-      · rcases List.mem_iff_getElem.mp hL with ⟨i, hi, heq⟩
-        have hlen_l : leftHashes.length = (peaks k).length := List.length_map ..
-        rw [List.length_zip, hlen_l, Nat.min_self] at hi
-        rw [List.getElem_zip] at heq
-        have hb_eq : b = (peaks k)[i] := congrArg Prod.fst heq.symm
-        have hx_eq : x = leftHashes[i]'(by omega) := congrArg Prod.snd heq.symm
-        rw [hx_eq, hb_eq]; simp [leftHashes]
-      · simp only [List.mem_singleton, Prod.mk.injEq] at hK
-        rcases hK with ⟨rfl, rfl⟩
-        have hklt : k < n := by omega
-        simp [buildTree, treeHash, hklt, hashTreeLeaf]
-      · dsimp [unwrittenBlocks] at hU
-        rw [List.mem_map] at hU
-        rcases hU with ⟨b', hb', heq⟩
-        simp only [Prod.mk.injEq] at heq
-        rcases heq with ⟨rfl, rfl⟩
-        have hbnd := ValidTiling.mem_bounds (cover_validTiling n (2 ^ h - n)) hb'
-        have htree_eq : ∀ (h₀ p₀ : Nat), n ≤ p₀ →
-            buildTree (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) h₀ p₀ =
-            buildTree (fun _ => (TreeLeaf.unwritten : TreeLeaf Digest Seed)) h₀ p₀ := by
-          intro h₀
-          induction h₀ with
-          | zero => intro p₀ hp₀; have hnot : ¬ (p₀ < n) := Nat.not_lt.mpr hp₀; simp [buildTree, hnot]
-          | succ c ih => intro p₀ hp₀; simp only [buildTree]; rw [ih p₀ hp₀, ih (p₀ + 2 ^ c) (Nat.le_trans hp₀ (Nat.le_add_right _ _))]
-        rw [htree_eq b'.h b'.p hbnd.2.1, treeHash_unwritten]
-    have heq_r := tilingEval_eq_buildTree (hashTreeLeaf ops) ops.hashNode
-      (fun i => if i < n then let ds := leafFn i; .written ds.1 ds.2 else .unwritten) heval hmatch
-    rw [heq_r]
-    rfl
+    refine feedBlocks_honest_root ops pad leafFn n h hnle _ htLK ?_
+    intro b x hm
+    rw [List.mem_append] at hm
+    rcases hm with hL | hK
+    · rcases List.mem_iff_getElem.mp hL with ⟨i, hi, heq⟩
+      have hlen_l : leftHashes.length = (peaks k).length := List.length_map ..
+      rw [List.length_zip, hlen_l, Nat.min_self] at hi
+      rw [List.getElem_zip] at heq
+      have hb_eq : b = (peaks k)[i] := congrArg Prod.fst heq.symm
+      have hx_eq : x = leftHashes[i]'(by omega) := congrArg Prod.snd heq.symm
+      rw [hx_eq, hb_eq]; simp [leftHashes]
+    · simp only [List.mem_singleton, Prod.mk.injEq] at hK
+      rcases hK with ⟨rfl, rfl⟩
+      simp [buildTree, treeHash, hashTreeLeaf]
   cases k with
   | zero =>
     have hh_eq : treeHeight 1 = 0 := by unfold treeHeight; simp
     have hhdr : headerChecksOk ops proof = true := by
-      simp [headerChecksOk, proof, mkLooseTreeProof, sumLengths, n, hh_eq, hlaw.valid_pubOf]
+      simp [headerChecksOk, proof, mkLooseTreeProof, sumLengths, n, hh_eq, hlaw.valid_pubOf,
+        mkPad_isSome]
     have hwc : wideCoverForProof proof = some (some [(sb, stepSeed)], []) := by
       unfold wideCoverForProof; dsimp only [proof, mkLooseTreeProof]
       simp only [Nat.zero_add, hh_eq]
@@ -1240,8 +1424,9 @@ theorem looseTree_verifies
     simp only [Nat.zero_add, List.isEmpty_nil, Bool.not_true, Bool.or_self,
       Bool.false_eq_true, ↓reduceIte]
     have hfb0 : feedBlocks ops.hashNode []
-        (([(Peak.mk 0 0, ops.hashLeaf (leafFn 0).1 (leafFn 0).2)] ++ unwrittenBlocks ops (2 ^ treeHeight 1 - (2 ^ treeHeight 1 - 1)) (2 ^ treeHeight 1 - 1)).map
+        (([(Peak.mk 0 0, ops.hashLeaf (leafFn 0).1 (leafFn 0).2)] ++ unwrittenBlocks ops (mkPad (2 ^ treeHeight 1 - 1) pad) (2 ^ treeHeight 1 - (2 ^ treeHeight 1 - 1)) (2 ^ treeHeight 1 - 1)).map
           fun bh => (bh.1.h, bh.2)) = [(treeHeight 1, root)] := by
+      rw [unwrittenBlocks_mkPad]
       have h1 := hfb_loose
       have hleft0 : leftHashes = [] := by simp [leftHashes, peaks, cover]
       have hp0 : peaks 0 = [] := by simp [peaks, cover]
@@ -1267,7 +1452,7 @@ theorem looseTree_verifies
       have huw' : 2 ^ treeHeight n - n < 2 ^ treeHeight n := huw
       have hk1 : 1 ≤ k' + 1 := by omega
       have hsum_k : k' + 1 + 1 = n := rfl
-      simp [hlaw.valid_pubOf, hh64', huw', hk1, hsub', hsum_k]
+      simp [hlaw.valid_pubOf, hh64', huw', hk1, hsub', hsum_k, mkPad_isSome]
     have hwc : wideCoverForProof proof = some (some [(sb, stepSeed)], []) := by
       unfold wideCoverForProof; dsimp only [proof, mkLooseTreeProof]
       rw [hsub]
@@ -1302,7 +1487,7 @@ theorem looseTree_verifies
     rw [hpr_s]
     dsimp only [proof, mkLooseTreeProof]
     simp only [List.isEmpty_nil, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
-    rw [hsub]
+    rw [hsub, unwrittenBlocks_mkPad]
     dsimp only [h] at hfb_loose
     rw [hfb_loose]
     dsimp only [n]
