@@ -1,61 +1,64 @@
 # Twin Peaks Signatures
 
-**Status:** Draft specification, v2 (plain Merkle tree + GGM blinding tree).
+Status: draft specification. The protocol version is the `twinpeaks-v1`
+prefix of the domain-separation strings in section 2.2; any change that alters
+a hash or the signed message changes that prefix.
 
 ## Motivation
 
-Authenticated commit graphs avoid signing every edit forever by **compacting**
-signatures: once many commits are bundled into a fragment, a single signature
-transitively authenticates every commit by that author inside it. This breaks
-down when you **fork a history at an earlier point and discard everything after
-the fork**. A fragment that straddles the fork point loses the commits leading
-up to its covering signature, and the usual workarounds either leak the
-discarded history or grow linearly with it.
+Authenticated commit graphs avoid keeping one signature per edit by
+compacting signatures: once many commits are bundled into a fragment, a single
+signature transitively authenticates every commit by that author inside it.
+This breaks down when a history is forked at an earlier point and everything
+after the fork is discarded. A fragment that straddles the fork point loses
+the commits leading up to its covering signature, and the usual workarounds
+either leak the discarded history or grow linearly with it.
 
-**Twin Peaks** places a thin layer between an author's signatures and their
-digests. Each **writer** (one process holding the author's key) keeps an
-ephemeral **sequence**: an append-only list of 32-octet digests, treated as the
-leaves of two parallel binary trees—a **complete binary Merkle digest tree**
-over `[0, 2^H)` (padded on the right with domain-separated padding hashes
-blinded by a per-signature pad) and a matching **GGM blinding-salt tree**.
-When a writer appends a digest (plus any adopted same-author digests), it signs
-**one single tree root** covering all `n` leaves written so far. The result:
+Twin Peaks places a thin layer between an author's signatures and their
+digests. Each writer (one process holding the author's key) keeps an
+ephemeral sequence: an append-only list of 32-octet digests. The digests are
+the leaves of a binary Merkle tree of height `H` over `[0, 2^H)`, padded on the
+right with padding hashes blinded by a per-signature pad, and each leaf is
+blinded by a salt drawn from a GGM seed tree. When a writer appends a digest
+(plus any adopted same-author digests), it signs the root of that one tree,
+which covers all `n` leaves written so far. The terms used here are defined in
+the glossary of section 1. The result:
 
-- **Single-signature incremental signing.** Exactly **one** Ed25519 signature
-  per step—even when adopting arbitrarily many digests in the same step. A
-  loose proof at leaf `k` carries `popcount(k)` left-sibling hashes (zero right
-  hashes), one 16-octet GGM step seed (plus a 16-octet padding pad when `k + 1`
-  is not a power of two), and verifies statelessly in `O(log k)` hashes and
-  `O(1)` memory.
-- **Exact single-proof compaction for arbitrary `n`.** Every new signature
-  retires the previous signature, so any sequence prefix `[0, n)`—not only
-  powers of two—compacts into **one** zero-hash proof with one Ed25519
-  signature and `popcount(n)` 16-octet prefix seeds covering `[0, n)` (and zero
-  future leaves `>= n`), plus a 16-octet padding pad when `n` is not a power
-  of two.
-- **Exact keyless reunification.** Non-redacting boundary slices carry
-  `SeedMode::Prefix` (`cover(0, n)` seeds), letting third parties reunite any
-  split fragments `[0, b)` and `[b, n)` back into a single zero-hash proof
-  without the author's private key.
-- **Keyless slicing and redaction.** Any party can cut a signed proof down to
-  any non-empty subset of its leaves in time proportional to the revealed
-  entries and proof size (never `O(2^H)`). Excised digests are hidden by
-  128-bit salts whose ancestor seeds are erased, and unwritten padding is
-  coalesced into the trailing hidden run (`unwritten = 0`) while the padding
-  pad is dropped, hiding both the excised digests and the exact pre-fork leaf
-  count `n` within `(2^(H-1), 2^H]`.
-- **Concurrency without coordination or persisted writer state.** Several
+- Incremental signing with one signature per step. A step costs exactly one
+  Ed25519 signature, however many digests it adopts. A loose proof at leaf `k`
+  carries `popcount(k)` left-sibling hashes and no right-sibling hashes, one
+  16-octet step seed, and a 16-octet pad when `k + 1` is not a power of two.
+  It verifies statelessly in `O(log k)` hashes and constant memory.
+- Single-proof compaction for any `n`. Each signature covers every earlier
+  leaf of its sequence, so the latest one makes all earlier ones redundant.
+  Any prefix `[0, n)`, not only powers of two, compacts into one full-tree
+  proof with no hashes, one Ed25519 signature and `popcount(n)` 16-octet prefix
+  seeds covering `[0, n)` and no leaf `>= n`, plus a 16-octet pad when `n` is
+  not a power of two.
+- Keyless reunification. Boundary slices keep the prefix seeds and the pad, so
+  any party can reunite the fragments of a split sequence into one full-tree
+  proof without the author's private key (section 8.2).
+- Keyless slicing and redaction. Any party can cut a signed proof down to any
+  non-empty subset of its revealed leaves in time proportional to the revealed
+  entries and the proof size, never `O(2^H)`. A redacted proof omits every
+  seed covering an excised leaf, so excised digests stay hidden behind 128-bit
+  salts. It also merges the padding into the trailing hidden run
+  (`unwritten = 0`) and drops the pad, so it hides the pre-fork leaf count `n`
+  within `(2^(H-1), 2^H]` (sections 8.1, 9.3 and 9.4). Both properties hold
+  only once every unredacted copy is destroyed (section 8.3).
+- Concurrency without coordination or persisted writer state. Several
   processes may sign with the same key at once (browser tabs, workers, or
   restarted servers). Each keeps its own in-memory sequence and shares no
-  mutable state. A writer may **adopt** same-author digests made by other
-  writers into its own sequence, and embeddings can bound loose-commit proof
-  size by rotating writer sequences at fragment boundaries.
+  mutable state. A writer may adopt same-author digests made by other writers
+  into its own sequence, and embeddings can bound the size of loose proofs by
+  rotating writer sequences at fragment boundaries (section 6.3).
 
 ## Informal overview
 
-After `n` leaves (`1 <= n <= 2^63`), let `H = ceil_log2(n)` and
+After `n` leaves (`1 <= n <= 2^63`), let `H = tree_height(n)` and
 `unwritten = 2^H - n`. The Merkle tree has `2^H` leaves:
-- Written leaves `i in [0, n)` have `H(0, i) = BLAKE3_KEYED(K_LEAF, d_i || salt[i])`.
+- Written leaves `i in [0, n)` have
+  `H(0, i) = BLAKE3_KEYED(K_LEAF, d_i || salt[i] || seq_id)`.
 - Unwritten leaves `[n, 2^H)` are tiled by the blocks `(h, p)` of
   `cover(n, unwritten)`, each with the blinded padding hash
   `U(pad_n, h, p) = BLAKE3_KEYED(K_UNWRITTEN, pad_n || BE1(h) || BE8(p))`, where
@@ -65,12 +68,15 @@ After `n` leaves (`1 <= n <= 2^63`), let `H = ceil_log2(n)` and
 ```text
                        R_6  σ6  (H=3, n=6, unwritten=2)
                       /                                \
-            [0..3]                                    [4..7]
+            [0, 4)                                    [4, 8)
            /      \                                  /      \
-       [0..1]    [2..3]                          [4..5]    U(pad_6, 1, 6)
+       [0, 2)    [2, 4)                          [4, 6)    U(pad_6, 1, 6)
         /  \      /  \                            /  \
       L0    L1  L2    L3                        L4    L5
 ```
+
+The loose proof a writer emits for each of its first eight leaves (no
+adoption), with the hashes it carries, its step seed and its pad:
 
 | Leaf `k` | `n = k+1` | `H` | `unwritten` | Loose left hashes (`cover(0, k)`) | Step seed (`step_block(n)`) | Pad |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -83,12 +89,14 @@ After `n` leaves (`1 <= n <= 2^63`), let `H = ceil_log2(n)` and
 | 6 | 7 | 3 | 1 | `H(2, 0), H(1, 4)` (2) | `seed(0, 6)` | `pad_7` |
 | 7 | 8 | 3 | 0 | `H(2, 0), H(1, 4), H(0, 6)` (3) | `seed(3, 0)` | — |
 
-Every proof has the same shape: **one signed Merkle tree of height `H`, with
-`unwritten` trailing unwritten leaves (`n = 2^H - unwritten`), where `[0, n)`
-is partitioned left to right into alternating hidden and revealed runs.** One
-stateless single-pass verification loop handles loose proofs, full proofs,
-boundary slices, and redacted fork proofs in under 8 KiB of working memory and
-zero heap allocation.
+Every proof has the same shape: one signed Merkle tree of height `H` with
+`unwritten` trailing unwritten leaves, whose span `[0, s)`
+(`s = 2^H - unwritten`) is partitioned left to right into alternating hidden
+and revealed runs. A proof that has not been redacted has `s = n`; a redacted
+proof has `unwritten = 0` and so `s = 2^H`. One stateless single-pass
+verification procedure (section 5) handles loose proofs, full-tree proofs,
+boundary slices, redacted proofs and fallback forms, in bounded working memory
+and without heap allocation.
 
 ---
 
@@ -123,6 +131,59 @@ embedding defines a strict, acyclic **causal ancestor** relation on digests.
 - `step_block(n) = (ctz(n), n − 2^ctz(n))` (for `1 <= n <= 2^63`) is the last
   block of `cover(0, n)`—the newly completed dyadic block ending at leaf `n − 1`.
 
+### Glossary
+
+Each term is defined once, in the section given in parentheses; this list
+only summarises.
+
+- **block**: an aligned dyadic leaf interval `(h, p)`, the leaves
+  `[p, p + 2^h)` (conventions above).
+- **cover**: `cover(x, rem)`, the minimal list of blocks tiling
+  `[x, x + rem)`, left to right (section 3.2).
+- **peaks(n)**: `cover(0, n)`, the `popcount(n)` blocks tiling `[0, n)`,
+  tallest first (conventions above).
+- **writer**: one process that signs with the author's key and holds one
+  sequence at a time (section 3.1).
+- **sequence**: a writer's append-only list of leaf digests, with its secret
+  root seed `K_root` and public sequence ID `seq_id`; `n` is its leaf count
+  (section 3.1).
+- **seed**: the 16-octet value `seed(h, p)` of node `(h, p)` of a sequence's
+  GGM tree; it yields the seed of every block inside `(h, p)` (section 3.2).
+- **salt**: `salt[i] = seed(0, i)`, the seed that blinds the digest of leaf
+  `i` in its leaf hash (sections 3.2 and 3.3).
+- **pad**: `pad_n`, the 16-octet per-signature value, derived from `K_root`
+  and `n` and not part of the GGM tree, that blinds the padding hashes of the
+  tree signed at `n` (section 3.3).
+- **span**: of a proof, `s = 2^height − unwritten`, the leaves `[0, s)` that
+  its runs partition. It equals the writer's leaf count `n` except on a
+  proof redacted by section 8.1, where it is `2^height` (section 4.1).
+- **run**: a maximal stretch of a proof's span whose leaves are all
+  **hidden** (carried as the hashes of its cover) or all **revealed** (carried
+  as entries) (section 4.1).
+- **frontier**: the blocks of `peaks(n)` together with their subtree roots
+  (and, in a tracker, their seeds), from which a writer or tracker extends a
+  sequence (sections 6.1 and 7).
+- **prefix seeds**: the `popcount(n)` seeds of the blocks of `peaks(n)`,
+  carried by `SeedMode::Prefix` proofs (section 4.1).
+- **covering seeds**: the `(block, seed)` pairs from which a verifier derives
+  revealed salts: the prefix seeds of a `Prefix` proof, or the step seed of a
+  `LooseStep` proof (section 5, step 4).
+- **loose proof**: the proof a writer emits for its own digest at leaf `k`,
+  carrying the step seed `seed(step_block(k + 1))` and the `popcount(k)` hashes
+  of `cover(0, k)` (section 4.2).
+- **full-tree proof**: a proof with one revealed run over `[0, n)`, the prefix
+  seeds and no hashes (section 4.2).
+- **boundary slice**: a sliced proof that keeps the prefix seeds, `unwritten`
+  and the pad, so that it can later be reunited (sections 4.2 and 8.1).
+- **redacted proof**: a proof in `SeedMode::Revealed`, which carries seeds
+  only for blocks of revealed leaves (section 4.2). Redaction by section 8.1
+  also sets `unwritten = 0` and drops the pad; a fallback form keeps them.
+- **fallback form**: a loose proof converted to `SeedMode::Revealed` with its
+  step seed replaced by its leaf's salt, kept when a tracker cannot admit the
+  step (section 7.2).
+- **tracker**: a receiver's state for one `(author, seq_id)`: the verified
+  leaf count, the frontier and the latest signed root (section 7).
+
 ---
 
 ## 2. Cryptographic primitives and domain separation
@@ -143,18 +204,20 @@ binds an application-specific domain `app_domain`:
 
 | Key | Derivation | Message layout | Bytes |
 | --- | --- | --- | ---: |
-| `K_LEAF` | `derive_key("twinpeaks-v1 leaf", "")` | `digest(32) \|\| salt(16)` | 48 |
+| `K_LEAF` | `derive_key("twinpeaks-v1 leaf", "")` | `digest(32) \|\| salt(16) \|\| seq_id(16)` | 64 |
 | `K_NODE` | `derive_key("twinpeaks-v1 node", "")` | `left(32) \|\| right(32)` | 64 |
 | `K_UNWRITTEN` | `derive_key("twinpeaks-v1 unwritten", "")` | `pad(16) \|\| BE1(h) \|\| BE8(p)` | 25 |
 | `K_PAD` | `derive_key("twinpeaks-v1 pad", "")` | `k_root(16) \|\| BE8(n)` | 24 |
 | `K_SIGN(D)` | `derive_key("twinpeaks-v1 root", app_domain)` | `root(32) \|\| seq_id(16) \|\| BE1(H)` | 49 |
 | `K_SEQ` | `derive_key("twinpeaks-v1 seq", "")` | `k_root(16)` | 16 |
-| `K_GGM_L` | `derive_key("twinpeaks-v1 ggm-left", "")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 |
-| `K_GGM_R` | `derive_key("twinpeaks-v1 ggm-right", "")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 |
+| `K_GGM_L` | `derive_key("twinpeaks-v1 ggm-left", "")` | `seed(16) \|\| seq_id(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 41 |
+| `K_GGM_R` | `derive_key("twinpeaks-v1 ggm-right", "")` | `seed(16) \|\| seq_id(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 41 |
 
 Every message is at most 64 octets, so every hash is a single BLAKE3
 compression. Salts, seeds, pads, and sequence IDs are the first 16 octets of
-the 32-octet output (written `[0..16]`).
+the 32-octet output (written `[0..16]`). The `seq_id` in the leaf and GGM
+messages is the sequence ID of section 3.1, binding every seed, salt and leaf
+hash to the sequence it belongs to.
 
 The default domain uses `app_domain = ""`. Applications that share Ed25519 keys
 across protocols SHOULD select a distinct non-empty `app_domain` (for example,
@@ -196,10 +259,10 @@ A verifier cannot check these rules; they are obligations on the writer, and
 the guarantees of section 9 assume that honest writers keep them. What each
 one is for:
 
-- **S1** is what lets a verifier read "revealed in a proof under key `A`" as
+- S1 is what lets a verifier read "revealed in a proof under key `A`" as
   "a commit by `A`". Own and adopted leaves look the same in a proof, so an
   adopted digest by anyone else would be attributed to `A`.
-- **S2** makes forks cut sequences cleanly. Let `D` be an ancestor-closed set
+- S2 makes forks cut sequences cleanly. Let `D` be an ancestor-closed set
   of commits and let leaf `j` be an own leaf whose commit is in `D`. Every
   earlier leaf is an ancestor of that commit, so every leaf `i <= j` is in `D`
   as well. Two consequences follow:
@@ -214,7 +277,7 @@ one is for:
 
   If a writer breaks S2, slicing and verification still work, but a loose
   proof kept in a fork may disclose salts of discarded leaves.
-- **S3** keeps commits and leaf positions in one-to-one correspondence within
+- S3 keeps commits and leaf positions in one-to-one correspondence within
   a sequence, so that selecting leaves by commit, as forking does, is
   unambiguous. (For own leaves it already follows from S2, since no commit is
   its own strict ancestor.)
@@ -222,39 +285,40 @@ one is for:
 ### 3.2 GGM salt tree and streaming block derivation
 
 Each sequence has a binary seed tree rooted at height 64, position 0 with seed
-`K_root`. For any node `(h, p)` with `h > 0`, let `c = h − 1` and
+`K_root`. Every derivation in the tree includes the sequence's `seq_id`
+(section 3.1). For any node `(h, p)` with `h > 0`, let `c = h − 1` and
 `mid = p + 2^c`. Its children are:
 
 ```text
-seed(c, p)   = BLAKE3_KEYED(K_GGM_L, seed(h, p) || BE1(c) || BE8(p))[0..16]
-seed(c, mid) = BLAKE3_KEYED(K_GGM_R, seed(h, p) || BE1(c) || BE8(mid))[0..16]
+seed(c, p)   = BLAKE3_KEYED(K_GGM_L, seed(h, p) || seq_id || BE1(c) || BE8(p))[0..16]
+seed(c, mid) = BLAKE3_KEYED(K_GGM_R, seed(h, p) || seq_id || BE1(c) || BE8(mid))[0..16]
 ```
 
 The salt of leaf `i` is `salt[i] = seed(0, i)`.
 
 For a block `(h_sub, p_sub)` contained in a block `(h_anc, p_anc)` whose seed
-`s_anc` is known (`0 <= h_sub <= h_anc <= 64`), `derive_subseed` walks down
-the tree in `h_anc − h_sub` hashes:
+`s_anc` is known (`0 <= h_sub <= h_anc <= 64`) in the sequence `seq_id`,
+`derive_subseed` walks down the tree in `h_anc − h_sub` hashes:
 
 ```text
-derive_subseed((h_anc, p_anc), s_anc, (h_sub, p_sub)):
+derive_subseed(seq_id, (h_anc, p_anc), s_anc, (h_sub, p_sub)):
     (h, p, s) = (h_anc, p_anc, s_anc)
     while h > h_sub:
         c   = h − 1
         mid = p + 2^c
         if p_sub < mid:
-            s = BLAKE3_KEYED(K_GGM_L, s || BE1(c) || BE8(p))[0..16]
+            s = BLAKE3_KEYED(K_GGM_L, s || seq_id || BE1(c) || BE8(p))[0..16]
         else:
-            s = BLAKE3_KEYED(K_GGM_R, s || BE1(c) || BE8(mid))[0..16]
+            s = BLAKE3_KEYED(K_GGM_R, s || seq_id || BE1(c) || BE8(mid))[0..16]
             p = mid
         h = c
     return s
 ```
 
-so `seed(h_sub, p_sub) = derive_subseed((h_anc, p_anc), seed(h_anc, p_anc), (h_sub, p_sub))`.
+so `seed(h_sub, p_sub) = derive_subseed(seq_id, (h_anc, p_anc), seed(h_anc, p_anc), (h_sub, p_sub))`.
 The **leaf salts** of a block `(h, p)` with seed `s_b` are
-`derive_subseed((h, p), s_b, (0, i))` for `i = p, …, p + 2^h − 1`, in that
-order.
+`derive_subseed(seq_id, (h, p), s_b, (0, i))` for `i = p, …, p + 2^h − 1`, in
+that order.
 
 The **minimal aligned cover** `cover(x, rem)` of a half-open interval
 `[x, x + rem)` (`x + rem < 2^64`) is the unique sequence of aligned blocks
@@ -278,7 +342,7 @@ cover(x, rem):
 
 For a signature over `n` written leaves (`H = tree_height(n)`,
 `unwritten = 2^H − n`), if `unwritten > 0` the writer derives a 16-octet
-**padding pad** directly from its root seed:
+**pad** directly from its root seed:
 
 ```text
 pad_n = BLAKE3_KEYED(K_PAD, K_root || BE8(n))[0..16]
@@ -289,7 +353,7 @@ padding with a different pad. It is not a node of the GGM tree, so no disclosed
 GGM seed (section 4.1) reveals it.
 
 ```text
-H(0, i)  = BLAKE3_KEYED(K_LEAF, d_i || salt[i])                    for 0 <= i < n
+H(0, i)  = BLAKE3_KEYED(K_LEAF, d_i || salt[i] || seq_id)          for 0 <= i < n
 H(h, p)  = U(pad_n, h, p)                                          for (h, p) in cover(n, unwritten)
 H(h, p)  = BLAKE3_KEYED(K_NODE, H(h − 1, p) || H(h − 1, p + 2^(h−1)))  for other nodes (h > 0)
                                                                    not inside a padding block
@@ -298,14 +362,14 @@ U(pad, h, p) = BLAKE3_KEYED(K_UNWRITTEN, pad || BE1(h) || BE8(p))
 
 Padding is defined only on the blocks of `cover(n, unwritten)`: these tile
 `[n, 2^H)`, and no hash is assigned to unwritten leaves or sub-blocks below
-them. `U` is **not** recursively consistent (`U(pad, h, p)` is not the node hash
-of two padding children), and need not be, since every party folds padding at
+them. `U` is not recursively consistent (`U(pad, h, p)` is not the node hash of
+two padding children), and need not be, since every party folds padding at
 exactly the blocks of `cover(n, unwritten)`.
 
 ### 3.4 Tree root and signature
 
 After `n` leaves (`1 <= n <= 2^63`), let `H = tree_height(n)` and
-`R_n = H(H, 0)`. The writer signs **one** message:
+`R_n = H(H, 0)`. The writer signs one message:
 
 ```text
 M(D, seq_id, H) = BLAKE3_KEYED(K_SIGN(D), R_n || seq_id || BE1(H))
@@ -313,8 +377,8 @@ M(D, seq_id, H) = BLAKE3_KEYED(K_SIGN(D), R_n || seq_id || BE1(H))
 ```
 
 Binding `D`, `seq_id`, and `H` prevents cross-protocol replay, height
-confusion, subtree substitution, and cross-sequence replay, while **deliberately
-not binding `n`**: when a proof is redacted for a fork, excised commits
+confusion, subtree substitution, and cross-sequence replay. The message
+deliberately does not bind `n`: when a proof is redacted for a fork, excised commits
 `[r + 1, n)` and unwritten padding `[n, 2^H)` coalesce into a single hidden run
 `[r + 1, 2^H)` (`unwritten = 0`) and the pad is dropped, hiding the exact
 pre-fork leaf count `n` (section 9). Only the padding contribution to `R_n`
@@ -344,6 +408,12 @@ height `H` when, starting from the empty stack and calling `push` for each
 block in order, the stack ends holding exactly the one entry `(H, R)`. When
 the blocks tile `[0, 2^H)` and carry the hashes of section 3.3, `R = H(H, 0)`.
 
+Note (non-normative): an implementation need not stop at a failed `require`.
+It may instead carry on, leaving two height-63 entries unmerged or appending
+to a stack of 64 entries: once a `require` has failed, the stack never again
+reduces to a single entry, so the sequence does not fold to any root. The
+formal specifications in this repository are written that way.
+
 ---
 
 ## 4. Proof structure
@@ -355,8 +425,9 @@ tree of height `H`. Its **span** is `s = 2^H − unwritten >= 1`, and `[0, s)` i
 partitioned left to right into alternating hidden and revealed runs.
 
 The span is a property of the proof; `n` remains the writer's leaf count. On
-every proof that has not been redacted, `unwritten = 2^H − n` and so `s = n`.
-A redacted proof (section 8.1) has `unwritten = 0` and so `s = 2^H >= n`: its
+every proof that has not been through redaction (section 8.1), including a
+fallback form, `unwritten = 2^H − n` and so `s = n`. A proof redacted by
+section 8.1 has `unwritten = 0` and so `s = 2^H >= n`: its
 trailing hidden run covers the excised leaves and the padding together, and
 the proof does not reveal `n`.
 
@@ -383,20 +454,21 @@ PeakProof<DigestRef> {
 }
 ```
 
-Crucially, **no valid `SeedMode` ever exposes a GGM seed covering any unwritten
-leaf `>= n`**: `Prefix` exposes only `cover(0, n)` (`[0, n)`), `LooseStep`
-exposes only `step_block(n) ⊆ [0, n)`, and `Revealed` exposes only revealed
-runs.
+No valid `SeedMode` exposes a GGM seed covering any unwritten leaf `>= n`:
+`Prefix` exposes only the prefix seeds (`cover(0, n)`, covering `[0, n)`),
+`LooseStep` exposes only the step seed (`step_block(n) ⊆ [0, n)`), and
+`Revealed` exposes only seeds of blocks inside revealed runs.
 
 `pad` carries `pad_n` exactly when the proof still has unwritten padding
 (`unwritten > 0`); a verifier needs it to recompute the padding hashes of
 section 3.3. It discloses nothing about any leaf: it is independent of the GGM
-tree and only blinds padding. Proofs with `unwritten = 0`—trees with `n` a
-power of two and all redacted fork proofs—carry `pad = None`.
+tree and only blinds padding. Proofs with `unwritten = 0` (trees with `n` a
+power of two, and all redacted proofs produced for a fork) carry
+`pad = None`.
 
 ### 4.2 Canonical forms
 
-- **Loose form** (what a writer emits for its own digest at leaf `k`, `n = k + 1`):
+- **Loose proof** (what a writer emits for its own digest at leaf `k`, `n = k + 1`):
   `height = tree_height(n)`, `unwritten = 2^height − n`; one hidden run `[0, k)`
   (absent when `k = 0`) followed by one revealed run `[k, k + 1)`;
   `seed_mode = LooseStep`, `seeds = [seed(step_block(n))]` (16 octets),
@@ -404,40 +476,37 @@ power of two and all redacted fork proofs—carry `pad = None`.
   `hashes = [H(b) for b in cover(0, k)]` (`popcount(k)` hashes). An embedding
   MAY omit `height`, `unwritten`, `run_lengths`, and `seed_mode` on this form,
   since `k` determines them.
-- **Full tree:** one revealed run covering `[0, n)`; `seed_mode = Prefix`,
+- **Full-tree proof:** one revealed run covering `[0, n)`; `seed_mode = Prefix`,
   `seeds = [seed(b) for b in cover(0, n)]` (`popcount(n) * 16` octets),
   `pad = pad_n` when `unwritten > 0`, `hashes = []`, one 64-octet Ed25519
-  signature—for **any** `n`, not just powers of two.
+  signature. This form exists for every `n`, not only powers of two.
 - **Boundary slice (non-redacting):** a sliced proof (`hashes` non-empty) in an
-  un-redacted history whose hidden leaves belong to other items of the same
+  unredacted history whose hidden leaves belong to other items of the same
   snapshot. Keeping `seed_mode = Prefix` (`seeds = cover(0, n)`), `unwritten`,
   and `pad` lets a third-party compactor later reunite split fragments into a
-  single zero-hash full-tree proof (section 8.2).
-- **Redacted slice:** any proof produced when excising digests for
+  single full-tree proof (section 8.2).
+- **Redacted proof:** any proof produced when excising digests for
   confidentiality (section 8.3), derived from an already-redacted proof, or
-  retained as a standalone fallback under section 7.2. Redacted slices MUST use
-  `seed_mode = Revealed`; fork-redacted slices also set `unwritten = 0` and
+  retained as a standalone fallback under section 7.2. Redacted proofs MUST use
+  `seed_mode = Revealed`; redacted proofs produced for a fork also set `unwritten = 0` and
   `pad = None`, coalescing excised suffixes with unwritten padding into one
   hidden suffix.
 
-### 4.3 `AdoptionRecord`
+### 4.3 Adoption data
 
-A writer that adopts `m >= 1` leaves when making a step attaches:
+A writer that adopts `m >= 1` digests in a step publishes, alongside the loose
+proof for its own digest, the **adoption data**:
 
 ```text
-AdoptionRecord {
-    adopted:     Vec<AdoptedRun>,  // the m adopted digests, in leaf order
-    extra_seeds: Vec<[u8; 16]>,    // seed per newly completed frontier block other than step_block(n)
-}
-
-AdoptedRun =
-    | Digests(Vec<[u8; 32]>)
-    | SeqRun { seq_id: [u8; 16], start: u64, count: u64 }
+adopted:     Vec<[u8; 32]>,   // the m adopted digests, in leaf order
+extra_seeds: Vec<[u8; 16]>,   // seed of each newly completed frontier block other than step_block(n)
 ```
 
-Because the plain Merkle tree requires only one signature per step,
-`AdoptionRecord` carries **zero extra signatures**—only `<= floor_log2(m) + 1`
-16-octet GGM seeds.
+A step is signed once however many digests it adopts, so adoption costs no
+extra signatures: only `<= floor_log2(m) + 1` 16-octet seeds. How an embedding
+carries `adopted` on the wire is its own concern; it may, for example, refer
+to digests the receiver already has instead of repeating them, provided the
+receiver recovers the same `m` digests in the same order.
 
 ---
 
@@ -445,11 +514,14 @@ Because the plain Merkle tree requires only one signature per step,
 
 Given a `Domain` `D`, a `PeakProof`, and a resolver for its `entries`, a
 verifier MUST enforce every rule below; any violation invalidates the proof.
+A verifier MUST reject the proof if any revealed entry cannot be resolved to a
+digest.
 
 1. Require `author` to decode as a valid Ed25519 public key (section 2.1).
 2. Require `height < 64` and `unwritten < 2^height`. Let
    `s = 2^height − unwritten` (`1 <= s <= 2^63`) be the span (section 4.1).
-   Require `pad` to be present if and only if `unwritten > 0`.
+   Require `height == tree_height(s)`, in every seed mode. Require `pad` to be
+   present if and only if `unwritten > 0`.
 3. Require `run_lengths` to be non-empty, every length `>= 1`, and the lengths
    to sum (without overflow) to `s`. Runs alternate in kind, starting hidden
    iff `first_hidden`. Require at least one revealed run and `entries.len()`
@@ -458,8 +530,7 @@ verifier MUST enforce every rule below; any violation invalidates the proof.
    `(block, seed)` pairs from which revealed salts are derived:
    - `Prefix`: require `seeds.len() == popcount(s)`. The covering seeds are the
      blocks of `cover(0, s)` paired in order with `seeds`.
-   - `LooseStep`: require `height == tree_height(s)`, `seeds.len() == 1` and
-     `entries.len() == 1`. If `s == 1`, require `first_hidden == false`,
+   - `LooseStep`: require `seeds.len() == 1` and `entries.len() == 1`. If `s == 1`, require `first_hidden == false`,
      `run_lengths == [1]` and `hashes` empty; otherwise require
      `first_hidden == true` and `run_lengths == [s − 1, 1]`. The covering seeds
      are the single pair `(step_block(s), seeds[0])`.
@@ -467,16 +538,16 @@ verifier MUST enforce every rule below; any violation invalidates the proof.
      one per block of each revealed run.
 5. Start with an empty stack (section 3.5) and `pos = 0`. For each run of
    length `c`, in order:
-   - **Hidden run:** for each block `(h, _)` of `cover(pos, c)` in order,
+   - Hidden run: for each block `(h, _)` of `cover(pos, c)` in order,
      consume the next element `x` of `hashes` and call `push(stack, h, x)`.
-   - **Revealed run:** for each block `b` of `cover(pos, c)` in order:
+   - Revealed run: for each block `b` of `cover(pos, c)` in order:
      - Obtain its seed `s_b`. With covering seeds, require some pair `(B, s_B)`
        among them with `b` contained in `B`, and let
-       `s_b = derive_subseed(B, s_B, b)`. Without, consume the next element of
-       `seeds`.
-     - For each leaf salt of `(b, s_b)` in order (section 3.2), consume the
-       next entry `r` of `entries` and call
-       `push(stack, 0, BLAKE3_KEYED(K_LEAF, resolve(r) || salt))`.
+       `s_b = derive_subseed(seq_id, B, s_B, b)`. Without, consume the next
+       element of `seeds`.
+     - For each leaf salt of `(b, s_b)` in order (section 3.2, under the
+       proof's `seq_id`), consume the next entry `r` of `entries` and call
+       `push(stack, 0, BLAKE3_KEYED(K_LEAF, resolve(r) || salt || seq_id))`.
    - Set `pos = pos + c`.
 6. Require every element of `hashes`, `seeds` (when `seed_mode == Revealed`),
    and `entries` to have been consumed exactly once.
@@ -505,10 +576,15 @@ calls under the same covering seed.
 
 ### 6.1 Writer state
 
-A `Writer` holds, **in memory only**:
+A writer holds, in memory only:
 - `domain`, `author`, `K_root` (zeroized on drop), and `seq_id`,
 - `n`, the number of leaves appended so far (`0 <= n <= 2^63`), and
 - the frontier roots of `cover(0, n)` (`<= 64` entries).
+
+The reference implementation's writer (`Writer`, and `FrontierWriter`, the
+same without the digest of every leaf) also keeps the signature of its latest
+step, so that it can emit the full-tree form of section 4.2 for its own
+sequence.
 
 ### 6.2 A step: adopt, append, sign
 
@@ -524,14 +600,14 @@ requiring `n + m + 1 <= 2^63`; otherwise start a new sequence per section 6.3):
    followed by `U(pad_{k+1}, h, p)` over the blocks `(h, p)` of
    `cover(k + 1, unwritten)` to compute the single root `R_{k+1}` and signing
    message `M(D, seq_id, H)`.
-6. Sign `M(D, seq_id, H)` **once** with Ed25519.
+6. Sign `M(D, seq_id, H)` once with Ed25519.
 7. Derive GGM seeds for the newly completed frontier blocks `(h, p)` of
    `cover(0, k + 1)` with `p + 2^h > n`. The last is `step_block(k + 1)`
    (`own_seed`); any earlier ones (`m >= 1`) form `extra_seeds`.
 8. Emit a canonical loose `PeakProof` (`SeedMode::LooseStep`,
    `seeds = [own_seed]`, `pad = pad_{k+1}` if `unwritten > 0`,
-   `hashes = own_left_hashes`, `entries = [d]`, `signature`) plus an optional
-   `AdoptionRecord` if `m >= 1`.
+   `hashes = own_left_hashes`, `entries = [d]`, `signature`) plus, if
+   `m >= 1`, the adoption data of section 4.3.
 9. Set `n = k + 1`.
 
 ### 6.3 Sequence rotation and bounding incremental proof size
@@ -544,8 +620,8 @@ Because loose proofs carry `popcount(k)` hashes (mean `½ log₂ k`), embeddings
 with long-lived writer sessions SHOULD additionally rotate sequences at
 fragment boundaries once `n` reaches a soft threshold `K_soft` (e.g., rotating
 after a fragment-head commit when `n >= 1024`, with a hard cap `K_hard = 4096`).
-Fragment-aligned rotation bounds mean loose commit hash overhead to `O(1)`
-(~4–5 hashes) forever without splitting fragments across sequences.
+Fragment-aligned rotation bounds the mean hash overhead of a loose proof to
+`O(1)` (about 5 hashes) without splitting fragments across sequences.
 
 ### 6.4 Writer state is never persisted or shared
 
@@ -561,36 +637,39 @@ long-term `SigningKey` alone. A restarted process starts a fresh sequence at
 For an active sequence a receiver MAY keep a **tracker** per
 `(author, seq_id)`, holding:
 - the contiguous verified leaf count `n`,
-- the **frontier**: one `(block, root, seed)` entry per block of `cover(0, n)`
+- the frontier: one `(block, root, seed)` entry per block of `cover(0, n)`
   (at most 64, with no per-block signatures), and
 - the single latest signed root `(height, unwritten, pad, root, signature)`.
 
 ### 7.1 Admitting a loose step
 
 Given an admitted digest `c` carrying a statelessly verified loose proof at
-leaf `k = n_new − 1` and optional `AdoptionRecord` (`m` adopted digests,
-`extra_seeds`):
+leaf `k = n_new − 1` and any adoption data (`m >= 0` adopted digests and
+`extra_seeds`, section 4.3):
 
-1. **Contiguity.** If `k < m` or `n != k − m`, fall back via section 7.2
+1. Contiguity. If `k < m` or `n != k − m`, fall back via section 7.2
    without blocking `c`.
-2. **Causality and uniqueness.** Verify S1–S3 and resolve `SeqRun`s.
-3. **Frontier update and seed consistency.** Take the blocks of
+2. Authorship and causality. Require every adopted digest to be already
+   authenticated as a commit by the same author under the same domain (S1),
+   and check whatever the embedding can of S2 and S3. If this fails, fall
+   back via section 7.2.
+3. Frontier update and seed consistency. Take the blocks of
    `cover(0, n_new)` that end after leaf `n − 1`, paired in order with the
    seeds `extra_seeds ++ [own_proof.seeds[0]]` (require the counts to match).
    For each such block `B` with seed `s_B`:
    - For every frontier entry `(b, root_b, seed_b)` with `b` inside `B`,
-     require `seed_b == derive_subseed(B, s_B, b)` and call
+     require `seed_b == derive_subseed(seq_id, B, s_B, b)` and call
      `push(stack_B, b.height, root_b)`, in order.
    - For each leaf `i` from `max(B.start, n)` to the end of `B`, call
      `push(stack_B, 0, H(0, i))`, using the adopted or own digest for leaf `i`
-     and the salt `derive_subseed(B, s_B, (0, i))`.
+     and the salt `derive_subseed(seq_id, B, s_B, (0, i))`.
    - Require these to fold to some `root_B` at `B`'s height; the new frontier
      entry is `(B, root_B, s_B)`.
-4. **Root consistency.** Fold the roots of the resulting `cover(0, n_new)` frontier plus
+4. Root consistency. Fold the roots of the resulting `cover(0, n_new)` frontier plus
    `U(own_proof.pad, h, p)` over the blocks `(h, p)` of
    `cover(n_new, unwritten)` and require the result to equal `own_root`.
-   *(Zero extra Ed25519 verifications are required.)*
-5. **Commit.** Atomically update `n`, `frontier`, and the latest signed root
+   No further Ed25519 verification is required.
+5. Commit. Atomically update `n`, `frontier`, and the latest signed root
    (including `own_proof.pad`), which a snapshot exports for the full-tree form
    of section 4.2.
 
@@ -598,7 +677,7 @@ leaf `k = n_new − 1` and optional `AdoptionRecord` (`m` adopted digests,
 
 If any check in section 7.1 fails, admit `c` without mutating tracker state by
 converting `own_proof` to its **fallback form**: `seed_mode = Revealed` and
-`seeds = [derive_subseed(step_block(n_new), own_proof.seeds[0], (0, k))]`
+`seeds = [derive_subseed(own_proof.seq_id, step_block(n_new), own_proof.seeds[0], (0, k))]`
 (which is `salt[k]`), with every other field unchanged.
 
 ### 7.3 Advancing sequences from admitted fragment proofs
@@ -620,38 +699,56 @@ by the proof's `pad`) to equal the proof's verified root.
 Given a verified `PeakProof`, a non-empty subset `T` of its revealed leaves,
 and `redact: bool`:
 
-1. **Rebuild.** Require `pad` to be present iff `unwritten > 0`. With `s` the
+1. Rebuild. Require `pad` to be present iff `unwritten > 0`. With `s` the
    proof's span, fold the proof as in section 5 (the runs over `[0, s)`, then
    the padding blocks `U(pad, h, p)` of `cover(s, unwritten)`), recording the
    hash of every block `(h, p)` that is pushed or produced by a merge.
-2. **Run-interval partitioning (`O(|entries| + |hashes| + H)`).** Walk input
+2. Run-interval partitioning (`O(|entries| + |hashes| + H)`). Walk input
    runs in `[0, s)` left-to-right, partitioning revealed runs by `T` and
    coalescing adjacent segments. When `redact == true` and `unwritten > 0`,
    append a hidden segment of length `unwritten` (coalescing with any trailing
    hidden segment) and set `unwritten' = 0`.
-3. **Hashes.** Emit the hash recorded in step 1 for each block `b` of
+3. Hashes. Emit the hash recorded in step 1 for each block `b` of
    `cover(x, c)` in each output hidden run `[x, x + c)`; reject if any is
    missing.
-4. **Seeds:**
+4. Seeds:
    - `redact == false` (permitted on `SeedMode::Prefix`, or `LooseStep` when
      `s == 1`): set `seed_mode = Prefix`, `unwritten' = unwritten`,
      `pad' = pad`, and keep the input `seeds` (those of `cover(0, s)`).
    - `redact == true`: set `seed_mode = Revealed`, `unwritten' = 0`,
      `pad' = None`, emit `seed(b)` for each block `b` of `cover(x, c)` in
      each output revealed run (derived with `derive_subseed` from the input's
-     covering seeds, or from its per-block seeds when it is `Revealed`), and omit every wider seed and `pad` from the
-     output. The padding hashes survive only inside the hidden-suffix hashes
-     of step 3.
+     covering seeds, or from its per-block seeds when it is `Revealed`), and
+     omit every wider seed and `pad` from the output. The padding hashes
+     survive only inside the hidden-suffix hashes of step 3.
+
+*Implementation note (non-normative).* The reference implementation exposes
+the two values of `redact` as separate functions: `slice_proof`
+(`redact == false`) and `redact_proof` (`redact == true`). Both take `T` as a
+predicate called once per revealed leaf with its index and its entry. Step 1
+records blocks in fold order (by increasing end position), and steps 3 and 4
+ask for blocks left to right, so it finds each recorded hash with a forward
+cursor, and derives the seeds of step 4 with a forward cursor over the
+covering (or per-block) seeds that caches the GGM spine below the current one.
+Slicing then takes `O(|entries| + |hashes| + H)` hashing work and memory; the
+other work is linear in the same quantities, apart from a walk of at most `H`
+cached spine levels (without hashing) per seed emitted in step 4.
 
 ### 8.2 Compaction (assembling and reuniting trees)
 
-- **Reunite:** Given any verified `SeedMode::Prefix` proof for `(H, unwritten)`
-  (`n = 2^H − unwritten`) and all `n` leaf digests `[0, n)`, emit **one**
-  zero-hash full-tree proof (`hashes = []`, `seeds = cover(0, n)`, the same
+- Reunite: Given any verified `SeedMode::Prefix` proof for `(H, unwritten)`
+  (`n = 2^H − unwritten`, its span) and all `n` leaf digests `[0, n)`, emit one
+  full-tree proof (`hashes = []`, `seeds = cover(0, n)`, the same
   `pad`, 1 signature) and retire all earlier signatures from the same sequence.
-- **Boundary slice:** For a fragment covering a subset `F ⊂ [0, n)`, slice the
+- Boundary slice: For a fragment covering a subset `F ⊂ [0, n)`, slice the
   `SeedMode::Prefix` proof to `F` with `redact = false`, preserving
   `cover(0, n)` so later super-fragment compaction can reunite it cleanly.
+
+A full-tree proof built from a tracker's snapshot (section 7.1, step 5) or by
+reuniting is a new proof assembled from digests the compacting party supplies;
+nothing in its construction checks that they are the signed leaves in order.
+A party that replaces loose proofs or slices with a compacted proof SHOULD
+verify the compacted proof (section 5) before discarding them.
 
 ### 8.3 Forking and redaction
 
@@ -716,17 +813,24 @@ create a proof for a digest the author did not sign.
 
 Authenticity says nothing about:
 
-- **Hidden leaves.** A proof commits to them but tells the verifier nothing
+- Hidden leaves. A proof commits to them but tells the verifier nothing
   about their content.
-- **Freshness.** Every signature a writer ever made stays valid. A proof
+- Freshness. Every signature a writer ever made stays valid. A proof
   against an old root is as acceptable as one against the latest.
-- **Equivocation.** A dishonest author can sign two trees with the same
+- Equivocation. A dishonest author can sign two trees with the same
   `seq_id` and different leaves at the same position. Stateless verification
   accepts both. A tracker (section 7) notices only that a step does not extend
   its frontier, and falls back; it does not raise an alarm.
-- **Uniqueness of `seq_id`.** It is 128 bits derived from `K_root`, so honest
+- Uniqueness of `seq_id`. It is 128 bits derived from `K_root`, so honest
   sequences collide with negligible probability, but a dishonest author can
   choose it.
+- Minimal height of proofs without padding. Section 5 requires
+  `height == tree_height(s)` of every proof, but a proof with
+  `unwritten = 0`, such as a redacted proof, has `s = 2^height`, so the check
+  always passes. A dishonest author who signs a tree larger than its leaf
+  count needs, and shows it only in such proofs, is indistinguishable from an
+  honest writer of a longer sequence whose later leaves are hidden. A proof
+  that keeps such a tree's padding (`unwritten > 0`) fails verification.
 
 ### 9.3 Redaction confidentiality
 
@@ -735,17 +839,18 @@ material covering the excised leaves (step 4 of section 8.3). That party
 cannot test a guess for an excised digest.
 
 Each excised leaf contributes to the proof only through
-`BLAKE3_KEYED(K_LEAF, d_i || salt[i])`, inside a hidden hash. The salt can be
+`BLAKE3_KEYED(K_LEAF, d_i || salt[i] || seq_id)`, inside a hidden hash. The salt can be
 derived only from a seed on the path from `K_root` to leaf `i`, and a redacted
 proof carries seeds only for blocks made up entirely of revealed leaves.
 Deriving a seed from its sibling or its children would contradict the second
 hashing assumption of section 9.1. Testing a guess therefore requires guessing a 128-bit salt.
 
-- **Strength.** At most 128 bits. Seed derivation binds the block position
-  `(h, p)` but not `seq_id`, so an attacker guessing a seed value can test it
-  against the same position in many sequences at once; the effective level is
-  lower by the logarithm of the number of sequences attacked together.
-- **When it matters.** The salt protects digests an attacker could otherwise
+- Strength. At most 128 bits. Every seed derivation and every leaf hash
+  includes the sequence's `seq_id` as well as the position, so a guessed seed
+  or salt can be checked against one sequence only: collecting proofs from
+  many sequences does not let an attacker test one guess against all of them
+  at once.
+- When it matters. The salt protects digests an attacker could otherwise
   guess, such as hashes of predictable content. It adds nothing for a digest
   the attacker already knows by other means.
 - **Root-seed reuse breaks it.** If a `K_root` is used for two histories that
@@ -777,6 +882,8 @@ be recognisable, giving `576 < n <= 640`. Because `pad_n` is derived from
 from any GGM seed, those hashes look like any other hidden hash.
 
 This holds for trees of minimal height, which is all an honest writer signs.
+A dishonest author's oversized tree can still be shown in a redacted proof
+(section 9.2), and then the range above does not bound its leaf count.
 
 ### 9.5 What a redacted proof still reveals
 
@@ -796,29 +903,56 @@ proof from an earlier signature of the same sequence shows a lower bound on
 
 ### 9.6 What is out of scope
 
-- **Parties who saw the unredacted material.** Redaction cannot recall
+- Parties who saw the unredacted material. Redaction cannot recall
   anything. A holder of an unredacted proof for the same signature knows the
   excised digests' salts, `unwritten`, and the pad, and so can test guesses and
   knows `n`. Step 4 of section 8.3 is the only defence.
-- **Indexes outside the proof.** Any host Bloom or fuse filter, or database
+- Indexes outside the proof. Any host Bloom or fuse filter, or database
   index, keyed by unsalted digests MUST be rebuilt from the kept commits alone
   on a redacted fork, or it leaks the discarded digests by itself.
-- **Detecting equivocation, establishing freshness, or ordering sequences
-  against each other.** These belong to the embedding.
-- **Memory hygiene of holders.** Seeds inside proofs and trackers are ordinary
+- Detecting equivocation, establishing freshness, or ordering sequences
+  against each other. These belong to the embedding.
+- Memory hygiene of holders. Seeds inside proofs and trackers are ordinary
   data. Only a writer's `K_root` is a long-lived secret.
 
 ---
 
 ## 10. Overheads summary
 
+Proof sizes count the signature, seeds, pad and hashes; entries and the
+header fields (`height`, `unwritten`, `run_lengths`, and so on) are left out.
+
 | Quantity | Bound |
 | --- | --- |
 | Signature / seed / hash / `seq_id` | 64 / 16 / 32 / 16 octets |
-| Full-tree proof for **any** leaf count `n` | `64 + 16 · popcount(n)` octets (1 signature, 0 hashes), plus 16 octets of `pad` when `n` is not a power of two |
-| Own loose proof at leaf `k` (`m = 0`, `n = k + 1`) | `80 + 32 · popcount(k)` octets when `n` is a power of two, `96 + 32 · popcount(k)` octets otherwise (bounded to `O(1)` by fragment-aligned rotation) |
-| Unredacted proof (`Prefix`, `LooseStep`, or fallback) with `unwritten > 0` | 16 octets of `pad` on top of its seeds, hashes, and signature; redacted fork proofs carry none |
-| Adoption step (`m >= 1`) | **1 signature** + `<= 16 · (floor_log2(m) + 1)` octets of `extra_seeds` |
-| Stateless verifier working memory | under 8 KiB (excluding the Ed25519 check), zero heap allocation |
-| Writer / active tracker state | `<= 64` frontier entries (about 3 KiB per writer, about 4 KiB per tracked `seq_id`) |
-| Slicing time & memory | `O(entries.len() + hashes.len() + H)` |
+| Full-tree proof for any leaf count `n` | `64 + 16 · popcount(n)` octets (1 signature, 0 hashes), plus 16 octets of `pad` when `n` is not a power of two |
+| Own loose proof at leaf `k` (`m = 0`, `n = k + 1`) | `80 + 32 · popcount(k)` octets when `n` is a power of two, `96 + 32 · popcount(k)` octets otherwise; the mean stays `O(1)` under fragment-aligned rotation (section 6.3) |
+| Proof with `unwritten > 0` (a `Prefix` or `LooseStep` proof or a fallback form, for `n` not a power of two) | 16 octets of `pad` on top of its seeds, hashes, and signature; redacted proofs produced for a fork carry none |
+| Adoption step (`m >= 1`) | 1 signature + `<= 16 · (floor_log2(m) + 1)` octets of `extra_seeds` |
+| Stateless verifier working memory (reference implementation) | under 8 KiB, excluding the Ed25519 check; no heap allocation |
+| Writer / active tracker state | `<= 64` frontier entries; in the reference implementation about 3 KiB per `FrontierWriter` and about 4 KiB per `FrontierTracker` (a `Writer` or `Tracker` adds 32 octets per leaf) |
+| Slicing time & memory | `O(entries.len() + hashes.len() + H)` hashing and memory; other work linear too, apart from at most `H` cached-spine steps per seed a redaction emits (section 8.1) |
+
+---
+
+## Appendix A. Test vectors
+
+[`test-vectors.txt`](test-vectors.txt) holds known-answer values for one
+fixed sequence, as `name = value` lines with byte strings in lowercase hex:
+
+- the seven fixed domain keys of section 2.2;
+- the inputs: `app_domain = "twinpeaks-test-vectors"`, an Ed25519 secret seed
+  of octets `00..1f`, `K_root` of octets `f0..ff`, and six digests
+  `d[i]` of 32 octets `a0 + i`;
+- every derived value for `n = 6` (`H = 3`, `unwritten = 2`): `K_SIGN`,
+  `seq_id`, the six leaf salts and leaf hashes, `pad_6`, the padding hash
+  `U(pad_6, 1, 6)`, every internal node, the root `R_6`, the signing message
+  `M` and the signature;
+- four complete proofs over that tree, field by field: the loose proof for
+  `d[5]`, the full-tree proof, the boundary slice keeping leaves `3..6`, and
+  the redacted fork keeping leaves `0..3`.
+
+The derived values are computed straight from the definitions in sections 2
+and 3, independently of the signing code, and the file is checked against the
+reference implementation by `tests/vectors.rs` on every test run. The vectors
+do not cover adoption steps or any wire encoding.

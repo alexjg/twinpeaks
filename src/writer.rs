@@ -1,74 +1,112 @@
-//! Per-session commit signing ([`Writer`]), multi-tab adoption, and two-phase signing.
+//! The signing session ([`Writer`]), the entry point for signing commits (specification §6).
 //!
-//! Each process signing for an author (such as a browser tab, CLI invocation, or worker) creates an
-//! independent [`Writer`] backed by a fresh random [`RootSeed`]. On each step, the writer appends zero
-//! or more adopted same-author [`Digest`] leaves followed by its own new [`Digest`] leaf, computes
-//! the updated sequence Merkle root `R_{next_n}`, and signs **one** 32-octet root message—even when
-//! adopting arbitrarily many digests in the same step.
+//! A [`Writer`] is one signing session for one author, such as a browser tab, a worker or one
+//! run of a process. It starts a fresh sequence from a random [`RootSeed`], appends commit
+//! digests to it, and at each step signs one root that covers every commit of the sequence so
+//! far. It also keeps its leaf log: the digest of every leaf, in order, 32 bytes per leaf. So
+//! [`Writer::full_proof`] can prove the whole session at any time, with no arguments.
 //!
-//! Signing is split into two phases so `twinpeaks` never needs to hold or manage the caller's
-//! Ed25519 secret key:
+//! # Signing
 //!
-//! 1. [`Writer::prepare_step`] (keyless, `&self`) computes the candidate frontier and 32-octet
-//!    signing message inside a [`PreparedStep`] without mutating the writer.
-//! 2. The caller signs [`PreparedStep::message`] using any synchronous, async, hardware, or remote
-//!    Ed25519 signer.
-//! 3. [`Writer::complete_step`] (`&mut self`) verifies the returned [`Signature`] strictly against
-//!    `self.author()`, commits the new frontier atomically, and emits a [`StepOutput`] containing a
-//!    canonical [`SeedMode::LooseStep`] proof (plus an optional [`AdoptionRecord`]).
+//! A step appends zero or more adopted commits (commits by the same author from other sessions,
+//! already verified), then the writer's own commit, and is signed once however many it adopts.
 //!
-//! Synchronous callers with an in-memory signing callback can call [`Writer::step`] to run both
-//! phases in one call.
+//! - [`Writer::step`] runs a step with a synchronous signing closure.
+//! - [`Writer::prepare_step`] and [`Writer::complete_step`] split a step in two, for an
+//!   asynchronous, hardware or remote signer, so that this crate never holds the secret key.
+//!   `prepare_step` does not change the writer; the caller signs [`PreparedStep::message`] and
+//!   passes the signature to `complete_step`, which checks it strictly against the author's key.
+//!   `complete_step` rejects a prepared step if the writer has completed another step since, or
+//!   if it was prepared by another writer. Dropping a [`PreparedStep`] leaves the writer as it
+//!   was.
 //!
-//! # Security
-//!
-//! **Never persist, clone, or share a [`Writer`] or its [`RootSeed`].** If a process restarts,
-//! crashes, or forks, construct a brand-new `Writer` with a fresh random `RootSeed`. Reusing a
-//! `RootSeed` across divergent histories signs two distinct digests at the same leaf index,
-//! breaking salt hiding and sequence integrity.
+//! Each step returns a [`StepOutput`]: the loose proof ([`StepOutput::own_proof`]) to send with
+//! the commit, and, when the step adopted commits, the [`StepOutput::adopted`] digests and
+//! [`StepOutput::extra_seeds`] a receiver also needs. The receiving side is
+//! [`Tracker`](crate::Tracker). [`Writer::full_proof`] returns `PeakProof<Digest>`; use
+//! [`PeakProof::map_entries`] to turn it into a table-indexed fragment proof (`PeakProof<u32>`).
 //!
 //! # Examples
 //!
 //! ```
+//! # #[cfg(feature = "rand")] {
 //! use ed25519_dalek::{Signer, SigningKey};
 //! use twinpeaks::{
-//!     Digest, Domain, IdentityResolver, PublicKey, RootSeed, Signature, Writer, verify_proof,
+//!     Digest, Domain, IdentityResolver, PublicKey, RootSeed, Signature, StepOutcome, Tracker,
+//!     Writer, redact_proof_with, verify_proof,
 //! };
 //!
 //! let sk = SigningKey::from_bytes(&[7u8; 32]);
 //! let author = PublicKey(sk.verifying_key().to_bytes());
-//! let domain = Domain::from_context(b"example-v1");
-//! let mut writer = Writer::new(domain, author, RootSeed::from_bytes([1u8; 16]));
+//! let domain = Domain::from_context(b"my-commit-graph-v1");
 //!
-//! // Two-phase keyless signing (suitable for async or hardware signers):
-//! let d0 = Digest([0xAA; 32]);
-//! let prepared = writer.prepare_step(&[], d0).unwrap();
-//! let sig = Signature(sk.sign(prepared.message()).to_bytes());
-//! let step0 = writer.complete_step(prepared, sig).unwrap();
-//! assert_eq!(
-//!     verify_proof(&domain, &step0.own_proof, &IdentityResolver).unwrap().root,
-//!     step0.own_root,
-//! );
+//! // One in-memory signing session (for example one open tab), and a peer's tracker for it.
+//! let mut writer = Writer::new(domain, author, RootSeed::random().unwrap());
+//! let mut tracker = Tracker::new(domain, author, writer.seq_id());
 //!
-//! // Adopting a concurrent commit from another writer in a single-signature step:
-//! let concurrent = Digest([0xBB; 32]);
-//! let d1 = Digest([0xCC; 32]);
-//! let step1 = writer
-//!     .step(&[concurrent], d1, |msg| Signature(sk.sign(msg).to_bytes()))
-//!     .unwrap();
-//! assert!(step1.adoption.is_some());
-//! assert_eq!(writer.len(), 3);
+//! let c0 = Digest([0x01; 32]);
+//! let c1 = Digest([0x02; 32]);
+//! for d in [c0, c1] {
+//!     let step = writer
+//!         .step(&[], d, |msg| Signature(sk.sign(msg).to_bytes()))
+//!         .unwrap();
+//!     // The writer sends step.own_proof (and step.adopted, step.extra_seeds) to its peers.
+//!     // The tracker accepts only the token returned by verify_proof.
+//!     let verified = verify_proof(&domain, &step.own_proof, &IdentityResolver).unwrap();
+//!     let outcome = tracker.admit_step(&verified, &step.adopted, &step.extra_seeds).unwrap();
+//!     assert!(matches!(outcome, StepOutcome::Advanced { .. }));
+//! }
+//!
+//! // Compact both commits into one proof with no hashes and one signature.
+//! let fragment_proof = tracker.full_proof().unwrap();
+//! assert_eq!(writer.full_proof().unwrap(), fragment_proof);
+//! let root = verify_proof(&domain, &fragment_proof, &IdentityResolver).unwrap().root();
+//!
+//! // Fork keeping only c0. `keep` sees each revealed commit's index and entry.
+//! let fork_proof =
+//!     redact_proof_with(&fragment_proof, |d| Some(*d), |_, commit| *commit == c0).unwrap();
+//! assert_eq!(verify_proof(&domain, &fork_proof, &IdentityResolver).unwrap().root(), root);
+//! # }
 //! ```
-use crate::block::{MAX_LEAVES, Peak, tree_height};
+//!
+//! # Guarantees
+//!
+//! Verus proves that each completed step signs the root the specification computes for the
+//! sequence, that the loose proof it returns is accepted with that root, and that
+//! [`Writer::full_proof`] returns a proof that [`verify_proof`](crate::verify_proof) accepts
+//! with [`IdentityResolver`](crate::IdentityResolver). The one hypothesis is that no step
+//! prepared by another writer with the same sequence ID was completed, which would need a
+//! reused root seed. `VERIFICATION.md` in the repository states the theorems.
+//!
+//! # Security
+//!
+//! Never persist, clone or share a [`Writer`] or its [`RootSeed`]. Create a new writer with a
+//! fresh random root seed in every process, tab and worker, and after every restart. `Writer`
+//! implements neither `Clone` nor any serialization trait. The crate-level guide lists the
+//! other security rules.
+//!
+//! [`FrontierWriter`], the layer underneath, signs the same way but keeps no leaf log; see its
+//! module for when to use it.
+use crate::domain::Domain;
 #[cfg(verus_keep_ghost)]
-use crate::block::{peak_end_excl, peak_valid, pow2, pow2_64_eq, pow2_pos, pow2_u64_shift};
-use crate::domain::{Domain, hash_leaf, hash_node, hash_pad, hash_seq, hash_sign};
-use crate::ggm::derive_subseed;
-use crate::merkle::MerkleStack;
-use crate::proof::{AdoptedRun, AdoptionRecord, PeakProof, SeedMode};
-use crate::trusted::ed25519_boundary::EdKey;
-use crate::types::{Digest, Error, NodeHash, PublicKey, RootSeed, Seed, SequenceId, Signature};
-use crate::verify::fold_unwritten_tail;
+use crate::frontier_tracker::verus_proofs::spec_prefix_seeds_from;
+use crate::frontier_writer::FrontierWriter;
+#[cfg(verus_keep_ghost)]
+use crate::frontier_writer::spec_step_accepted;
+#[cfg(verus_keep_ghost)]
+use crate::frontier_writer::verus_proofs::{spec_ext_split, spec_root_seeds};
+#[doc(no_inline)]
+pub use crate::frontier_writer::{PreparedStep, StepOutput};
+use crate::proof::PeakProof;
+#[cfg(verus_keep_ghost)]
+use crate::proof::{SeedMode, spec_is_loose_form, spec_leaf_span};
+#[cfg(verus_keep_ghost)]
+use crate::spec::{abstract_peak_proof, spec_verify_proof};
+#[cfg(verus_keep_ghost)]
+use crate::trusted::ed25519_boundary::{valid_public_key, valid_signature};
+use crate::types::{Digest, Error, PublicKey, RootSeed, SequenceId, Signature};
+#[cfg(verus_keep_ghost)]
+use crate::verify::{IdentityResolver, resolved_digests};
 use alloc::vec::Vec;
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
@@ -77,545 +115,356 @@ use vstd::prelude::*;
 
 verus! {
 
-/// Keyless candidate step produced by [`Writer::prepare_step`], awaiting one Ed25519 signature.
-///
-/// Inspect [`PreparedStep::message`] to obtain the 32-octet root digest to sign, then pass this
-/// value and the resulting [`Signature`] to [`Writer::complete_step`]. Dropping a `PreparedStep`
-/// leaves the [`Writer`] at its prior state.
-#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
-pub struct PreparedStep {
-    expected_n: u64,
-    next_n: u64,
-    height: u8,
-    unwritten: u64,
-    pad: Option<Seed>,
-    root: NodeHash,
-    message: [u8; 32],
-    next_peaks: [Peak; 64],
-    next_roots: [NodeHash; 64],
-    next_len: usize,
-    own_digest: Digest,
-    adopted: Vec<Digest>,
-    own_left_hashes: Vec<NodeHash>,
-    own_seed: Seed,
-    extra_seeds: Vec<Seed>,
-}
-
-impl PreparedStep {
-    pub closed spec fn valid(&self) -> bool {
-        &&& self.next_len <= 64
-        &&& self.next_n >= 1
-        &&& self.next_n <= MAX_LEAVES
-        &&& self.height < 64
-        &&& (self.unwritten as nat) < pow2(self.height as nat)
-        &&& (self.next_n as nat) + (self.unwritten as nat) == pow2(self.height as nat)
-        &&& forall|i: int| 0 <= i < self.next_len ==> peak_valid(self.next_peaks[i])
-    }
-
-    pub closed spec fn message_spec(&self) -> [u8; 32] {
-        self.message
-    }
-
-    pub closed spec fn expected_len_spec(&self) -> u64 {
-        self.expected_n
-    }
-
-    pub closed spec fn next_len_spec(&self) -> u64 {
-        self.next_n
-    }
-
-    /// Return the 32-octet domain-separated root message (`hash_sign(domain, root, seq_id, height)`)
-    /// to sign with the author's Ed25519 signing key.
-    pub fn message(&self) -> (out: &[u8; 32])
-        ensures *out == self.message_spec(),
-    {
-        &self.message
-    }
-
-    /// Return the binary Merkle tree height `H = ceil_log2(next_n)` after this step.
-    pub fn height(&self) -> (out: u8) {
-        self.height
-    }
-
-    /// Return the candidate sequence Merkle root `R_{next_n}` authenticated by [`PreparedStep::message`].
-    pub fn root(&self) -> (out: NodeHash) {
-        self.root
-    }
-}
-
-/// Output emitted by [`Writer::complete_step`] and [`Writer::step`].
-#[cfg_attr(not(verus_keep_ghost), derive(Debug))]
-pub struct StepOutput {
-    /// Canonical single-entry [`SeedMode::LooseStep`] proof for the writer's own digest at leaf
-    /// `k = next_n - 1`, carrying `popcount(k)` left-sibling hashes, 1 step seed, and the
-    /// padding pad `pad_{next_n}` when `next_n` is not a power of two.
-    pub own_proof: PeakProof<Digest>,
-    /// Sequence Merkle root `R_{k + 1}` after appending `adopted` and `own`.
-    pub own_root: NodeHash,
-    /// Extra 16-octet GGM seeds for newly completed frontier blocks in `peaks(k + 1)` prior to
-    /// `step_block(k + 1)` (empty when `adopted` is empty).
-    pub extra_seeds: Vec<Seed>,
-    /// Optional [`AdoptionRecord`] bundling `adopted` and `extra_seeds` (`Some` iff
-    /// `!adopted.is_empty()`).
-    pub adoption: Option<AdoptionRecord>,
-}
-
-/// Ephemeral in-memory signing state for one writer sequence.
-///
-/// Stores at most 64 active frontier subtree roots (`peaks(n)`) alongside the sequence's secret
-/// [`RootSeed`]. Intentionally omits `Clone` and serialization traits: never persist or share a
-/// `Writer` across processes. When loose proof size (`popcount(k)` hashes) exceeds an embedding's
-/// threshold or [`Writer::prepare_step`] reaches [`MAX_LEAVES`], rotate to a fresh `Writer` with a
-/// new random `RootSeed`.
-pub struct Writer {
-    domain: Domain,
-    author: PublicKey,
-    root_seed: RootSeed,
-    seq_id: SequenceId,
-    n: u64,
-    peaks: [Peak; 64],
-    roots: [NodeHash; 64],
-    len: usize,
-}
-
-/// Push one leaf `(Peak { height: 0, start: idx }, leaf_hash)` onto a writer frontier stack,
-/// merging equal-height twin blocks.
-#[verifier::spinoff_prover]
-fn writer_push_leaf(
-    peaks: &mut [Peak; 64],
-    roots: &mut [NodeHash; 64],
-    len: &mut usize,
-    idx: u64,
-    leaf_hash: NodeHash,
-) -> (out: Result<(), Error>)
-    requires
-        *old(len) <= 64,
-        idx < MAX_LEAVES,
-        forall|i: int| 0 <= i < *old(len) ==> peak_valid(old(peaks)[i]),
-    ensures
-        *final(len) <= 64,
-        out is Ok ==> ({
-            &&& *final(len) >= 1
-            &&& forall|i: int| 0 <= i < *final(len) ==> peak_valid(final(peaks)[i])
-        }),
+/// Copy the leaf log.
+pub(crate) fn copy_leaves(leaves: &[Digest]) -> (out: Vec<Digest>)
+    ensures out@ == leaves@,
 {
-    proof {
-        pow2_u64_shift(63);
-        pow2_64_eq();
-    }
-    let mut cur_pk = Peak { height: 0, start: idx };
-    let mut cur_root = leaf_hash;
-    while *len > 0 && peaks[*len - 1].height == cur_pk.height
-        invariant
-            *len <= 64,
-            peak_valid(cur_pk),
-            forall|i: int| 0 <= i < *len ==> peak_valid(peaks[i]),
-        decreases *len,
-    {
-        if cur_pk.height >= 63 {
-            return Err(Error::InvalidPeak);
-        }
-        let top_idx = *len - 1;
-        let left_pk = peaks[top_idx];
-        let left_root = roots[top_idx];
-        let next_h = cur_pk.height + 1;
-        let next_pk = match Peak::new(next_h, left_pk.start) {
-            Some(pk) => pk,
-            None => return Err(Error::InvalidPeak),
-        };
-        *len = top_idx;
-        cur_pk = next_pk;
-        cur_root = hash_node(&left_root, &cur_root);
-    }
-    if *len >= 64 {
-        return Err(Error::InvalidPeak);
-    }
-    let idx_slot = *len;
-    peaks[idx_slot] = cur_pk;
-    roots[idx_slot] = cur_root;
-    *len = idx_slot + 1;
-    Ok(())
-}
-
-/// Fold frontier blocks `peaks[0..len]` followed by the implicit unwritten tail `[n, 2^height)`
-/// (blinded by `pad`) into the single sequence Merkle root `R_n`.
-#[verifier::spinoff_prover]
-fn compute_tree_root(
-    peaks: &[Peak; 64],
-    roots: &[NodeHash; 64],
-    len: usize,
-    n: u64,
-    height: u8,
-    unwritten: u64,
-    pad: Option<Seed>,
-) -> (out: Option<NodeHash>)
-    requires
-        len <= 64,
-        height < 64,
-        (n as nat) + (unwritten as nat) == pow2(height as nat),
-        forall|i: int| 0 <= i < len ==> peak_valid(peaks[i]),
-{
-    proof {
-        pow2_u64_shift(height);
-        pow2_64_eq();
-    }
-    let mut stack = MerkleStack::new();
+    let mut out: Vec<Digest> = Vec::with_capacity(leaves.len());
     let mut i: usize = 0;
-    while i < len
+    while i < leaves.len()
         invariant
-            i <= len,
-            len <= 64,
-            stack.valid(),
-            forall|j: int| 0 <= j < len ==> peak_valid(peaks[j]),
-        decreases len - i,
+            i <= leaves.len(),
+            out@ == leaves@.take(i as int),
+        decreases leaves.len() - i,
     {
-        if stack.push_and_merge(peaks[i].height, roots[i]).is_err() {
-            return None;
-        }
+        out.push(leaves[i]);
+        proof { assert(leaves@.take(i + 1) =~= leaves@.take(i as int).push(leaves@[i as int])); }
         i += 1;
     }
-    if fold_unwritten_tail(n, unwritten, pad, &mut stack).is_err() {
-        return None;
+    proof { assert(leaves@.take(leaves.len() as int) =~= leaves@); }
+    out
+}
+
+/// Append `digests` to `log`.
+pub(crate) fn append_leaves(log: &mut Vec<Digest>, digests: &[Digest])
+    ensures final(log)@ == old(log)@ + digests@,
+{
+    let mut i: usize = 0;
+    while i < digests.len()
+        invariant
+            i <= digests.len(),
+            log@ == old(log)@ + digests@.take(i as int),
+        decreases digests.len() - i,
+    {
+        log.push(digests[i]);
+        proof { assert(digests@.take(i + 1) =~= digests@.take(i as int).push(digests@[i as int])); }
+        i += 1;
     }
-    stack.finish(height)
+    proof { assert(digests@.take(digests.len() as int) =~= digests@); }
+}
+
+/// One signing session: a sequence's frontier and root seed, and its leaf log.
+///
+/// Each completed step appends its adopted digests and then its own digest to
+/// [`Writer::leaves`], so [`Writer::full_proof`] needs no arguments, and Verus proves that its
+/// result verifies. The [module documentation](crate::writer) describes signing. Internally a
+/// `Writer` is a [`FrontierWriter`] plus the log; [`Writer::frontier`] returns the former.
+///
+/// ```
+/// use ed25519_dalek::{Signer, SigningKey};
+/// use twinpeaks::{
+///     Digest, Domain, IdentityResolver, PublicKey, Writer, RootSeed, Signature,
+///     verify_proof,
+/// };
+///
+/// let sk = SigningKey::from_bytes(&[7u8; 32]);
+/// let author = PublicKey(sk.verifying_key().to_bytes());
+/// let domain = Domain::from_context(b"writer-step-demo");
+/// let mut writer = Writer::new(domain, author, RootSeed::from_bytes([1u8; 16]));
+///
+/// // Two-phase signing, for asynchronous or hardware signers.
+/// let prepared = writer.prepare_step(&[], Digest([0xAA; 32])).unwrap();
+/// let sig = Signature(sk.sign(prepared.message()).to_bytes());
+/// writer.complete_step(prepared, sig).unwrap();
+///
+/// // One step that adopts a concurrent commit.
+/// writer
+///     .step(&[Digest([0xBB; 32])], Digest([0xCC; 32]), |msg| Signature(sk.sign(msg).to_bytes()))
+///     .unwrap();
+/// assert_eq!(writer.leaves(), &[Digest([0xAA; 32]), Digest([0xBB; 32]), Digest([0xCC; 32])]);
+///
+/// let full = writer.full_proof().unwrap();
+/// verify_proof(&domain, &full, &IdentityResolver).unwrap();
+/// ```
+pub struct Writer {
+    frontier: FrontierWriter,
+    leaves: Vec<Digest>,
 }
 
 impl Writer {
-    pub closed spec fn inv(&self) -> bool {
-        &&& self.len <= 64
-        &&& self.n <= MAX_LEAVES
-        &&& forall|i: int| 0 <= i < self.len ==> peak_valid(self.peaks[i])
+    /// The log is the writer's history, the writer tracks its history, and its latest signature
+    /// is valid for its tree root. Established by [`Writer::new`] and kept by every
+    /// method, except by completing a step prepared on another writer with the same sequence ID
+    /// and domain (which needs a reused root seed or a `hash_seq` collision).
+    pub closed spec fn wf(&self) -> bool {
+        &&& self.leaves@ == self.frontier.history_spec()
+        &&& self.frontier.tracks_history()
+        &&& (self.frontier.len_spec() > 0 ==> self.frontier.latest_signed_spec())
     }
 
-    /// Create a fresh empty writer sequence (`len() == 0`) bound to `domain` and `author` from an
-    /// ephemeral [`RootSeed`].
+    /// [`Writer::wf`] unfolded.
+    pub proof fn lemma_wf(&self)
+        ensures
+            self.wf() == (self.leaves_spec() == self.frontier_spec().history_spec()
+                && self.frontier_spec().tracks_history()
+                && (self.frontier_spec().len_spec() > 0 ==> self.frontier_spec().latest_signed_spec())),
+    {
+    }
+
+    /// The leaf log.
+    pub closed spec fn leaves_spec(&self) -> Seq<Digest> {
+        self.leaves@
+    }
+
+    /// The wrapped frontier writer.
+    pub closed spec fn frontier_spec(&self) -> FrontierWriter {
+        self.frontier
+    }
+
+    /// Create a fresh empty writer sequence, as [`FrontierWriter::new`].
     pub fn new(domain: Domain, author: PublicKey, root_seed: RootSeed) -> (out: Self)
         ensures
-            out.inv(),
-            out.len_spec() == 0,
+            out.wf(),
+            out.leaves_spec() == Seq::<Digest>::empty(),
+            out.frontier_spec().len_spec() == 0,
+            out.frontier_spec().domain_spec() == domain,
+            out.frontier_spec().author_spec() == author,
     {
-        let seed_val = root_seed.as_seed();
-        let seq_id = hash_seq(&seed_val.0);
-        Self {
-            domain,
-            author,
-            root_seed,
-            seq_id,
-            n: 0,
-            peaks: [Peak { height: 0, start: 0 }; 64],
-            roots: [NodeHash([0u8; 32]); 64],
-            len: 0,
-        }
+        Self { frontier: FrontierWriter::new(domain, author, root_seed), leaves: Vec::new() }
     }
 
-    pub closed spec fn len_spec(&self) -> u64 {
-        self.n
+    /// The wrapped [`FrontierWriter`].
+    pub fn frontier(&self) -> (out: &FrontierWriter)
+        ensures *out == self.frontier_spec(),
+    {
+        &self.frontier
     }
 
-    pub closed spec fn domain_spec(&self) -> Domain {
-        self.domain
-    }
-
-    pub closed spec fn author_spec(&self) -> PublicKey {
-        self.author
-    }
-
-    pub closed spec fn seq_id_spec(&self) -> SequenceId {
-        self.seq_id
+    /// The digests of every leaf of the sequence so far, adopted and own, in leaf order.
+    pub fn leaves(&self) -> (out: &[Digest])
+        ensures out@ == self.leaves_spec(),
+    {
+        self.leaves.as_slice()
     }
 
     /// Application [`Domain`] bound to every root signature in this sequence.
     pub fn domain(&self) -> (out: Domain)
-        ensures out == self.domain_spec(),
+        ensures out == self.frontier_spec().domain_spec(),
     {
-        self.domain
+        self.frontier.domain()
     }
 
-    /// Author's Ed25519 [`PublicKey`] verified on each completed step.
+    /// Author's Ed25519 [`PublicKey`].
     pub fn author(&self) -> (out: PublicKey)
-        ensures out == self.author_spec(),
+        ensures out == self.frontier_spec().author_spec(),
     {
-        self.author
+        self.frontier.author()
     }
 
-    /// Public 16-octet [`SequenceId`] derived from this writer's secret [`RootSeed`].
-    pub fn sequence_id(&self) -> (out: SequenceId)
-        ensures out == self.seq_id_spec(),
+    /// Public [`SequenceId`] of this sequence.
+    pub fn seq_id(&self) -> (out: SequenceId)
+        ensures out == self.frontier_spec().seq_id_spec(),
     {
-        self.seq_id
+        self.frontier.seq_id()
     }
 
-    /// Total number of leaves (adopted + own) committed to this sequence so far.
+    /// Number of leaves committed so far.
     pub fn len(&self) -> (out: u64)
-        ensures out == self.len_spec(),
+        ensures out == self.frontier_spec().len_spec(),
     {
-        self.n
+        self.frontier.len()
     }
 
-    /// Return `true` iff zero leaves have been committed to this sequence.
+    /// Return `true` iff no leaf has been committed yet.
     pub fn is_empty(&self) -> (out: bool)
-        ensures out == (self.len_spec() == 0),
+        ensures out == (self.frontier_spec().len_spec() == 0),
     {
-        self.n == 0
+        self.frontier.is_empty()
     }
 
-    /// Phase 1 (keyless): compute the candidate frontier, tree root, and single 32-octet signing
-    /// message for appending `adopted` followed by `own` without mutating `self`.
-    ///
-    /// Returns `None` if `self.len() + adopted.len() + 1 > MAX_LEAVES` (`2^63`), in which case the
-    /// caller should rotate to a fresh [`Writer`] with a new random [`RootSeed`].
-    #[verifier::spinoff_prover]
-    #[allow(clippy::question_mark)]
-    pub fn prepare_step(&self, adopted: &[Digest], own: Digest) -> (out: Option<PreparedStep>)
-        requires self.inv(),
-        ensures
-            out is Some ==> ({
-                let ps = out->Some_0;
-                &&& ps.valid()
-                &&& ps.expected_len_spec() == self.len_spec()
-            }),
-    {
-        proof {
-            pow2_u64_shift(63);
-            pow2_64_eq();
-        }
-        let m = adopted.len() as u64;
-        if m >= MAX_LEAVES - self.n {
-            return None;
-        }
-        let k = self.n + m;
-        let next_n = k + 1;
-
-        let mut next_peaks = self.peaks;
-        let mut next_roots = self.roots;
-        let mut next_len = self.len;
-        let k_root = self.root_seed.as_seed();
-
-        let mut cur_idx = self.n;
-        let mut i: usize = 0;
-        let mut adopted_copy: Vec<Digest> = Vec::with_capacity(adopted.len());
-        while i < adopted.len()
-            invariant
-                i <= adopted.len(),
-                next_len <= 64,
-                cur_idx as nat == self.n as nat + i as nat,
-                (self.n as nat) + (adopted.len() as nat) < MAX_LEAVES as nat,
-                forall|j: int| 0 <= j < next_len ==> peak_valid(next_peaks[j]),
-            decreases adopted.len() - i,
-        {
-            let d = adopted[i];
-            adopted_copy.push(d);
-            let salt = derive_subseed(64, 0, k_root, 0, cur_idx);
-            let lh = hash_leaf(&d, &salt);
-            if writer_push_leaf(&mut next_peaks, &mut next_roots, &mut next_len, cur_idx, lh).is_err() {
-                return None;
-            }
-            cur_idx += 1;
-            i += 1;
-        }
-
-        // Snapshot `cover(0, k)` left-sibling hashes RIGHT BEFORE pushing leaf `k`!
-        let mut own_left_hashes: Vec<NodeHash> = Vec::with_capacity(next_len);
-        let mut lh_i: usize = 0;
-        while lh_i < next_len
-            invariant lh_i <= next_len, next_len <= 64,
-            decreases next_len - lh_i,
-        {
-            own_left_hashes.push(next_roots[lh_i]);
-            lh_i += 1;
-        }
-
-        let own_salt = derive_subseed(64, 0, k_root, 0, k);
-        let own_lh = hash_leaf(&own, &own_salt);
-        if writer_push_leaf(&mut next_peaks, &mut next_roots, &mut next_len, k, own_lh).is_err() {
-            return None;
-        }
-
-        let height = tree_height(next_n);
-        proof { pow2_u64_shift(height); }
-        let tree_cap: u64 = 1u64 << height;
-        let unwritten = tree_cap - next_n;
-        // Per-signature padding pad, derived from the root seed (never from the GGM tree).
-        let pad = if unwritten > 0 { Some(hash_pad(&k_root.0, next_n)) } else { None };
-
-        let root = match compute_tree_root(
-            &next_peaks,
-            &next_roots,
-            next_len,
-            next_n,
-            height,
-            unwritten,
-            pad,
-        ) {
-            Some(r) => r,
-            None => return None,
-        };
-        let message = hash_sign(&self.domain, &root, &self.seq_id, height);
-
-        // Derive seeds for newly completed frontier blocks (`end_excl > self.n`).
-        // The last such block is always `step_block(next_n)` (`own_seed`).
-        let mut new_seeds: Vec<Seed> = Vec::new();
-        let mut p_idx: usize = 0;
-        while p_idx < next_len
-            invariant
-                p_idx <= next_len,
-                next_len <= 64,
-                forall|j: int| 0 <= j < next_len ==> peak_valid(next_peaks[j]),
-            decreases next_len - p_idx,
-        {
-            let pk = next_peaks[p_idx];
-            if pk.end_excl() > self.n {
-                let s = derive_subseed(64, 0, k_root, pk.height, pk.start);
-                new_seeds.push(s);
-            }
-            p_idx += 1;
-        }
-        let own_seed = match new_seeds.pop() {
-            Some(s) => s,
-            None => return None,
-        };
-
-        Some(PreparedStep {
-            expected_n: self.n,
-            next_n,
-            height,
-            unwritten,
-            pad,
-            root,
-            message,
-            next_peaks,
-            next_roots,
-            next_len,
-            own_digest: own,
-            adopted: adopted_copy,
-            own_left_hashes,
-            own_seed,
-            extra_seeds: new_seeds,
-        })
-    }
-
-    /// Phase 2: strictly verify `signature` over [`PreparedStep::message`] against `self.author()`,
-    /// advance `self`, and emit the canonical loose [`PeakProof`] plus optional [`AdoptionRecord`].
-    ///
-    /// If verification fails or `self` was already advanced since `prepared` was created, `self` is
-    /// left completely unchanged.
+    /// Phase 1 (keyless): prepare a step appending `adopted` then `own`, as
+    /// [`FrontierWriter::prepare_step`].
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidPeak`] if `self.len()` no longer matches the length when `prepared` was
-    ///   built.
-    /// - [`Error::InvalidPublicKey`] if `self.author()` does not decode as an Ed25519 point.
-    /// - [`Error::InvalidSignature`] if `signature` fails strict Ed25519 verification over
-    ///   `prepared.message()`.
-    #[verifier::spinoff_prover]
-    #[allow(clippy::vec_init_then_push)]
-    pub fn complete_step(
-        &mut self,
-        prepared: PreparedStep,
-        signature: Signature,
-    ) -> (out: Result<StepOutput, Error>)
-        requires
-            old(self).inv(),
-            prepared.valid(),
+    /// - [`Error::SequenceFull`] if `self.len() + adopted.len() + 1 > MAX_LEAVES`. No other error
+    ///   is possible.
+    pub fn prepare_step(&self, adopted: &[Digest], own: Digest) -> (out: Result<PreparedStep, Error>)
         ensures
-            final(self).inv(),
-            out is Err ==> *final(self) == *old(self),
-            out is Ok ==> final(self).len_spec() == prepared.next_len_spec(),
+            match out {
+                Ok(ps) => {
+                    &&& ps.same_origin(self.frontier_spec())
+                    &&& ps.expected_len_spec() == self.frontier_spec().len_spec()
+                    &&& ps.next_len_spec() as nat == self.frontier_spec().len_spec() as nat + adopted@.len() + 1
+                    &&& ps.adopted_spec() == adopted@
+                    &&& ps.own_spec() == own
+                },
+                Err(e) => e == Error::SequenceFull,
+            },
+            (out is Err && out->Err_0 == Error::SequenceFull)
+                <==> (self.frontier_spec().len_spec() as nat + adopted@.len() + 1 > crate::block::MAX_LEAVES as nat),
     {
-        if self.n != prepared.expected_n {
-            return Err(Error::InvalidPeak);
+        self.frontier.prepare_step(adopted, own)
+    }
+
+    /// Phase 2: verify `signature` over [`PreparedStep::message`] and commit the step, as
+    /// [`FrontierWriter::complete_step`]. On success the log gains the step's adopted digests and then its
+    /// own digest.
+    ///
+    /// # Errors
+    ///
+    /// As [`FrontierWriter::complete_step`]: [`Error::StalePreparedStep`], [`Error::InvalidPublicKey`] or
+    /// [`Error::InvalidSignature`]. In each case `self`, log included, is left unchanged.
+    ///
+    /// Verus passes on `FrontierWriter::complete_step`'s theorems (acceptance of the emitted
+    /// proofs, the seeds and the shape of the loose proof, and `Ok` for a valid signature), and
+    /// checks that they are what a [`Tracker`](crate::Tracker) that follows this writer needs to
+    /// admit the step (see `VERIFICATION.md`).
+    pub fn complete_step(&mut self, prepared: PreparedStep, signature: Signature) -> (out: Result<StepOutput, Error>)
+        ensures
+            out is Err ==> *final(self) == *old(self),
+            out is Ok ==> final(self).frontier_spec().len_spec() == prepared.next_len_spec(),
+            out is Ok ==> final(self).leaves_spec()
+                == old(self).leaves_spec() + prepared.adopted_spec().push(prepared.own_spec()),
+            (out is Err && out->Err_0 == Error::StalePreparedStep) <==> (
+                old(self).frontier_spec().len_spec() != prepared.expected_len_spec()
+                || old(self).frontier_spec().seq_id_spec() != prepared.seq_id_spec()
+                || old(self).frontier_spec().domain_spec() != prepared.domain_spec()),
+            (old(self).wf() && (prepared.prepared_by(old(self).frontier_spec())
+                || prepared.same_origin(old(self).frontier_spec()))) ==> final(self).wf(),
+            final(self).frontier_spec().root_seed_spec() == old(self).frontier_spec().root_seed_spec(),
+            final(self).frontier_spec().seq_id_spec() == old(self).frontier_spec().seq_id_spec(),
+            (prepared.prepared_by(old(self).frontier_spec()) || prepared.same_origin(old(self).frontier_spec()))
+                ==> match out {
+                Ok(o) => o.extra_seeds@.push(o.own_proof.seeds@[0]) == spec_root_seeds(
+                    old(self).frontier_spec().seq_id_spec(),
+                    old(self).frontier_spec().root_seed_spec(),
+                    final(self).frontier_spec().len_spec() as nat,
+                ).skip(spec_ext_split(
+                    old(self).frontier_spec().len_spec() as nat,
+                    final(self).frontier_spec().len_spec() as nat,
+                )),
+                Err(_) => true,
+            },
+            final(self).frontier_spec().domain_spec() == old(self).frontier_spec().domain_spec(),
+            final(self).frontier_spec().author_spec() == old(self).frontier_spec().author_spec(),
+            out matches Ok(o) ==> {
+                &&& o.adopted@ == prepared.adopted_spec()
+                &&& o.own_proof.entries@ == seq![prepared.own_spec()]
+                &&& o.own_proof.author == old(self).frontier_spec().author_spec()
+                &&& o.own_proof.seq_id == old(self).frontier_spec().seq_id_spec()
+                &&& spec_is_loose_form(&o.own_proof)
+                &&& spec_leaf_span(o.own_proof.height, o.own_proof.unwritten)
+                    == final(self).frontier_spec().len_spec() as nat
+                &&& final(self).frontier_spec().len_spec() as nat
+                    == old(self).frontier_spec().len_spec() as nat + o.adopted@.len() + 1
+            },
+            (prepared.prepared_by(old(self).frontier_spec()) || prepared.same_origin(old(self).frontier_spec()))
+                ==> match out {
+                Ok(o) => spec_step_accepted(
+                    old(self).frontier_spec().domain_spec(),
+                    o,
+                    old(self).frontier_spec().len_spec() as nat,
+                    old(self).frontier_spec().roots_spec(),
+                    prepared.own_spec(),
+                    final(self).frontier_spec().prefix_seeds_spec(),
+                    final(self).frontier_spec().len_spec() as nat,
+                ),
+                Err(_) => true,
+            },
+            (old(self).frontier_spec().len_spec() == prepared.expected_len_spec()
+                && old(self).frontier_spec().seq_id_spec() == prepared.seq_id_spec()
+                && old(self).frontier_spec().domain_spec() == prepared.domain_spec()
+                && valid_public_key(old(self).frontier_spec().author_spec().0)
+                && valid_signature(old(self).frontier_spec().author_spec().0, prepared.message_spec()@, signature.0))
+                ==> out is Ok,
+    {
+        let ghost ds = prepared.adopted_spec().push(prepared.own_spec());
+        let out = self.frontier.complete_step(prepared, signature);
+        if let Ok(o) = &out {
+            append_leaves(&mut self.leaves, &o.adopted);
+            self.leaves.push(o.own_proof.entries[0]);
+            proof {
+                assert(self.leaves@ =~= old(self).leaves@ + ds);
+            }
         }
-        let key = match EdKey::from_bytes(&self.author.0) {
-            Some(k) => k,
-            None => return Err(Error::InvalidPublicKey),
-        };
-        if !key.verify_strict(&prepared.message, &signature.0) {
-            return Err(Error::InvalidSignature);
+        out
+    }
+
+    /// Build the full-tree proof ([`SeedMode::Prefix`](crate::SeedMode::Prefix), no hashes) over
+    /// every leaf of the sequence, signed by the latest step's signature.
+    ///
+    /// Unlike [`FrontierWriter::full_proof`], it takes no entries: it uses [`Writer::leaves`], so
+    /// the result verifies (`verify_proof` with [`IdentityResolver`](crate::IdentityResolver)
+    /// returns `Ok`). Use [`PeakProof::map_entries`] for a table-indexed fragment.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::EmptySequence`] if no step has been completed. No other error is possible.
+    pub fn full_proof(&self) -> (out: Result<PeakProof<Digest>, Error>)
+        ensures
+            (out is Err && out->Err_0 == Error::EmptySequence) <==> self.frontier_spec().len_spec() == 0,
+            self.wf() ==> (out is Err ==> out->Err_0 == Error::EmptySequence),
+            match out {
+                Ok(p) => {
+                    &&& p.entries@ == self.leaves_spec()
+                    &&& resolved_digests(p.entries@, &IdentityResolver) == Some(p.entries@)
+                    &&& p.seed_mode == SeedMode::Prefix
+                    &&& p.author == self.frontier_spec().author_spec()
+                    &&& p.seq_id == self.frontier_spec().seq_id_spec()
+                    &&& spec_leaf_span(p.height, p.unwritten) == self.frontier_spec().len_spec() as nat
+                    &&& spec_prefix_seeds_from(&p, self.frontier_spec().root_seed_spec())
+                    &&& self.wf() ==> spec_verify_proof(
+                        self.frontier_spec().domain_spec(), abstract_peak_proof(&p, p.entries@),
+                    ) == Some(self.frontier_spec().tree_root_spec())
+                },
+                Err(_) => true,
+            },
+    {
+        proof { self.frontier.lemma_history_len(); }
+        let out = self.frontier.full_proof(copy_leaves(self.leaves.as_slice()));
+        proof {
+            if out is Ok {
+                let p = out->Ok_0;
+                assert(resolved_digests(p.entries@, &IdentityResolver) =~~= Some(p.entries@));
+            }
         }
-
-        // Signature valid: commit writer state!
-        self.n = prepared.next_n;
-        self.peaks = prepared.next_peaks;
-        self.roots = prepared.next_roots;
-        self.len = prepared.next_len;
-
-        let (first_hidden, run_lengths) = if prepared.next_n == 1 {
-            let mut rl = Vec::with_capacity(1);
-            rl.push(1u64);
-            (false, rl)
-        } else {
-            let mut rl = Vec::with_capacity(2);
-            rl.push(prepared.next_n - 1);
-            rl.push(1u64);
-            (true, rl)
-        };
-        let mut seeds = Vec::with_capacity(1);
-        seeds.push(prepared.own_seed);
-        let mut entries = Vec::with_capacity(1);
-        entries.push(prepared.own_digest);
-        let own_proof = PeakProof {
-            author: self.author,
-            seq_id: self.seq_id,
-            height: prepared.height,
-            unwritten: prepared.unwritten,
-            pad: prepared.pad,
-            first_hidden,
-            run_lengths,
-            seed_mode: SeedMode::LooseStep,
-            seeds,
-            hashes: prepared.own_left_hashes,
-            entries,
-            signature,
-        };
-
-        let mut extra_copy: Vec<Seed> = Vec::with_capacity(prepared.extra_seeds.len());
-        let mut ei: usize = 0;
-        while ei < prepared.extra_seeds.len()
-            invariant ei <= prepared.extra_seeds.len(),
-            decreases prepared.extra_seeds.len() - ei,
-        {
-            extra_copy.push(prepared.extra_seeds[ei]);
-            ei += 1;
-        }
-
-        let adoption = if prepared.adopted.is_empty() {
-            None
-        } else {
-            let mut runs = Vec::with_capacity(1);
-            runs.push(AdoptedRun::Digests(prepared.adopted));
-            Some(AdoptionRecord {
-                adopted: runs,
-                extra_seeds: extra_copy,
-            })
-        };
-
-        Ok(StepOutput {
-            own_proof,
-            own_root: prepared.root,
-            extra_seeds: prepared.extra_seeds,
-            adoption,
-        })
+        out
     }
 }
 
 } // verus!
 
 #[cfg(not(verus_keep_ghost))]
+impl core::fmt::Debug for Writer {
+    /// Prints the sequence's identity and length only; never the root seed, frontier or leaves.
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Writer")
+            .field("domain", &self.domain())
+            .field("author", &self.author())
+            .field("seq_id", &self.seq_id())
+            .field("len", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(not(verus_keep_ghost))]
 impl Writer {
-    /// Synchronous convenience helper executing [`Writer::prepare_step`], invoking `sign` **once**
-    /// on the 32-octet root message, and committing via [`Writer::complete_step`].
+    /// Run [`Writer::prepare_step`], call `sign` once on the 32-octet root message, and
+    /// commit the step with [`Writer::complete_step`], as [`FrontierWriter::step`]. On success the
+    /// log gains `adopted` and then `own`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidPeak`] if appending `adopted.len() + 1` leaves would exceed
-    /// [`MAX_LEAVES`], or any error returned by [`Writer::complete_step`].
-    pub fn step<F: FnMut(&[u8; 32]) -> Signature>(
+    /// As [`FrontierWriter::step`]: [`Error::SequenceFull`], [`Error::InvalidPublicKey`] or
+    /// [`Error::InvalidSignature`]. On any error `self`, log included, is left unchanged.
+    pub fn step<F: FnOnce(&[u8; 32]) -> Signature>(
         &mut self,
         adopted: &[Digest],
         own: Digest,
-        mut sign: F,
+        sign: F,
     ) -> Result<StepOutput, Error> {
-        let prepared = self.prepare_step(adopted, own).ok_or(Error::InvalidPeak)?;
+        let prepared = self.prepare_step(adopted, own)?;
         let sig = sign(prepared.message());
         self.complete_step(prepared, sig)
     }

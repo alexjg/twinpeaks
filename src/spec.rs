@@ -1,12 +1,12 @@
 //! Pure Verus mathematical specification of Twin Peaks (§5 Stateless Verification)
 //! exported for downstream verified crates such as `stockfoil`.
 use crate::block::{
-    Peak, peak_subset, pow2, spec_cover, spec_peaks, spec_step_block, spec_tree_height,
+    Block, block_subset, pow2, spec_cover, spec_peaks, spec_step_block, spec_tree_height,
 };
 use crate::domain::{Domain, spec_hash_leaf, spec_hash_sign, spec_hash_unwritten};
 use crate::ggm::{spec_derive_subseed, spec_stream_block_salts};
 use crate::merkle::spec_feed_blocks;
-use crate::proof::{PeakProof, SeedMode, spec_tree_bounds, spec_leaf_span};
+use crate::proof::{PeakProof, SeedMode, spec_leaf_span, spec_tree_bounds};
 use crate::trusted::ed25519_boundary::{valid_public_key, valid_signature};
 use crate::types::{Digest, NodeHash, PublicKey, Seed, SequenceId, Signature};
 use vstd::prelude::*;
@@ -14,6 +14,10 @@ use vstd::prelude::*;
 verus! {
 
 /// Implementation-independent mathematical representation of a `PeakProof` with resolved digests.
+///
+/// Every entry of the concrete proof must have resolved to a digest to form this value: a proof
+/// with an unresolved entry has no `AbstractPeakProof` and is never accepted (see
+/// [`spec_verify_resolved`]).
 pub struct AbstractPeakProof {
     pub author: PublicKey,
     pub seq_id: SequenceId,
@@ -71,11 +75,58 @@ pub open spec fn spec_revealed_total(is_hidden: bool, run_lengths: Seq<u64>) -> 
     }
 }
 
-/// Steps 1–4 of §5 Stateless Verification (public key, tree bounds and padding pad, run lengths,
-/// seed mode).
+/// The revealed `(leaf_index, entry)` pairs of the runs `run_lengths` laid out from leaf `pos`,
+/// in ascending leaf order.
+///
+/// The first run is hidden iff `is_hidden` and kinds alternate. The leaves of each revealed run
+/// are paired in order with the next unconsumed elements of `entries` (§5 step 5).
+pub open spec fn spec_revealed_pairs<R>(
+    pos: nat,
+    is_hidden: bool,
+    run_lengths: Seq<u64>,
+    entries: Seq<R>,
+) -> Seq<(u64, R)>
+    decreases run_lengths.len(),
+{
+    if run_lengths.len() == 0 {
+        Seq::empty()
+    } else {
+        let c = run_lengths[0] as nat;
+        if is_hidden {
+            spec_revealed_pairs(pos + c, !is_hidden, run_lengths.skip(1), entries)
+        } else {
+            Seq::new(c, |i: int| ((pos + i) as u64, entries[i]))
+                + spec_revealed_pairs(pos + c, !is_hidden, run_lengths.skip(1), entries.skip(c as int))
+        }
+    }
+}
+
+/// The revealed `(leaf_index, entry)` pairs of `proof`, in ascending leaf order.
+pub open spec fn spec_proof_revealed_pairs<R>(proof: &PeakProof<R>) -> Seq<(u64, R)> {
+    spec_revealed_pairs(0, proof.first_hidden, proof.run_lengths@, proof.entries@)
+}
+
+/// The blocks of `cover(x, c)` of every revealed run `[x, x + c)` of the runs `run_lengths` laid
+/// out from leaf `pos` (first run hidden iff `is_hidden`), in order: the blocks that consume one
+/// seed each under `SeedMode::Revealed` (§5 step 4).
+pub open spec fn spec_revealed_blocks(pos: nat, is_hidden: bool, run_lengths: Seq<u64>) -> Seq<Block>
+    decreases run_lengths.len(),
+{
+    if run_lengths.len() == 0 {
+        Seq::empty()
+    } else {
+        let c = run_lengths[0] as nat;
+        let cur: Seq<Block> = if is_hidden { Seq::empty() } else { spec_cover(pos, c) };
+        cur + spec_revealed_blocks(pos + c, !is_hidden, run_lengths.skip(1))
+    }
+}
+
+/// Steps 1–4 of §5 Stateless Verification (public key, tree bounds, minimal height and padding
+/// pad, run lengths, seed mode).
 pub open spec fn spec_header_valid(proof: AbstractPeakProof) -> bool {
     &&& valid_public_key(proof.author.0)
     &&& spec_tree_bounds(proof.height, proof.unwritten)
+    &&& proof.height as nat == spec_tree_height(spec_leaf_span(proof.height, proof.unwritten))
     &&& (proof.pad is Some <==> proof.unwritten > 0)
     &&& ({
         let n = spec_leaf_span(proof.height, proof.unwritten);
@@ -88,7 +139,6 @@ pub open spec fn spec_header_valid(proof: AbstractPeakProof) -> bool {
             SeedMode::Revealed => true,
             SeedMode::Prefix => proof.seeds.len() == spec_peaks(n).len(),
             SeedMode::LooseStep => {
-                &&& proof.height as nat == spec_tree_height(n)
                 &&& proof.seeds.len() == 1
                 &&& proof.digests.len() == 1
                 &&& if n == 1 {
@@ -109,9 +159,10 @@ pub open spec fn spec_header_valid(proof: AbstractPeakProof) -> bool {
 
 /// Derive `seed(target)` from a sequence of disjoint covering `(block, seed)` pairs.
 pub open spec fn spec_derive_from_cover(
-    cover_blocks: Seq<Peak>,
+    seq_id: SequenceId,
+    cover_blocks: Seq<Block>,
     cover_seeds: Seq<Seed>,
-    target: Peak,
+    target: Block,
 ) -> Option<Seed>
     decreases cover_blocks.len(),
 {
@@ -119,8 +170,9 @@ pub open spec fn spec_derive_from_cover(
         None
     } else {
         let anc = cover_blocks[0];
-        if target.height <= anc.height && peak_subset(target, anc) {
+        if target.height <= anc.height && block_subset(target, anc) {
             Some(spec_derive_subseed(
+                seq_id,
                 anc.height as nat,
                 anc.start as nat,
                 cover_seeds[0],
@@ -128,13 +180,13 @@ pub open spec fn spec_derive_from_cover(
                 target.start as nat,
             ))
         } else {
-            spec_derive_from_cover(cover_blocks.skip(1), cover_seeds.skip(1), target)
+            spec_derive_from_cover(seq_id, cover_blocks.skip(1), cover_seeds.skip(1), target)
         }
     }
 }
 
 /// The covering `(blocks, seeds)` pair used when deriving revealed salts under `Prefix` or `LooseStep`.
-pub open spec fn spec_wide_cover(proof: AbstractPeakProof) -> Option<(Seq<Peak>, Seq<Seed>)> {
+pub open spec fn spec_covering_seeds(proof: AbstractPeakProof) -> Option<(Seq<Block>, Seq<Seed>)> {
     let n = spec_leaf_span(proof.height, proof.unwritten);
     match proof.seed_mode {
         SeedMode::Revealed => None,
@@ -143,11 +195,12 @@ pub open spec fn spec_wide_cover(proof: AbstractPeakProof) -> Option<(Seq<Peak>,
     }
 }
 
-/// Stream leaf salts across a sequence of aligned cover blocks (either derived from `wide_cover`
+/// Stream leaf salts across a sequence of aligned cover blocks (either derived from `covering_seeds`
 /// or consumed sequentially from `seeds`).
 pub open spec fn spec_block_salts_for_cover(
-    wide_cover: Option<(Seq<Peak>, Seq<Seed>)>,
-    blocks: Seq<Peak>,
+    seq_id: SequenceId,
+    covering_seeds: Option<(Seq<Block>, Seq<Seed>)>,
+    blocks: Seq<Block>,
     seeds: Seq<Seed>,
 ) -> Option<(Seq<Seed>, Seq<Seed>)>
     decreases blocks.len(),
@@ -156,14 +209,14 @@ pub open spec fn spec_block_salts_for_cover(
         Some((Seq::empty(), seeds))
     } else {
         let b = blocks[0];
-        match wide_cover {
+        match covering_seeds {
             Some((cov_blocks, cov_seeds)) => {
-                match spec_derive_from_cover(cov_blocks, cov_seeds, b) {
+                match spec_derive_from_cover(seq_id, cov_blocks, cov_seeds, b) {
                     None => None,
-                    Some(s_b) => match spec_block_salts_for_cover(wide_cover, blocks.skip(1), seeds) {
+                    Some(s_b) => match spec_block_salts_for_cover(seq_id, covering_seeds, blocks.skip(1), seeds) {
                         None => None,
                         Some((tail_salts, rem_seeds)) => Some((
-                            spec_stream_block_salts(b.height as nat, b.start as nat, s_b) + tail_salts,
+                            spec_stream_block_salts(seq_id, b.height as nat, b.start as nat, s_b) + tail_salts,
                             rem_seeds,
                         )),
                     },
@@ -174,10 +227,10 @@ pub open spec fn spec_block_salts_for_cover(
                     None
                 } else {
                     let s_b = seeds[0];
-                    match spec_block_salts_for_cover(wide_cover, blocks.skip(1), seeds.skip(1)) {
+                    match spec_block_salts_for_cover(seq_id, covering_seeds, blocks.skip(1), seeds.skip(1)) {
                         None => None,
                         Some((tail_salts, rem_seeds)) => Some((
-                            spec_stream_block_salts(b.height as nat, b.start as nat, s_b) + tail_salts,
+                            spec_stream_block_salts(seq_id, b.height as nat, b.start as nat, s_b) + tail_salts,
                             rem_seeds,
                         )),
                     }
@@ -187,15 +240,19 @@ pub open spec fn spec_block_salts_for_cover(
     }
 }
 
-/// Pair `digests` with `salts` into height-0 leaf `(0, H(0, i))` blocks.
-pub open spec fn spec_leaf_blocks(digests: Seq<Digest>, salts: Seq<Seed>) -> Seq<(u8, NodeHash)>
+/// Pair `digests` with `salts` into height-0 leaf `(0, H(0, i))` blocks of the sequence `seq_id`.
+pub open spec fn spec_leaf_blocks(
+    seq_id: SequenceId,
+    digests: Seq<Digest>,
+    salts: Seq<Seed>,
+) -> Seq<(u8, NodeHash)>
     recommends digests.len() == salts.len(),
 {
-    Seq::new(digests.len(), |i: int| (0u8, spec_hash_leaf(digests[i], salts[i])))
+    Seq::new(digests.len(), |i: int| (0u8, spec_hash_leaf(digests[i], salts[i], seq_id)))
 }
 
 /// Pair hidden cover `blocks` with consumed `hashes` into `(h, x)` blocks.
-pub open spec fn spec_hidden_blocks(blocks: Seq<Peak>, hashes: Seq<NodeHash>) -> Seq<(u8, NodeHash)>
+pub open spec fn spec_hidden_blocks(blocks: Seq<Block>, hashes: Seq<NodeHash>) -> Seq<(u8, NodeHash)>
     recommends blocks.len() == hashes.len(),
 {
     Seq::new(blocks.len(), |i: int| (blocks[i].height, hashes[i]))
@@ -203,7 +260,7 @@ pub open spec fn spec_hidden_blocks(blocks: Seq<Peak>, hashes: Seq<NodeHash>) ->
 
 /// Pair unwritten cover `blocks` with their blinded padding hashes `U(pad, h, p)` (empty when
 /// `pad` is `None`).
-pub open spec fn spec_unwritten_blocks(pad: Option<Seed>, blocks: Seq<Peak>) -> Seq<(u8, NodeHash)> {
+pub open spec fn spec_unwritten_blocks(pad: Option<Seed>, blocks: Seq<Block>) -> Seq<(u8, NodeHash)> {
     match pad {
         Some(p) => Seq::new(
             blocks.len(),
@@ -215,7 +272,8 @@ pub open spec fn spec_unwritten_blocks(pad: Option<Seed>, blocks: Seq<Peak>) -> 
 
 /// §5 Step 5 left-to-right run parsing over `[0, n)`, returning `(blocks, rem_seeds, rem_hashes, rem_digests)`.
 pub open spec fn spec_parse_runs(
-    wide_cover: Option<(Seq<Peak>, Seq<Seed>)>,
+    seq_id: SequenceId,
+    covering_seeds: Option<(Seq<Block>, Seq<Seed>)>,
     pos: nat,
     is_hidden: bool,
     run_lengths: Seq<u64>,
@@ -236,7 +294,7 @@ pub open spec fn spec_parse_runs(
             } else {
                 let cur_blocks = spec_hidden_blocks(bs, hashes.take(bs.len() as int));
                 match spec_parse_runs(
-                    wide_cover, pos + c, !is_hidden,
+                    seq_id, covering_seeds, pos + c, !is_hidden,
                     run_lengths.skip(1), seeds, hashes.skip(bs.len() as int), digests,
                 ) {
                     None => None,
@@ -244,15 +302,15 @@ pub open spec fn spec_parse_runs(
                 }
             }
         } else {
-            match spec_block_salts_for_cover(wide_cover, bs, seeds) {
+            match spec_block_salts_for_cover(seq_id, covering_seeds, bs, seeds) {
                 None => None,
                 Some((salts, rem_seeds)) => {
                     if digests.len() < c || salts.len() != c {
                         None
                     } else {
-                        let cur_blocks = spec_leaf_blocks(digests.take(c as int), salts);
+                        let cur_blocks = spec_leaf_blocks(seq_id, digests.take(c as int), salts);
                         match spec_parse_runs(
-                            wide_cover, pos + c, !is_hidden,
+                            seq_id, covering_seeds, pos + c, !is_hidden,
                             run_lengths.skip(1), rem_seeds, hashes, digests.skip(c as int),
                         ) {
                             None => None,
@@ -271,13 +329,14 @@ pub open spec fn spec_verify_proof(domain: Domain, proof: AbstractPeakProof) -> 
         None
     } else {
         let n = spec_leaf_span(proof.height, proof.unwritten);
-        let wide_cover = spec_wide_cover(proof);
+        let covering_seeds = spec_covering_seeds(proof);
         let init_seeds: Seq<Seed> = match proof.seed_mode {
             SeedMode::Revealed => proof.seeds,
             SeedMode::Prefix | SeedMode::LooseStep => Seq::empty(),
         };
         match spec_parse_runs(
-            wide_cover,
+            proof.seq_id,
+            covering_seeds,
             0,
             proof.first_hidden,
             proof.run_lengths,
@@ -306,6 +365,20 @@ pub open spec fn spec_verify_proof(domain: Domain, proof: AbstractPeakProof) -> 
                 }
             }
         }
+    }
+}
+
+/// §5 acceptance of a concrete `proof` given the result of resolving its entries
+/// (`crate::verify::resolved_digests`): `None`, meaning some entry did not resolve to a digest, is
+/// never accepted; otherwise this is [`spec_verify_proof`] over the resolved digests.
+pub open spec fn spec_verify_resolved<R>(
+    domain: Domain,
+    proof: &PeakProof<R>,
+    digests: Option<Seq<Digest>>,
+) -> Option<NodeHash> {
+    match digests {
+        Some(ds) => spec_verify_proof(domain, abstract_peak_proof(proof, ds)),
+        None => None,
     }
 }
 

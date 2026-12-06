@@ -1,5 +1,5 @@
-//! Pure mathematical specifications and proofs for dyadic peaks, `cover`, and `peaks(n)` (§1, §3.2).
-use crate::block::Peak;
+//! Pure mathematical specifications and proofs for aligned dyadic blocks, `cover`, and `peaks(n)` (§1, §3.2).
+use crate::block::Block;
 use vstd::arithmetic::div_mod::{lemma_fundamental_div_mod, lemma_mod_multiples_basic};
 use vstd::prelude::*;
 
@@ -74,27 +74,23 @@ pub proof fn aligned_mask_iff(pos: u64, h: u8)
         requires h < 64, p == (1u64 << h), mask == sub(p, 1u64);
 }
 
-/// Pure specification of `Peak::is_valid`: `h < 64`, `2^h ∣ start`, and `start + 2^h < 2^64`.
-pub open spec fn peak_valid(pk: Peak) -> bool {
-    &&& pk.height < 64
-    &&& (pk.start as nat) % pow2(pk.height as nat) == 0
-    &&& (pk.start as nat) + pow2(pk.height as nat) < pow2(64)
+/// Pure specification of `Block::is_valid`: `h < 64`, `2^h ∣ start`, and `start + 2^h < 2^64`.
+pub open spec fn block_valid(blk: Block) -> bool {
+    &&& blk.height < 64
+    &&& (blk.start as nat) % pow2(blk.height as nat) == 0
+    &&& (blk.start as nat) + pow2(blk.height as nat) < pow2(64)
 }
 
-pub open spec fn peak_size(pk: Peak) -> nat {
-    pow2(pk.height as nat)
+pub open spec fn block_size(blk: Block) -> nat {
+    pow2(blk.height as nat)
 }
 
-pub open spec fn peak_end_excl(pk: Peak) -> nat {
-    (pk.start as nat) + peak_size(pk)
+pub open spec fn block_end_excl(blk: Block) -> nat {
+    (blk.start as nat) + block_size(blk)
 }
 
-pub open spec fn peak_contains(pk: Peak, idx: nat) -> bool {
-    (pk.start as nat) <= idx && idx < peak_end_excl(pk)
-}
-
-pub open spec fn peak_subset(sub: Peak, anc: Peak) -> bool {
-    (anc.start as nat) <= (sub.start as nat) && peak_end_excl(sub) <= peak_end_excl(anc)
+pub open spec fn block_subset(sub: Block, anc: Block) -> bool {
+    (anc.start as nat) <= (sub.start as nat) && block_end_excl(sub) <= block_end_excl(anc)
 }
 
 /// Largest `h < 64` such that `2^h ∣ pos` and `2^h <= rem` (for `rem >= 1`).
@@ -172,7 +168,7 @@ pub proof fn spec_step_height_lt_64(pos: u64, rem: u64)
 }
 
 /// Minimal aligned dyadic cover of `[pos, pos + rem)` (§3.2).
-pub open spec fn spec_cover(pos: nat, rem: nat) -> Seq<Peak>
+pub open spec fn spec_cover(pos: nat, rem: nat) -> Seq<Block>
     decreases rem,
 {
     if rem == 0 {
@@ -183,29 +179,29 @@ pub open spec fn spec_cover(pos: nat, rem: nat) -> Seq<Peak>
         if step == 0 || step > rem {
             Seq::empty()
         } else {
-            seq![Peak { height: h as u8, start: pos as u64 }]
+            seq![Block { height: h as u8, start: pos as u64 }]
                 + spec_cover(pos + step, (rem - step) as nat)
         }
     }
 }
 
-/// Active peaks after `n` leaves: `peaks(n) = cover(0, n)` (§1, §3.4).
-pub open spec fn spec_peaks(n: nat) -> Seq<Peak> {
+/// Prefix blocks after `n` leaves: `peaks(n) = cover(0, n)` (§1, §3.4).
+pub open spec fn spec_peaks(n: nat) -> Seq<Block> {
     spec_cover(0, n)
 }
 
 /// Valid left-to-right aligned dyadic tiling of `[pos, pos + rem)`.
-pub open spec fn valid_tiling(pos: nat, rem: nat, bs: Seq<Peak>) -> bool
+pub open spec fn valid_tiling(pos: nat, rem: nat, bs: Seq<Block>) -> bool
     decreases bs.len(),
 {
     if bs.len() == 0 {
         rem == 0
     } else {
         let b = bs[0];
-        &&& peak_valid(b)
+        &&& block_valid(b)
         &&& b.start as nat == pos
-        &&& peak_size(b) <= rem
-        &&& valid_tiling(pos + peak_size(b), (rem - peak_size(b)) as nat, bs.skip(1))
+        &&& block_size(b) <= rem
+        &&& valid_tiling(pos + block_size(b), (rem - block_size(b)) as nat, bs.skip(1))
     }
 }
 
@@ -303,6 +299,292 @@ pub proof fn pow2_divides(a: nat, b: nat)
     }
 }
 
+/// A multiple of `2^b` is a multiple of `2^c` for every `c <= b`.
+pub proof fn pow2_mod_weaken(a: nat, b: nat, c: nat)
+    requires
+        c <= b,
+        a % pow2(b) == 0,
+    ensures
+        a % pow2(c) == 0,
+{
+    pow2_divides(c, b);
+    pow2_pos(b);
+    pow2_pos(c);
+    let pb = pow2(b);
+    let pc = pow2(c);
+    let q = a / pb;
+    let r = pb / pc;
+    lemma_fundamental_div_mod(a as int, pb as int);
+    lemma_fundamental_div_mod(pb as int, pc as int);
+    assert(a == (q * r) * pc) by (nonlinear_arith)
+        requires a as int == (pb as int) * (q as int), (pb as int) == (pc as int) * (r as int);
+    lemma_mod_multiples_basic((q * r) as int, pc as int);
+}
+
+/// The sum of two multiples of `2^k` is a multiple of `2^k`.
+pub proof fn pow2_mod_add(a: nat, b: nat, k: nat)
+    requires
+        a % pow2(k) == 0,
+        b % pow2(k) == 0,
+    ensures
+        (a + b) % pow2(k) == 0,
+{
+    pow2_pos(k);
+    let p = pow2(k);
+    let qa = a / p;
+    let qb = b / p;
+    lemma_fundamental_div_mod(a as int, p as int);
+    lemma_fundamental_div_mod(b as int, p as int);
+    assert(a + b == (qa + qb) * p) by (nonlinear_arith)
+        requires a as int == (p as int) * (qa as int), b as int == (p as int) * (qb as int);
+    lemma_mod_multiples_basic((qa + qb) as int, p as int);
+}
+
+/// A multiple of `2^(k + 1)` plus `2^k` is not a multiple of `2^(k + 1)`.
+pub proof fn pow2_mod_odd_multiple(a: nat, k: nat)
+    requires
+        a % pow2(k + 1) == 0,
+    ensures
+        (a + pow2(k)) % pow2(k + 1) != 0,
+{
+    pow2_pos(k);
+    let p = pow2(k);
+    assert(pow2(k + 1) == 2 * p);
+    let q = a / (2 * p);
+    lemma_fundamental_div_mod(a as int, (2 * p) as int);
+    if (a + p) % (2 * p) == 0 {
+        let r = (a + p) / (2 * p);
+        lemma_fundamental_div_mod((a + p) as int, (2 * p) as int);
+        assert(false) by (nonlinear_arith)
+            requires
+                p >= 1,
+                a as int == (2 * p) as int * (q as int),
+                (a + p) as int == (2 * p) as int * (r as int);
+    }
+}
+
+/// The blocks of a valid tiling of `[pos, pos + rem)` are valid, lie inside it, and are in
+/// strictly increasing, non-overlapping order.
+pub proof fn valid_tiling_sorted(pos: nat, rem: nat, bs: Seq<Block>)
+    requires valid_tiling(pos, rem, bs),
+    ensures
+        forall|i: int| 0 <= i < bs.len() ==> {
+            &&& block_valid(#[trigger] bs[i])
+            &&& pos <= bs[i].start as nat
+            &&& block_end_excl(bs[i]) <= pos + rem
+        },
+        forall|i: int, j: int| 0 <= i < j < bs.len() ==> block_end_excl(#[trigger] bs[i]) <= (#[trigger] bs[j]).start as nat,
+    decreases bs.len(),
+{
+    if bs.len() > 0 {
+        let b0 = bs[0];
+        let sz0 = block_size(b0);
+        let tail = bs.skip(1);
+        valid_tiling_sorted(pos + sz0, (rem - sz0) as nat, tail);
+        assert forall|i: int| 0 <= i < bs.len() implies {
+            &&& block_valid(#[trigger] bs[i])
+            &&& pos <= bs[i].start as nat
+            &&& block_end_excl(bs[i]) <= pos + rem
+        } by {
+            if i > 0 {
+                assert(bs[i] == tail[i - 1]);
+            }
+        }
+        assert forall|i: int, j: int| 0 <= i < j < bs.len() implies block_end_excl(#[trigger] bs[i]) <= (#[trigger] bs[j]).start as nat by {
+            assert(bs[j] == tail[j - 1]);
+            if i > 0 {
+                assert(bs[i] == tail[i - 1]);
+            }
+        }
+    }
+}
+
+/// Concatenating tilings of `[pos, pos + m)` and `[pos + m, pos + m + k)` tiles `[pos, pos + m + k)`.
+pub proof fn valid_tiling_concat(pos: nat, m: nat, k: nat, a: Seq<Block>, b: Seq<Block>)
+    requires
+        valid_tiling(pos, m, a),
+        valid_tiling(pos + m, k, b),
+    ensures valid_tiling(pos, m + k, a + b),
+    decreases a.len(),
+{
+    if a.len() == 0 {
+        assert(a + b =~= b);
+    } else {
+        let sz0 = block_size(a[0]);
+        assert((a + b)[0] == a[0]);
+        assert((a + b).skip(1) =~= a.skip(1) + b);
+        valid_tiling_concat(pos + sz0, (m - sz0) as nat, k, a.skip(1), b);
+        assert(pos + sz0 + (m - sz0) as nat == pos + m);
+        assert((m + k - sz0) as nat == (m - sz0) as nat + k);
+    }
+}
+
+/// Aligned dyadic blocks that share a leaf are nested: the lower one lies inside the higher one.
+pub proof fn aligned_blocks_nested(a: Block, b: Block)
+    requires
+        block_valid(a),
+        block_valid(b),
+        a.height <= b.height,
+        (a.start as nat) < block_end_excl(b),
+        (b.start as nat) < block_end_excl(a),
+    ensures block_subset(a, b),
+{
+    let pa = pow2(a.height as nat);
+    let pb = pow2(b.height as nat);
+    pow2_pos(a.height as nat);
+    pow2_pos(b.height as nat);
+    pow2_divides(a.height as nat, b.height as nat);
+    let qa = (a.start as nat) / pa;
+    let qb = (b.start as nat) / pa;
+    let r = pb / pa;
+    lemma_fundamental_div_mod(a.start as int, pa as int);
+    lemma_fundamental_div_mod(pb as int, pa as int);
+    lemma_fundamental_div_mod(b.start as int, pb as int);
+    let qq = (b.start as nat) / pb;
+    assert((b.start as nat) == (qq * r) * pa) by (nonlinear_arith)
+        requires (b.start as int) == (pb as int) * (qq as int), (pb as int) == (pa as int) * (r as int);
+    lemma_mod_multiples_basic((qq * r) as int, pa as int);
+    lemma_fundamental_div_mod(b.start as int, pa as int);
+    // a.start = qa * pa, b.start = qb * pa, b.end = (qb + r) * pa.
+    assert((b.start as nat) == qb * pa) by (nonlinear_arith)
+        requires (b.start as int) == (pa as int) * (qb as int);
+    assert((a.start as nat) == qa * pa) by (nonlinear_arith)
+        requires (a.start as int) == (pa as int) * (qa as int);
+    assert(pb == r * pa) by (nonlinear_arith) requires (pb as int) == (pa as int) * (r as int);
+    assert(qb < qa + 1) by (nonlinear_arith)
+        requires (b.start as nat) < (a.start as nat) + pa, (b.start as nat) == qb * pa,
+            (a.start as nat) == qa * pa, pa >= 1;
+    assert(qa < qb + r) by (nonlinear_arith)
+        requires (a.start as nat) < (b.start as nat) + pb, (b.start as nat) == qb * pa,
+            (a.start as nat) == qa * pa, pb == r * pa, pa >= 1;
+    assert((a.start as nat) + pa <= (b.start as nat) + pb) by (nonlinear_arith)
+        requires qa + 1 <= qb + r, (b.start as nat) == qb * pa,
+            (a.start as nat) == qa * pa, pb == r * pa, pa >= 1;
+    assert((b.start as nat) <= (a.start as nat)) by (nonlinear_arith)
+        requires qb <= qa, (b.start as nat) == qb * pa, (a.start as nat) == qa * pa, pa >= 1;
+}
+
+/// How `p = peaks(m)` extends `q = peaks(n)` for `n < m`, split at index `i`: the first `i`
+/// blocks of `p` are the first `i` blocks of `q` and end at or before `p[i].start <= n`; the
+/// blocks `p[i..]` all end after `n`; and the blocks `q[i..]` all start at or after `p[i].start`
+/// (`q[i]` exactly there, or `p[i].start == n` when `q` has only `i` blocks) and end after it.
+///
+/// So `p` is the blocks of `q` that end at or before `p[i].start`, followed by the blocks of `p`
+/// that end after `n`.
+pub open spec fn peaks_extension(q: Seq<Block>, p: Seq<Block>, n: nat, i: int) -> bool {
+    &&& 0 <= i < p.len()
+    &&& i <= q.len()
+    &&& (p[i].start as nat) <= n
+    &&& forall|j: int| 0 <= j < i ==> q[j] == #[trigger] p[j] && block_end_excl(p[j]) <= p[i].start as nat
+    &&& forall|j: int| i <= j < p.len() ==> block_end_excl(#[trigger] p[j]) > n
+    &&& forall|j: int| i <= j < q.len() ==> block_end_excl(#[trigger] q[j]) > p[i].start as nat
+    &&& forall|j: int| i <= j < q.len() ==> (#[trigger] q[j]).start >= p[i].start
+    &&& (i < q.len() ==> q[i].start == p[i].start)
+    &&& (i == q.len() ==> p[i].start as nat == n)
+}
+
+/// The first block of `cover(pos, b)` is also the first block of `cover(pos, a)` when it fits in
+/// `a <= b` leaves.
+proof fn spec_step_height_shrink(pos: nat, a: nat, b: nat)
+    requires
+        1 <= a <= b,
+        pow2(spec_step_height(pos, b)) <= a,
+    ensures
+        spec_step_height(pos, a) == spec_step_height(pos, b),
+{
+    spec_step_height_props(pos, a);
+    spec_step_height_props(pos, b);
+    spec_step_height_maximal(pos, a, spec_step_height(pos, b));
+    spec_step_height_maximal(pos, b, spec_step_height(pos, a));
+}
+
+/// [`peaks_extension`] for covers starting at `pos`: `cover(pos, b)` extends `cover(pos, a)` for
+/// `a < b`, with the split block starting at or after `pos`.
+proof fn spec_cover_extension(pos: u64, a: u64, b: u64) -> (i: int)
+    requires
+        a < b,
+        (pos as nat) + (b as nat) < pow2(64),
+    ensures
+        peaks_extension(spec_cover(pos as nat, a as nat), spec_cover(pos as nat, b as nat), (pos + a) as nat, i),
+        (pos as nat) <= spec_cover(pos as nat, b as nat)[i].start as nat,
+    decreases a,
+{
+    let p = spec_cover(pos as nat, b as nat);
+    let q = spec_cover(pos as nat, a as nat);
+    let n = (pos + a) as nat;
+    spec_step_height_props(pos as nat, b as nat);
+    spec_step_height_lt_64(pos, b);
+    pow2_64_eq();
+    let hb = spec_step_height(pos as nat, b as nat);
+    let sb = pow2(hb);
+    pow2_pos(hb);
+    let blk = Block { height: hb as u8, start: pos };
+    assert(p[0] == blk);
+    assert(block_end_excl(blk) == pos as nat + sb);
+    spec_cover_valid_tiling(pos, b);
+    spec_cover_valid_tiling(pos, a);
+    valid_tiling_sorted(pos as nat, b as nat, p);
+    valid_tiling_sorted(pos as nat, a as nat, q);
+    if sb <= a {
+        spec_step_height_shrink(pos as nat, a as nat, b as nat);
+        assert(q[0] == blk);
+        let pos2 = (pos as nat + sb) as u64;
+        let a2 = (a as nat - sb) as u64;
+        let b2 = (b as nat - sb) as u64;
+        let i2 = spec_cover_extension(pos2, a2, b2);
+        let p2 = spec_cover(pos2 as nat, b2 as nat);
+        let q2 = spec_cover(pos2 as nat, a2 as nat);
+        assert(p.skip(1) =~= p2);
+        assert(q.skip(1) =~= q2);
+        let i = i2 + 1;
+        assert(p[i] == p2[i2]);
+        assert forall|j: int| 0 <= j < i implies q[j] == #[trigger] p[j] && block_end_excl(p[j]) <= p[i].start as nat by {
+            if j > 0 {
+                assert(p[j] == p2[j - 1]);
+                assert(q[j] == q2[j - 1]);
+            }
+        }
+        assert forall|j: int| i <= j < p.len() implies block_end_excl(#[trigger] p[j]) > n by {
+            assert(p[j] == p2[j - 1]);
+        }
+        assert forall|j: int| i <= j < q.len() implies block_end_excl(#[trigger] q[j]) > p[i].start as nat by {
+            assert(q[j] == q2[j - 1]);
+        }
+        assert forall|j: int| i <= j < q.len() implies (#[trigger] q[j]).start >= p[i].start by {
+            assert(q[j] == q2[j - 1]);
+        }
+        if i < q.len() {
+            assert(q[i] == q2[i2]);
+        }
+        i
+    } else {
+        assert forall|j: int| 0 <= j < p.len() implies block_end_excl(#[trigger] p[j]) > n by {
+            if j > 0 {
+                assert(block_end_excl(p[0]) <= p[j].start as nat);
+                pow2_pos(p[j].height as nat);
+            }
+        }
+        assert forall|j: int| 0 <= j < q.len() implies block_end_excl(#[trigger] q[j]) > p[0].start as nat by {
+            pow2_pos(q[j].height as nat);
+        }
+        if q.len() == 0 {
+            assert(a == 0);
+        }
+        0
+    }
+}
+
+/// When the count grows from `n` to `m > n`, `peaks(m)` is the blocks of `peaks(n)` that end at or
+/// before the start of the first block of `peaks(m)` ending after `n`, followed by the blocks of
+/// `peaks(m)` that end after `n` (see [`peaks_extension`]; returns the split index).
+pub proof fn spec_peaks_extension(n: u64, m: u64) -> (i: int)
+    requires n < m,
+    ensures peaks_extension(spec_peaks(n as nat), spec_peaks(m as nat), n as nat, i),
+{
+    pow2_64_eq();
+    spec_cover_extension(0, n, m)
+}
+
 /// Smallest `h` such that `n <= 2^h` (for `n >= 1`; `0` for `n <= 1`).
 pub open spec fn spec_tree_height(n: nat) -> nat
     decreases n,
@@ -377,9 +659,9 @@ pub proof fn spec_tree_height_le_63(n: u64)
 }
 
 /// Newly completed aligned dyadic block ending at `n` (`(ctz(n), n - 2^ctz(n))`, for `n >= 1`).
-pub open spec fn spec_step_block(n: nat) -> Peak {
+pub open spec fn spec_step_block(n: nat) -> Block {
     let h = spec_step_height(n, n);
-    Peak { height: h as u8, start: (n - pow2(h)) as u64 }
+    Block { height: h as u8, start: (n - pow2(h)) as u64 }
 }
 
 pub proof fn spec_step_block_valid(n: u64)
@@ -387,9 +669,9 @@ pub proof fn spec_step_block_valid(n: u64)
         n >= 1,
         n <= (1u64 << 63),
     ensures
-        peak_valid(spec_step_block(n as nat)),
-        peak_end_excl(spec_step_block(n as nat)) == n as nat,
-        peak_subset(Peak { height: 0, start: (n - 1) as u64 }, spec_step_block(n as nat)),
+        block_valid(spec_step_block(n as nat)),
+        block_end_excl(spec_step_block(n as nat)) == n as nat,
+        block_subset(Block { height: 0, start: (n - 1) as u64 }, spec_step_block(n as nat)),
 {
     pow2_u64_shift(63);
     pow2_64_eq();

@@ -1,0 +1,120 @@
+# Twin Peaks known-answer test vectors (specification Appendix A).
+# Generated and checked by tests/vectors.rs. Do not edit by hand.
+# All byte strings are lowercase hex; integers are decimal.
+
+# Fixed domain keys (section 2.2)
+K_LEAF = 43e730345fbf33d380e17e2ed5dcb15f18e357dc5260e483b0c373f1c4682d52
+K_NODE = 36b40112b33b362037c30e56752ada6b5028ee5459eb5abc719b91888113b844
+K_UNWRITTEN = c05f2e289505e106fd132912a88dd76acfa9af5c8aee2fb3af8732e5b11bbad2
+K_PAD = 06f0200efcb77d3523da77c3ece09871fcc565f5132726a70c632698de848942
+K_SEQ = a68a4c1dd1868e02d4dec7793a71198a62abb91338407ebf6590072863ae8679
+K_GGM_L = 09b2ae21431fb721c4c1c700c8df1550e56932aa1d91c42f40887c9e05159f87
+K_GGM_R = 3842a51a3872936a82545bbbd663c90cb1237f32ab4932d45d9fadab93c9ce2b
+
+# Inputs
+app_domain = "twinpeaks-test-vectors"
+ed25519_secret_seed = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+K_root = f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff
+d[0] = a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0
+d[1] = a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+d[2] = a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2
+d[3] = a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3
+d[4] = a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4
+d[5] = a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+
+# Derived values for n = 6 (H = 3, unwritten = 2)
+K_SIGN = afffa977a3dd8177ee732c86ce1086f4f4c29fc2182cef172459618c45b40595
+author = 03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8
+seq_id = 555fba8a447b47356120ce0e02718629
+salt[0] = 7593ea8bbf6893412428be2cd6fa3be6
+salt[1] = 1c60b13e15531736f2cd4778f7d42121
+salt[2] = 7e6ea5060267dc43673fc447f1a7fa2a
+salt[3] = 276183f3d17597dd3f401bfbfbd52cfd
+salt[4] = 634b7557b7b2a2a2f5459d3215907602
+salt[5] = a89f5e04aa2fcc99a05aa3115340cc4e
+H(0,0) = be5238bd9f89dd7934d972a9f54184fe94be561caefad59c72b14620bf94bb9e
+H(0,1) = 67f58ba546a7fddd251ddef0002d8f8c95d4f76b800494489df3625f3b7c2f56
+H(0,2) = 5f5cfcd0a4f20a2684c6bfa8536a91c7f11dde93ad1ff9d822c794edea684515
+H(0,3) = 39c6ca930dca47c80fe61be8729318a7c136a6f5de2ad5c1484d6e02e0447ad5
+H(0,4) = 8ef5aec050613853fcf2b4079c6abf7d5ca753ef4fdef423e856e7dbd2455e4d
+H(0,5) = 46899ebbe93cf9501fa45f14795e743d9903cdbe5bcebc0fdb852fe45abe3d98
+pad_6 = 8eec0cb701ac0a92298e7f2c14539342
+U(pad_6,1,6) = 4eaec5c0934af6c85f2e7459b7cf9c4d015693a5d0dc7706831413bea848879c
+H(1,0) = 02280fb91773e24c2792ba9caa52ec42645189e6e7b31b55f8ff0e7a10e6ddd8
+H(1,2) = ff1172a66c6c3c4233a4161baa80d9e3659d013b300e618e6c0ced0791465ad8
+H(1,4) = 849567c56fbb80239ee6c6c9baf63b6ded3e1d7f806274807d12e3c4fab2cd8c
+H(2,0) = ba83c54d69d9a24dc58fb9c576dca8b510ce3dcc68673131e5d288205c08f742
+H(2,4) = 77f74f8747ada8b141616d6ecb0bd136eca63791ab59ab4e6edd85323cfe3a14
+R_6 = 09eb208d0fe40d069ba6af8fc94e3b2df33bf6d1bc8d4502ed296b8d38bae67b
+M = 111e1bfc0fbb3b1e7f4e079169913a84c6afd60ddea3790781fa2c7f5ba02da2
+sigma_6 = bd31d89fdb13f570c08d41e3f67a3774b3bab292873af58bda7d3cea64f0da5ad9ad5a8e7e64af48d115055d444c7db45000a6cd703a8957981887a5d9b9e20f
+
+# Loose proof for d[5] (section 4.2, loose form)
+loose.author = 03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8
+loose.seq_id = 555fba8a447b47356120ce0e02718629
+loose.height = 3
+loose.unwritten = 2
+loose.pad = 8eec0cb701ac0a92298e7f2c14539342
+loose.first_hidden = true
+loose.run_lengths = 5 1
+loose.seed_mode = LooseStep
+loose.seeds[0] = 080e1adbbe5ccec39ddc45885ad642b0
+loose.hashes[0] = ba83c54d69d9a24dc58fb9c576dca8b510ce3dcc68673131e5d288205c08f742
+loose.hashes[1] = 8ef5aec050613853fcf2b4079c6abf7d5ca753ef4fdef423e856e7dbd2455e4d
+loose.entries[0] = a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+loose.signature = bd31d89fdb13f570c08d41e3f67a3774b3bab292873af58bda7d3cea64f0da5ad9ad5a8e7e64af48d115055d444c7db45000a6cd703a8957981887a5d9b9e20f
+
+# Full-tree proof for d[0..6] (section 4.2, full tree)
+full.author = 03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8
+full.seq_id = 555fba8a447b47356120ce0e02718629
+full.height = 3
+full.unwritten = 2
+full.pad = 8eec0cb701ac0a92298e7f2c14539342
+full.first_hidden = false
+full.run_lengths = 6
+full.seed_mode = Prefix
+full.seeds[0] = 8f77fcbd2a7693ac1e6944caff29f745
+full.seeds[1] = 080e1adbbe5ccec39ddc45885ad642b0
+full.entries[0] = a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0
+full.entries[1] = a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+full.entries[2] = a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2
+full.entries[3] = a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3
+full.entries[4] = a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4
+full.entries[5] = a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+full.signature = bd31d89fdb13f570c08d41e3f67a3774b3bab292873af58bda7d3cea64f0da5ad9ad5a8e7e64af48d115055d444c7db45000a6cd703a8957981887a5d9b9e20f
+
+# Boundary slice of the full proof keeping leaves 3..6, redact = false (section 8.1)
+boundary.author = 03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8
+boundary.seq_id = 555fba8a447b47356120ce0e02718629
+boundary.height = 3
+boundary.unwritten = 2
+boundary.pad = 8eec0cb701ac0a92298e7f2c14539342
+boundary.first_hidden = true
+boundary.run_lengths = 3 3
+boundary.seed_mode = Prefix
+boundary.seeds[0] = 8f77fcbd2a7693ac1e6944caff29f745
+boundary.seeds[1] = 080e1adbbe5ccec39ddc45885ad642b0
+boundary.hashes[0] = 02280fb91773e24c2792ba9caa52ec42645189e6e7b31b55f8ff0e7a10e6ddd8
+boundary.hashes[1] = 5f5cfcd0a4f20a2684c6bfa8536a91c7f11dde93ad1ff9d822c794edea684515
+boundary.entries[0] = a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3
+boundary.entries[1] = a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4a4
+boundary.entries[2] = a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5
+boundary.signature = bd31d89fdb13f570c08d41e3f67a3774b3bab292873af58bda7d3cea64f0da5ad9ad5a8e7e64af48d115055d444c7db45000a6cd703a8957981887a5d9b9e20f
+
+# Redacted fork of the full proof keeping leaves 0..3, redact = true (section 8.1)
+redacted.author = 03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8
+redacted.seq_id = 555fba8a447b47356120ce0e02718629
+redacted.height = 3
+redacted.unwritten = 0
+redacted.pad = none
+redacted.first_hidden = false
+redacted.run_lengths = 3 5
+redacted.seed_mode = Revealed
+redacted.seeds[0] = 6c3f4f579fd8a9b352eb0064ccf63068
+redacted.seeds[1] = 7e6ea5060267dc43673fc447f1a7fa2a
+redacted.hashes[0] = 39c6ca930dca47c80fe61be8729318a7c136a6f5de2ad5c1484d6e02e0447ad5
+redacted.hashes[1] = 77f74f8747ada8b141616d6ecb0bd136eca63791ab59ab4e6edd85323cfe3a14
+redacted.entries[0] = a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0
+redacted.entries[1] = a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1
+redacted.entries[2] = a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2a2
+redacted.signature = bd31d89fdb13f570c08d41e3f67a3774b3bab292873af58bda7d3cea64f0da5ad9ad5a8e7e64af48d115055d444c7db45000a6cd703a8957981887a5d9b9e20f

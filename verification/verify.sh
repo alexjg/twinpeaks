@@ -16,6 +16,7 @@ if ! grep -Eq "^[[:space:]]*Version: ${expected//./\\.}$" <<< "$version"; then
 fi
 
 python3 "$root/verification/check_trusted.py"
+python3 "$root/verification/check_correspondence.py"
 
 echo "Verifying twinpeaks pure core with --no-cheating"
 "$verus_bin" --crate-type lib --edition 2024 --no-cheating --triggers-mode silent \

@@ -15,14 +15,14 @@ namespace TwinPeaks
     `hashPad K_root n = pad_n`, and application `Domain` separation on `hashSign` (binding
     `(domain, root, seqId, height)` without binding `n`). -/
 structure CryptoOps (Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type) where
-  hashLeaf      : Digest → Seed → Hash
+  hashLeaf      : Digest → Seed → SeqId → Hash
   hashNode      : Hash → Hash → Hash
   hashUnwritten : Seed → Nat → Nat → Hash
   hashPad       : Seed → Nat → Seed
   hashSign      : Domain → Hash → SeqId → Nat → Hash
   hashSeq       : Seed → SeqId
-  ggmLeft       : Seed → Nat → Nat → Seed
-  ggmRight      : Seed → Nat → Nat → Seed
+  ggmLeft       : Seed → SeqId → Nat → Nat → Seed
+  ggmRight      : Seed → SeqId → Nat → Nat → Seed
   pubOf         : PrivKey → PubKey
   validPub      : PubKey → Bool
   sign          : PrivKey → Hash → Sig
@@ -34,38 +34,39 @@ structure LawfulCrypto {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
   valid_pubOf : ∀ sk, ops.validPub (ops.pubOf sk) = true
   verify_sign : ∀ sk msg, ops.verify (ops.pubOf sk) msg (ops.sign sk msg) = true
 
-/-- Hash a written `(digest, salt)` leaf (§3.3). -/
+/-- Hash a written `(digest, salt)` leaf of the sequence `sid` (§3.3:
+    `BLAKE3_KEYED(K_LEAF, digest || salt || seq_id)`). -/
 def hashTreeLeaf {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) :
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId) :
     Digest × Seed → Hash :=
-  fun ds => ops.hashLeaf ds.1 ds.2
+  fun ds => ops.hashLeaf ds.1 ds.2 sid
 
 /-- Hash of the honest tree signed at written count `n` with padding pad `pad` (§3.3): walking
     top-down, the first node `(h, p)` lying wholly in `[n, ∞)` is a padding block (a block of
     `cover(n, 2^H - n)`) and hashes to `U(pad, h, p)`; every other node is a plain Merkle node
     or written leaf. Leaf values at indices `≥ n` are never hashed. -/
 def padTreeHash {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat) :
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId) (pad : Seed) (n : Nat) :
     {h p : Nat} → DyadicTree (Digest × Seed) h p → Hash
-  | 0, p, .leaf _ v => if n ≤ p then ops.hashUnwritten pad 0 p else hashTreeLeaf ops v
+  | 0, p, .leaf _ v => if n ≤ p then ops.hashUnwritten pad 0 p else hashTreeLeaf ops sid v
   | h + 1, p, .node l r =>
     if n ≤ p then ops.hashUnwritten pad (h + 1) p
-    else ops.hashNode (padTreeHash ops pad n l) (padTreeHash ops pad n r)
+    else ops.hashNode (padTreeHash ops sid pad n l) (padTreeHash ops sid pad n r)
 
 /-- A node wholly in `[n, ∞)` reached by `padTreeHash` is a padding block. -/
 theorem padTreeHash_of_le {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId) (pad : Seed) (n : Nat)
     {h p : Nat} (t : DyadicTree (Digest × Seed) h p) (hle : n ≤ p) :
-    padTreeHash ops pad n t = ops.hashUnwritten pad h p := by
+    padTreeHash ops sid pad n t = ops.hashUnwritten pad h p := by
   cases t with
   | leaf _ v => simp [padTreeHash, hle]
   | node l r => simp [padTreeHash, hle]
 
 /-- On a block wholly inside the written prefix `[0, n)`, `padTreeHash` is the plain Merkle hash. -/
 theorem padTreeHash_written {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId) (pad : Seed) (n : Nat)
     {h p : Nat} (t : DyadicTree (Digest × Seed) h p) (hle : p + 2 ^ h ≤ n) :
-    padTreeHash ops pad n t = treeHash (hashTreeLeaf ops) ops.hashNode t := by
+    padTreeHash ops sid pad n t = treeHash (hashTreeLeaf ops sid) ops.hashNode t := by
   induction t with
   | leaf p₀ v =>
     have hlt : ¬ n ≤ p₀ := by simp at hle; omega
@@ -91,9 +92,9 @@ theorem buildTree_congr {L : Type} (f g : Nat → L) (h p : Nat)
 
 /-- `padTreeHash` of a built tree only depends on the written leaves `[0, n)`. -/
 theorem padTreeHash_buildTree_congr {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n : Nat)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId) (pad : Seed) (n : Nat)
     (f g : Nat → Digest × Seed) (hfg : ∀ i, i < n → f i = g i) (h p : Nat) :
-    padTreeHash ops pad n (buildTree f h p) = padTreeHash ops pad n (buildTree g h p) := by
+    padTreeHash ops sid pad n (buildTree f h p) = padTreeHash ops sid pad n (buildTree g h p) := by
   induction h generalizing p with
   | zero =>
     by_cases hle : n ≤ p
@@ -130,14 +131,14 @@ theorem tilingEval_eq_buildTree {L Hash : Type}
     subtree and every block starting at or after `n` is maximal among aligned blocks inside
     `[n, E)`, then the tiling evaluates to `padTreeHash` of the whole tree. -/
 theorem tilingEval_eq_padTree {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (pad : Seed) (n E : Nat)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId) (pad : Seed) (n E : Nat)
     (f : Nat → Digest × Seed) {H P : Nat} {bs : List (Peak × Hash)} {root : Hash}
     (hev : TilingEval ops.hashNode H P bs root)
     (hP : 2 ^ H ∣ P) (hE : P + 2 ^ H ≤ E)
-    (hmatch : ∀ b x, (b, x) ∈ bs → x = padTreeHash ops pad n (buildTree f b.h b.p))
+    (hmatch : ∀ b x, (b, x) ∈ bs → x = padTreeHash ops sid pad n (buildTree f b.h b.p))
     (hmax : ∀ b x, (b, x) ∈ bs → n ≤ b.p → ∀ big : Peak, big.Aligned → n ≤ big.p →
       big.endExcl ≤ E → b.SubsetOf big → big.h ≤ b.h) :
-    root = padTreeHash ops pad n (buildTree f H P) := by
+    root = padTreeHash ops sid pad n (buildTree f H P) := by
   induction hev with
   | single h₀ P₀ x =>
     exact hmatch ⟨h₀, P₀⟩ x (List.mem_cons_self ..)
@@ -173,14 +174,14 @@ theorem tilingEval_sound_against_padTree {Domain Digest Hash Seed SeqId PubKey P
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (hNodeInj : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂)
     (hNodeNeU : ∀ l r s h p, ops.hashNode l r ≠ ops.hashUnwritten s h p)
-    (pad : Seed) (n : Nat)
+    (sid : SeqId) (pad : Seed) (n : Nat)
     {h P : Nat} (t : DyadicTree (Digest × Seed) h P)
     {bs : List (Peak × Hash)} {root : Hash}
     (hev : TilingEval ops.hashNode h P bs root)
-    (hroot : root = padTreeHash ops pad n t) :
+    (hroot : root = padTreeHash ops sid pad n t) :
     ∀ idx x, (⟨0, idx⟩, x) ∈ bs →
       ∃ v, (idx, v) ∈ treeLeaves t ∧
-        ((idx < n ∧ x = hashTreeLeaf ops v) ∨ x = ops.hashUnwritten pad 0 idx) := by
+        ((idx < n ∧ x = hashTreeLeaf ops sid v) ∨ x = ops.hashUnwritten pad 0 idx) := by
   induction t generalizing bs root with
   | leaf p₀ v =>
     cases hev with
@@ -205,7 +206,7 @@ theorem tilingEval_sound_against_padTree {Domain Digest Hash Seed SeqId PubKey P
         omega
       | split _ _ => exact absurd hroot' (hNodeNeU _ _ _ _ _)
     · change root = (if n ≤ p' then ops.hashUnwritten pad (h' + 1) p'
-          else ops.hashNode (padTreeHash ops pad n l) (padTreeHash ops pad n r)) at hroot
+          else ops.hashNode (padTreeHash ops sid pad n l) (padTreeHash ops sid pad n r)) at hroot
       simp only [hle, ↓reduceIte] at hroot
       cases hev with
       | single _ _ _ =>
@@ -230,14 +231,14 @@ theorem tilingEval_blocks_sound_against_padTree {Domain Digest Hash Seed SeqId P
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (hNodeInj : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂)
     (hNodeNeU : ∀ l r s h p, ops.hashNode l r ≠ ops.hashUnwritten s h p)
-    (pad : Seed) (n : Nat)
+    (sid : SeqId) (pad : Seed) (n : Nat)
     {h P : Nat} (t : DyadicTree (Digest × Seed) h P)
     {bs : List (Peak × Hash)} {root : Hash}
     (hev : TilingEval ops.hashNode h P bs root)
-    (hroot : root = padTreeHash ops pad n t) :
+    (hroot : root = padTreeHash ops sid pad n t) :
     ∀ b x, (b, x) ∈ bs →
       ∃ t' : DyadicTree (Digest × Seed) b.h b.p,
-        x = padTreeHash ops pad n t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves t := by
+        x = padTreeHash ops sid pad n t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves t := by
   induction t generalizing bs root with
   | leaf p₀ v =>
     cases hev with
@@ -259,7 +260,7 @@ theorem tilingEval_blocks_sound_against_padTree {Domain Digest Hash Seed SeqId P
           simpa [padTreeHash, hle] using hroot
         exact absurd hroot' (hNodeNeU _ _ _ _ _)
       · change _ = (if n ≤ p' then ops.hashUnwritten pad (h' + 1) p'
-            else ops.hashNode (padTreeHash ops pad n l) (padTreeHash ops pad n r)) at hroot
+            else ops.hashNode (padTreeHash ops sid pad n l) (padTreeHash ops sid pad n r)) at hroot
         simp only [hle, ↓reduceIte] at hroot
         rcases hNodeInj _ _ _ _ hroot with ⟨hr₁, hr₂⟩
         intro b x hmem
@@ -367,20 +368,20 @@ theorem unitBlocks_mem_iff {α : Type} (pos : Nat) (xs : List α) (b : Peak) (v 
         simp [Nat.add_assoc, Nat.add_comm 1 j]
 
 /-- Look up an ancestor `(anc, sAnc)` in `coverSeeds` containing `target` and derive `seed(target)`. -/
-def deriveFromCover {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+def deriveFromCover {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (coverSeeds : List (Peak × Seed)) (target : Peak) : Option Seed :=
   match coverSeeds.find? (fun bs => decide (target.h ≤ bs.1.h ∧ bs.1.p ≤ target.p ∧ target.endExcl ≤ bs.1.endExcl)) with
-  | some (anc, sAnc) => some (deriveSubseed ggmLeft ggmRight anc.h anc.p sAnc target.h target.p)
+  | some (anc, sAnc) => some (deriveSubseed ggmLeft ggmRight sid anc.h anc.p sAnc target.h target.p)
   | none => none
 
-theorem deriveFromCover_some_of_mem {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+theorem deriveFromCover_some_of_mem {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (coverSeeds : List (Peak × Seed)) (target anc : Peak) (sAnc : Seed)
     (hmem : (anc, sAnc) ∈ coverSeeds)
     (hle : target.h ≤ anc.h) (hsub : target.SubsetOf anc) :
     ∃ anc' sAnc', (anc', sAnc') ∈ coverSeeds ∧
       target.h ≤ anc'.h ∧ target.SubsetOf anc' ∧
-      deriveFromCover ggmLeft ggmRight coverSeeds target =
-        some (deriveSubseed ggmLeft ggmRight anc'.h anc'.p sAnc' target.h target.p) := by
+      deriveFromCover ggmLeft ggmRight sid coverSeeds target =
+        some (deriveSubseed ggmLeft ggmRight sid anc'.h anc'.p sAnc' target.h target.p) := by
   unfold deriveFromCover
   have hex : ∃ x ∈ coverSeeds,
       decide (target.h ≤ x.1.h ∧ x.1.p ≤ target.p ∧ target.endExcl ≤ x.1.endExcl) = true :=
@@ -396,16 +397,16 @@ theorem deriveFromCover_some_of_mem {Seed : Type} (ggmLeft ggmRight : Seed → N
       decide (target.h ≤ bs.1.h ∧ bs.1.p ≤ target.p ∧ target.endExcl ≤ bs.1.endExcl)) hfind)
     exact ⟨p.1, p.2, hpmem, hpcond.1, ⟨hpcond.2.1, hpcond.2.2⟩, rfl⟩
 
-theorem deriveFromCover_eq_root {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+theorem deriveFromCover_eq_root {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (coverSeeds : List (Peak × Seed)) (rootSeed : Seed) (target : Peak)
     (hroot : ∀ anc sAnc, (anc, sAnc) ∈ coverSeeds →
       anc.Aligned ∧ anc.endExcl ≤ 2 ^ 64 ∧
-      sAnc = deriveSubseed ggmLeft ggmRight 64 0 rootSeed anc.h anc.p)
+      sAnc = deriveSubseed ggmLeft ggmRight sid 64 0 rootSeed anc.h anc.p)
     (hres : ∃ anc sAnc, (anc, sAnc) ∈ coverSeeds ∧ target.h ≤ anc.h ∧ target.SubsetOf anc) :
-    deriveFromCover ggmLeft ggmRight coverSeeds target =
-      some (deriveSubseed ggmLeft ggmRight 64 0 rootSeed target.h target.p) := by
+    deriveFromCover ggmLeft ggmRight sid coverSeeds target =
+      some (deriveSubseed ggmLeft ggmRight sid 64 0 rootSeed target.h target.p) := by
   rcases hres with ⟨anc, sAnc, hmem, hle, hsub⟩
-  rcases deriveFromCover_some_of_mem ggmLeft ggmRight coverSeeds target anc sAnc hmem hle hsub with
+  rcases deriveFromCover_some_of_mem ggmLeft ggmRight sid coverSeeds target anc sAnc hmem hle hsub with
     ⟨anc', sAnc', hmem', hle', hsub', heq⟩
   rw [heq]
   rcases hroot anc' sAnc' hmem' with ⟨hal', hend', hs'⟩
@@ -417,21 +418,21 @@ theorem deriveFromCover_eq_root {Seed : Type} (ggmLeft ggmRight : Seed → Nat �
       dsimp [Peak.endExcl, Peak.size] at hend'; omega
     exact (Nat.pow_le_pow_iff_right (by omega : 1 < 2)).mp hle2
   have hroot_al : (Peak.mk 64 0).Aligned := Nat.dvd_zero _
-  rw [deriveSubseed_trans ggmLeft ggmRight ⟨64, 0⟩ anc' target rootSeed
+  rw [deriveSubseed_trans ggmLeft ggmRight sid ⟨64, 0⟩ anc' target rootSeed
       hroot_al hal' hle' hanc_le64 hsub' hroot_sub]
 
 /-- Stream salts across a list of `(Peak, Seed)` pairs. -/
-def expandBlockSeeds {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed) :
+def expandBlockSeeds {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId) :
     List (Peak × Seed) → List Seed
   | [] => []
   | (b, s) :: rest =>
-    streamBlockSalts ggmLeft ggmRight b.h b.p s ++ expandBlockSeeds ggmLeft ggmRight rest
+    streamBlockSalts ggmLeft ggmRight sid b.h b.p s ++ expandBlockSeeds ggmLeft ggmRight sid rest
 
-theorem expandBlockSeeds_length {Seed : Type}
-    (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+theorem expandBlockSeeds_length {Seed SeqId : Type}
+    (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (pos rem : Nat) (bs : List Peak) (bSeeds : List Seed)
     (ht : ValidTiling pos rem bs) (hlen : bSeeds.length = bs.length) :
-    (expandBlockSeeds ggmLeft ggmRight (bs.zip bSeeds)).length = rem := by
+    (expandBlockSeeds ggmLeft ggmRight sid (bs.zip bSeeds)).length = rem := by
   induction ht generalizing bSeeds with
   | nil _ =>
     cases bSeeds with
@@ -447,15 +448,15 @@ theorem expandBlockSeeds_length {Seed : Type}
       dsimp [Peak.size] at hle ⊢
       omega
 
-theorem expandBlockSeeds_getElem {Seed : Type}
-    (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+theorem expandBlockSeeds_getElem {Seed SeqId : Type}
+    (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (pos rem : Nat) (bs : List Peak) (bSeeds : List Seed)
     (ht : ValidTiling pos rem bs) (hlen : bSeeds.length = bs.length)
     (i : Nat) (hi : i < rem) :
     ∃ b s, (b, s) ∈ bs.zip bSeeds ∧ b.ContainsIndex (pos + i) ∧
-      (expandBlockSeeds ggmLeft ggmRight (bs.zip bSeeds))[i]'(by
-        rw [expandBlockSeeds_length ggmLeft ggmRight pos rem bs bSeeds ht hlen]; exact hi) =
-        deriveSubseed ggmLeft ggmRight b.h b.p s 0 (pos + i) := by
+      (expandBlockSeeds ggmLeft ggmRight sid (bs.zip bSeeds))[i]'(by
+        rw [expandBlockSeeds_length ggmLeft ggmRight sid pos rem bs bSeeds ht hlen]; exact hi) =
+        deriveSubseed ggmLeft ggmRight sid b.h b.p s 0 (pos + i) := by
   induction ht generalizing bSeeds i with
   | nil _ => omega
   | @cons p r b rest hp hal hle htail ih =>
@@ -468,8 +469,8 @@ theorem expandBlockSeeds_getElem {Seed : Type}
       · refine ⟨b, s, List.mem_cons_self .., ?_, ?_⟩
         · dsimp [Peak.ContainsIndex, Peak.endExcl, Peak.size]; omega
         · rw [List.getElem_append_left (by rw [streamBlockSalts_length]; exact hlt)]
-          rw [streamBlockSalts_getElem ggmLeft ggmRight b.h b.p s i hlt, hp]
-      · have hlenHead : (streamBlockSalts ggmLeft ggmRight b.h b.p s).length = b.size :=
+          rw [streamBlockSalts_getElem ggmLeft ggmRight sid b.h b.p s i hlt, hp]
+      · have hlenHead : (streamBlockSalts ggmLeft ggmRight sid b.h b.p s).length = b.size :=
           streamBlockSalts_length ..
         have hi' : i - b.size < r - b.size := by dsimp [Peak.size] at hlt hle ⊢; omega
         rcases ih sRest hlen (i - b.size) hi' with ⟨b', s', hmem', hcont', hget'⟩
@@ -524,27 +525,27 @@ theorem mapOption_getElem {α β : Type} (f : α → Option β) (xs : List α) (
 
 /-- Derive (under `wideCover = some cov`) or consume (under `wideCover = none`) block seeds for
     a revealed run's cover blocks `bs`. -/
-def obtainBlockSeeds {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+def obtainBlockSeeds {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (wideCover : Option (List (Peak × Seed)))
     (bs : List Peak) (seeds : List Seed) : Option (List Seed × List Seed) :=
   match wideCover with
   | some cov =>
-    match mapOption (deriveFromCover ggmLeft ggmRight cov) bs with
+    match mapOption (deriveFromCover ggmLeft ggmRight sid cov) bs with
     | some bSeeds => some (bSeeds, seeds)
     | none => none
   | none =>
     if seeds.length < bs.length then none
     else some (seeds.take bs.length, seeds.drop bs.length)
 
-theorem obtainBlockSeeds_length {Seed : Type} (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+theorem obtainBlockSeeds_length {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (wideCover : Option (List (Peak × Seed)))
     (bs : List Peak) (seeds bSeeds remSeeds : List Seed)
-    (h : obtainBlockSeeds ggmLeft ggmRight wideCover bs seeds = some (bSeeds, remSeeds)) :
+    (h : obtainBlockSeeds ggmLeft ggmRight sid wideCover bs seeds = some (bSeeds, remSeeds)) :
     bSeeds.length = bs.length := by
   unfold obtainBlockSeeds at h
   cases wideCover with
   | some cov =>
-    cases hm : mapOption (deriveFromCover ggmLeft ggmRight cov) bs with
+    cases hm : mapOption (deriveFromCover ggmLeft ggmRight sid cov) bs with
     | none => simp [hm] at h
     | some res =>
       simp only [hm, Option.some.injEq, Prod.mk.injEq] at h
@@ -568,7 +569,7 @@ structure ParseResult (Hash DigestRef Seed : Type) where
 
 /-- Parse and hash all runs over `[0, n)` left-to-right (§5 Step 5). -/
 def parseRuns {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId)
     (resolve : DigestRef → Digest)
     (wideCover : Option (List (Peak × Seed)))
     (pos : Nat) :
@@ -583,13 +584,13 @@ def parseRuns {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type
       let curHashes := hashes.take bs.length
       let remHashes := hashes.drop bs.length
       let curBlocks := bs.zip curHashes
-      match parseRuns ops resolve wideCover (pos + c) rest seeds remHashes entries with
+      match parseRuns ops sid resolve wideCover (pos + c) rest seeds remHashes entries with
       | none => none
       | some tail =>
         some { tail with blocks := curBlocks ++ tail.blocks }
   | (false, c) :: rest, seeds, hashes, entries =>
     let bs := cover pos c
-    match obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover bs seeds with
+    match obtainBlockSeeds ops.ggmLeft ops.ggmRight sid wideCover bs seeds with
     | none => none
     | some (bSeeds, remSeeds) =>
       if entries.length < c then none
@@ -597,12 +598,12 @@ def parseRuns {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type
         let curEntries := entries.take c
         let remEntries := entries.drop c
         let curCov := bs.zip bSeeds
-        let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight curCov
+        let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight sid curCov
         let pairs := curEntries.zip salts
-        let leafHashes := pairs.map (fun rs => ops.hashLeaf (resolve rs.1) rs.2)
+        let leafHashes := pairs.map (fun rs => ops.hashLeaf (resolve rs.1) rs.2 sid)
         let curBlocks := unitBlocks pos leafHashes
         let curRevealed := (unitBlocks pos pairs).map (fun x => (x.1.p, x.2.1, x.2.2))
-        match parseRuns ops resolve wideCover (pos + c) rest remSeeds hashes remEntries with
+        match parseRuns ops sid resolve wideCover (pos + c) rest remSeeds hashes remEntries with
         | none => none
         | some tail =>
           some {
@@ -612,14 +613,15 @@ def parseRuns {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type
             revealedCover := curCov ++ tail.revealedCover
           }
 
-/-- Steps 1–3 of §5 Stateless Verification (public key, tree bounds, run sum = `n`, and the
-    padding pad present iff `unwritten > 0`). -/
+/-- Steps 1–3 of §5 Stateless Verification (public key, tree bounds, minimal height
+    `height = treeHeight n`, run sum = `n`, and the padding pad present iff `unwritten > 0`). -/
 def headerChecksOk {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig) : Bool :=
   ops.validPub proof.author &&
   decide (proof.height < 64) &&
   decide (proof.unwritten < 2 ^ proof.height) &&
+  (proof.height == treeHeight (2 ^ proof.height - proof.unwritten)) &&
   !proof.runLengths.isEmpty &&
   proof.runLengths.all (fun c => decide (1 ≤ c)) &&
   (sumLengths proof.runLengths == 2 ^ proof.height - proof.unwritten) &&
@@ -640,8 +642,18 @@ theorem headerChecksOk_unpack {Domain Digest Hash Seed SeqId PubKey PrivKey Sig 
   unfold headerChecksOk at h
   simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Bool.not_eq_true',
     List.isEmpty_eq_false_iff, List.all_eq_true] at h
-  rcases h with ⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, h4⟩, h5⟩, h6⟩, h7⟩, _⟩
+  rcases h with ⟨⟨⟨⟨⟨⟨⟨⟨h1, h2⟩, h3⟩, _⟩, h4⟩, h5⟩, h6⟩, h7⟩, _⟩
   exact ⟨h1, h2, h3, h4, h5, h6, h7⟩
+
+/-- The header check requires the minimal height for the span (§5 Step 2), in every seed mode. -/
+theorem headerChecksOk_height {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (h : headerChecksOk ops proof = true) :
+    proof.height = treeHeight (2 ^ proof.height - proof.unwritten) := by
+  unfold headerChecksOk at h
+  simp only [Bool.and_eq_true, beq_iff_eq] at h
+  exact h.1.1.1.1.1.2
 
 /-- The padding pad accepted by the header check is present iff `unwritten > 0` (§5 Step 2). -/
 theorem headerChecksOk_pad {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
@@ -668,7 +680,7 @@ def wideCoverForProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
   | .looseStep =>
     match proof.seeds with
     | [sStep] =>
-      if proof.height == treeHeight n && proof.entries.length == 1 &&
+      if proof.entries.length == 1 &&
          (if n == 1 then
             !proof.firstHidden && proof.runLengths == [1] && proof.hashes.isEmpty
           else
@@ -750,12 +762,12 @@ theorem mkPad_isSome {Seed : Type} (unwritten : Nat) (pad : Seed) :
     honest padded root. -/
 theorem feedBlocks_honest_root {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (pad : Seed) (f : Nat → Digest × Seed) (n H : Nat) (hle : n ≤ 2 ^ H)
+    (sid : SeqId) (pad : Seed) (f : Nat → Digest × Seed) (n H : Nat) (hle : n ≤ 2 ^ H) (hH : H < 64)
     (W : List (Peak × Hash)) (hW : ValidTiling 0 n (W.map Prod.fst))
-    (hWx : ∀ b x, (b, x) ∈ W → x = treeHash (hashTreeLeaf ops) ops.hashNode (buildTree f b.h b.p)) :
+    (hWx : ∀ b x, (b, x) ∈ W → x = treeHash (hashTreeLeaf ops sid) ops.hashNode (buildTree f b.h b.p)) :
     feedBlocks ops.hashNode [] ((W ++ unwrittenBlocks ops (some pad) n (2 ^ H - n)).map
         fun bh => (bh.1.h, bh.2)) =
-      [(H, padTreeHash ops pad n (buildSequenceTree f H))] := by
+      [(H, padTreeHash ops sid pad n (buildSequenceTree f H))] := by
   let allB := W ++ unwrittenBlocks ops (some pad) n (2 ^ H - n)
   have htU : ValidTiling (0 + n) (2 ^ H - n) ((unwrittenBlocks ops (some pad) n (2 ^ H - n)).map Prod.fst) := by
     simpa [Nat.zero_add] using unwrittenBlocks_validTiling ops (some pad) n (2 ^ H - n) (Or.inl rfl)
@@ -763,20 +775,20 @@ theorem feedBlocks_honest_root {Domain Digest Hash Seed SeqId PubKey PrivKey Sig
     have h1 := ValidTiling.append hW htU
     rw [show n + (2 ^ H - n) = 2 ^ H by omega] at h1
     simpa [allB, List.map_append] using h1
-  rcases validTiling_exists_eval ops.hashNode H 0 (Nat.dvd_zero _) allB htAll with ⟨r, hev, hfb⟩
+  rcases validTiling_exists_eval ops.hashNode H 0 hH (Nat.dvd_zero _) allB htAll with ⟨r, hev, hfb⟩
   change feedBlocks ops.hashNode [] (allB.map fun bh => (bh.1.h, bh.2)) = _
   rw [hfb]
-  have hroot := tilingEval_eq_padTree ops pad n (2 ^ H) f hev (Nat.dvd_zero _) (by omega)
+  have hroot := tilingEval_eq_padTree ops sid pad n (2 ^ H) f hev (Nat.dvd_zero _) (by omega)
     (by
       intro b x hm
       rcases List.mem_append.mp hm with hw | hu
       · rw [hWx b x hw]
         have hbnd := hW.mem_bounds (List.mem_map_of_mem (f := Prod.fst) hw)
-        exact (padTreeHash_written ops pad n _ (by dsimp [Peak.endExcl, Peak.size] at hbnd; omega)).symm
+        exact (padTreeHash_written ops sid pad n _ (by dsimp [Peak.endExcl, Peak.size] at hbnd; omega)).symm
       · simp only [unwrittenBlocks, List.mem_map, Prod.mk.injEq] at hu
         rcases hu with ⟨b', hb', rfl, rfl⟩
         have hbnd := (cover_validTiling n (2 ^ H - n)).mem_bounds hb'
-        exact (padTreeHash_of_le ops pad n _ hbnd.2.1).symm)
+        exact (padTreeHash_of_le ops sid pad n _ hbnd.2.1).symm)
     (by
       intro b x hm hnb big hbig_al hbig_lo hbig_hi hsub
       rcases List.mem_append.mp hm with hw | hu
@@ -803,7 +815,7 @@ def verifyProofDetail {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRe
     | some (wideCover, initSeeds) =>
       let n := 2 ^ proof.height - proof.unwritten
       let runs := expandRuns proof.firstHidden proof.runLengths
-      match parseRuns ops resolve wideCover 0 runs initSeeds proof.hashes proof.entries with
+      match parseRuns ops proof.seqId resolve wideCover 0 runs initSeeds proof.hashes proof.entries with
       | none => none
       | some parsed =>
         if !parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty then
@@ -833,16 +845,16 @@ def verifyProof {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Ty
 /-! ### Core Lemmas on `parseRuns` -/
 
 theorem parseRuns_validTiling {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId)
     (resolve : DigestRef → Digest)
     (wideCover : Option (List (Peak × Seed)))
     (pos : Nat) (runs : List (Bool × Nat))
     (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
     (res : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve wideCover pos runs seeds hashes entries = some res) :
+    (hp : parseRuns ops sid resolve wideCover pos runs seeds hashes entries = some res) :
     ValidTiling pos (runs.foldr (fun rc acc => rc.2 + acc) 0) (res.blocks.map Prod.fst) ∧
       ∀ idx r salt, (idx, r, salt) ∈ res.revealed →
-        (⟨0, idx⟩, ops.hashLeaf (resolve r) salt) ∈ res.blocks := by
+        (⟨0, idx⟩, ops.hashLeaf (resolve r) salt sid) ∈ res.blocks := by
   induction runs generalizing pos seeds hashes entries res with
   | nil =>
     dsimp [parseRuns] at hp
@@ -857,7 +869,7 @@ theorem parseRuns_validTiling {Domain Digest Hash Seed SeqId PubKey PrivKey Sig 
       split at hp
       · cases hp
       · next hlen_ok =>
-        cases hrec : parseRuns ops resolve wideCover (pos + c) rest seeds
+        cases hrec : parseRuns ops sid resolve wideCover (pos + c) rest seeds
             (hashes.drop (cover pos c).length) entries with
         | none => simp [hrec] at hp
         | some tail =>
@@ -878,7 +890,7 @@ theorem parseRuns_validTiling {Domain Digest Hash Seed SeqId PubKey PrivKey Sig 
             exact List.mem_append_right _ (hrevTail idx r salt hm)
     | false =>
       dsimp [parseRuns] at hp
-      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover (cover pos c) seeds with
+      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight sid wideCover (cover pos c) seeds with
       | none => simp [hobs] at hp
       | some bsPair =>
         rcases bsPair with ⟨bSeeds, remSeeds⟩
@@ -886,30 +898,30 @@ theorem parseRuns_validTiling {Domain Digest Hash Seed SeqId PubKey PrivKey Sig 
         split at hp
         · cases hp
         · next hlenE =>
-          cases hrec : parseRuns ops resolve wideCover (pos + c) rest remSeeds hashes
+          cases hrec : parseRuns ops sid resolve wideCover (pos + c) rest remSeeds hashes
               (entries.drop c) with
           | none => simp [hrec] at hp
           | some tail =>
             simp only [hrec, Option.some.injEq] at hp
             subst hp
             rcases ih (pos + c) remSeeds hashes (entries.drop c) tail hrec with ⟨htTail, hrevTail⟩
-            have hbLen := obtainBlockSeeds_length ops.ggmLeft ops.ggmRight wideCover
+            have hbLen := obtainBlockSeeds_length ops.ggmLeft ops.ggmRight sid wideCover
               (cover pos c) seeds bSeeds remSeeds hobs
-            have hsaltsLen : (expandBlockSeeds ops.ggmLeft ops.ggmRight
+            have hsaltsLen : (expandBlockSeeds ops.ggmLeft ops.ggmRight sid
                 ((cover pos c).zip bSeeds)).length = c :=
-              expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c (cover pos c) bSeeds
+              expandBlockSeeds_length ops.ggmLeft ops.ggmRight sid pos c (cover pos c) bSeeds
                 (cover_validTiling pos c) hbLen
             have hcurELen : (entries.take c).length = c := by rw [List.length_take]; omega
             have hpairsLen : ((entries.take c).zip
-                (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds))).length = c := by
+                (expandBlockSeeds ops.ggmLeft ops.ggmRight sid ((cover pos c).zip bSeeds))).length = c := by
               rw [List.length_zip, hcurELen, hsaltsLen, Nat.min_self]
             refine ⟨?_, ?_⟩
             · dsimp only [List.foldr]
               rw [List.map_append]
               have hcurTiling := unitBlocks_validTiling pos
                 (((entries.take c).zip
-                  (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds))).map
-                  (fun rs => ops.hashLeaf (resolve rs.1) rs.2))
+                  (expandBlockSeeds ops.ggmLeft ops.ggmRight sid ((cover pos c).zip bSeeds))).map
+                  (fun rs => ops.hashLeaf (resolve rs.1) rs.2 sid))
               rw [List.length_map, hpairsLen] at hcurTiling
               exact ValidTiling.append hcurTiling htTail
             · intro idx r salt hm
@@ -928,13 +940,13 @@ theorem parseRuns_validTiling {Domain Digest Hash Seed SeqId PubKey PrivKey Sig 
               · exact List.mem_append_right _ (hrevTail idx r salt htail_m)
 
 theorem parseRuns_revealed_entries {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId)
     (resolve : DigestRef → Digest)
     (wideCover : Option (List (Peak × Seed)))
     (pos : Nat) (runs : List (Bool × Nat))
     (seeds : List Seed) (hashes : List Hash) (entries : List DigestRef)
     (res : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve wideCover pos runs seeds hashes entries = some res)
+    (hp : parseRuns ops sid resolve wideCover pos runs seeds hashes entries = some res)
     (hempty : res.remEntries = []) :
     res.revealed.map (fun t => t.2.1) = entries := by
   induction runs generalizing pos seeds hashes entries res with
@@ -947,7 +959,7 @@ theorem parseRuns_revealed_entries {Domain Digest Hash Seed SeqId PubKey PrivKey
       dsimp [parseRuns] at hp
       split at hp
       · cases hp
-      · cases hrec : parseRuns ops resolve wideCover (pos + c) rest seeds
+      · cases hrec : parseRuns ops sid resolve wideCover (pos + c) rest seeds
             (hashes.drop (cover pos c).length) entries with
         | none => simp [hrec] at hp
         | some tail =>
@@ -955,7 +967,7 @@ theorem parseRuns_revealed_entries {Domain Digest Hash Seed SeqId PubKey PrivKey
           exact ih (pos + c) seeds _ entries tail hrec hempty
     | false =>
       dsimp [parseRuns] at hp
-      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover (cover pos c) seeds with
+      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight sid wideCover (cover pos c) seeds with
       | none => simp [hobs] at hp
       | some bsPair =>
         rcases bsPair with ⟨bSeeds, remSeeds⟩
@@ -963,22 +975,22 @@ theorem parseRuns_revealed_entries {Domain Digest Hash Seed SeqId PubKey PrivKey
         split at hp
         · cases hp
         · next hlenE =>
-          cases hrec : parseRuns ops resolve wideCover (pos + c) rest remSeeds hashes
+          cases hrec : parseRuns ops sid resolve wideCover (pos + c) rest remSeeds hashes
               (entries.drop c) with
           | none => simp [hrec] at hp
           | some tail =>
             simp only [hrec, Option.some.injEq] at hp; subst hp
             have htail_eq := ih (pos + c) remSeeds hashes (entries.drop c) tail hrec hempty
-            have hbLen := obtainBlockSeeds_length ops.ggmLeft ops.ggmRight wideCover
+            have hbLen := obtainBlockSeeds_length ops.ggmLeft ops.ggmRight sid wideCover
               (cover pos c) seeds bSeeds remSeeds hobs
-            have hsaltsLen : (expandBlockSeeds ops.ggmLeft ops.ggmRight
+            have hsaltsLen : (expandBlockSeeds ops.ggmLeft ops.ggmRight sid
                 ((cover pos c).zip bSeeds)).length = c :=
-              expandBlockSeeds_length ops.ggmLeft ops.ggmRight pos c (cover pos c) bSeeds
+              expandBlockSeeds_length ops.ggmLeft ops.ggmRight sid pos c (cover pos c) bSeeds
                 (cover_validTiling pos c) hbLen
             have hcurELen : (entries.take c).length = c := by rw [List.length_take]; omega
             have hcur_map :
                 ((unitBlocks pos ((entries.take c).zip
-                  (expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover pos c).zip bSeeds)))).map
+                  (expandBlockSeeds ops.ggmLeft ops.ggmRight sid ((cover pos c).zip bSeeds)))).map
                   (fun x => (x.1.p, x.2.1, x.2.2))).map (fun t => t.2.1) = entries.take c := by
               rw [List.map_map]
               have hunit_snd : ∀ (p0 : Nat) (xs : List (DigestRef × Seed)),
@@ -1000,10 +1012,13 @@ theorem parseRuns_revealed_entries {Domain Digest Hash Seed SeqId PubKey PrivKey
 structure CollisionResistant {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) : Prop where
   node_inj : ∀ l₁ r₁ l₂ r₂, ops.hashNode l₁ r₁ = ops.hashNode l₂ r₂ → l₁ = l₂ ∧ r₁ = r₂
-  leaf_inj : ∀ d₁ s₁ d₂ s₂, ops.hashLeaf d₁ s₁ = ops.hashLeaf d₂ s₂ → d₁ = d₂ ∧ s₁ = s₂
-  leaf_ne_unwritten : ∀ d s pad h p, ops.hashLeaf d s ≠ ops.hashUnwritten pad h p
+  leaf_inj : ∀ sid d₁ s₁ d₂ s₂, ops.hashLeaf d₁ s₁ sid = ops.hashLeaf d₂ s₂ sid → d₁ = d₂ ∧ s₁ = s₂
+  leaf_ne_unwritten : ∀ d s sid pad h p, ops.hashLeaf d s sid ≠ ops.hashUnwritten pad h p
   node_ne_unwritten : ∀ l r pad h p, ops.hashNode l r ≠ ops.hashUnwritten pad h p
-  sign_inj : ∀ dom₁ r₁ s₁ h₁ dom₂ r₂ s₂ h₂,
+  /-- Injectivity of the signed-message hash, for heights that fit the message's one-octet
+      height field (design/spec.md `BE1`); `h` and `h + 256` encode identically, so
+      injectivity over all naturals would not hold even for an ideal hash. -/
+  sign_inj : ∀ dom₁ r₁ s₁ h₁ dom₂ r₂ s₂ h₂, h₁ < 256 → h₂ < 256 →
     ops.hashSign dom₁ r₁ s₁ h₁ = ops.hashSign dom₂ r₂ s₂ h₂ →
       dom₁ = dom₂ ∧ r₁ = r₂ ∧ s₁ = s₂ ∧ h₁ = h₂
 
@@ -1017,6 +1032,14 @@ structure SignedTree (Domain Digest Hash Seed SeqId PubKey : Type) where
   pad    : Seed
   tree   : DyadicTree (Digest × Seed) height 0
   hn_le  : n ≤ 2 ^ height
+  /-- The height fits the signed message's one-octet height field (design/spec.md `BE1`).
+      This is a well-formedness condition of the message encoding, not an assumption about
+      honest writers: the signed message has exactly one octet for the height, so a signed
+      message with a larger height does not exist. A signer that signs a tree whose height
+      byte is in 64..255 is still covered: the verifier rejects heights ≥ 64, and
+      `CollisionResistant.sign_inj` separates that message from every message a verifier
+      computes. -/
+  height_lt_256 : height < 256
 
 /-- EUF-CMA unforgeability of signatures relative to `signedTrees`. -/
 def EufCma {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
@@ -1027,7 +1050,7 @@ def EufCma {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     ops.verify pk msg sig = true →
     ∃ st ∈ signedTrees,
       st.author = pk ∧
-      msg = ops.hashSign st.domain (padTreeHash ops st.pad st.n st.tree)
+      msg = ops.hashSign st.domain (padTreeHash ops st.seqId st.pad st.n st.tree)
               st.seqId st.height
 
 /-- **§9.1 Verification Soundness, Block Form:** `verifyProof_sound`, plus: every block
@@ -1049,15 +1072,15 @@ theorem verifyProof_sound_blocks
       st.author = proof.author ∧
       st.seqId = proof.seqId ∧
       st.height = proof.height ∧
-      root = padTreeHash ops st.pad st.n st.tree ∧
+      root = padTreeHash ops st.seqId st.pad st.n st.tree ∧
       (∀ idx r salt, (idx, r, salt) ∈ revealed →
         idx < st.n ∧ (idx, (resolve r, salt)) ∈ treeLeaves st.tree) ∧
       ∀ wc init parsed, wideCoverForProof proof = some (wc, init) →
-        parseRuns ops resolve wc 0 (expandRuns proof.firstHidden proof.runLengths) init
+        parseRuns ops proof.seqId resolve wc 0 (expandRuns proof.firstHidden proof.runLengths) init
           proof.hashes proof.entries = some parsed →
         ∀ b x, (b, x) ∈ parsed.blocks →
           ∃ t' : DyadicTree (Digest × Seed) b.h b.p,
-            x = padTreeHash ops st.pad st.n t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves st.tree := by
+            x = padTreeHash ops st.seqId st.pad st.n t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves st.tree := by
   unfold verifyProofDetail at hver
   cases hhdr : headerChecksOk ops proof with
   | false => simp [hhdr] at hver
@@ -1069,7 +1092,7 @@ theorem verifyProof_sound_blocks
     | some wcPair =>
       rcases wcPair with ⟨wideCover, initSeeds⟩
       simp only [hwc] at hver
-      cases hpr : parseRuns ops resolve wideCover 0
+      cases hpr : parseRuns ops proof.seqId resolve wideCover 0
           (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries with
       | none => simp [hpr] at hver
       | some parsed =>
@@ -1097,14 +1120,14 @@ theorem verifyProof_sound_blocks
                 simp only [Bool.and_eq_true, beq_iff_eq] at hcond
                 rcases hcond with ⟨rfl, hsig⟩
                 rcases heuf proof.author _ proof.signature hpub hsig with ⟨st, hst_mem, hst_auth, hmsg⟩
-                rcases hcr.sign_inj _ _ _ _ _ _ _ _ hmsg with ⟨hdom, hroot_eq, hseq, hheq⟩
-                rcases st with ⟨sdom, sauth, sseq, sn, sh, spad, stree, shn⟩
+                rcases hcr.sign_inj _ _ _ _ _ _ _ _ (by omega) st.height_lt_256 hmsg with ⟨hdom, hroot_eq, hseq, hheq⟩
+                rcases st with ⟨sdom, sauth, sseq, sn, sh, spad, stree, shn, shlt⟩
                 dsimp at hdom hroot_eq hseq hheq hst_auth
                 subst hdom; subst hseq; subst hheq
-                refine ⟨⟨domain, sauth, proof.seqId, sn, proof.height, spad, stree, shn⟩, hst_mem, rfl, hst_auth, rfl, rfl, hroot_eq, ?_⟩
+                refine ⟨⟨domain, sauth, proof.seqId, sn, proof.height, spad, stree, shn, shlt⟩, hst_mem, rfl, hst_auth, rfl, rfl, hroot_eq, ?_⟩
                 let n := 2 ^ proof.height - proof.unwritten
                 let allBlocks := parsed.blocks ++ unwrittenBlocks ops proof.pad n proof.unwritten
-                rcases parseRuns_validTiling ops resolve wideCover 0
+                rcases parseRuns_validTiling ops proof.seqId resolve wideCover 0
                     (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries
                     parsed hpr with ⟨htParsed, hrevMem⟩
                 rw [sumLengths_expandRuns, hsum] at htParsed
@@ -1115,22 +1138,22 @@ theorem verifyProof_sound_blocks
                   have heqSize : n + proof.unwritten = 2 ^ proof.height := by dsimp [n]; omega
                   rw [heqSize] at htApp
                   simpa [allBlocks, List.map_append] using htApp
-                rcases validTiling_exists_eval ops.hashNode proof.height 0 (Nat.dvd_zero _) allBlocks htAll with
+                rcases validTiling_exists_eval ops.hashNode proof.height 0 hh64 (Nat.dvd_zero _) allBlocks htAll with
                   ⟨evalRoot, heval, hfb_eval⟩
                 change feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) = [(proof.height, root)] at hstk
                 rw [hstk] at hfb_eval
                 injection hfb_eval with hhead_eq
                 injection hhead_eq with _ hroot_match
-                have heval_eq : evalRoot = padTreeHash ops spad sn stree := by
+                have heval_eq : evalRoot = padTreeHash ops proof.seqId spad sn stree := by
                   rw [← hroot_match, hroot_eq]
                 have hsound := tilingEval_sound_against_padTree ops hcr.node_inj hcr.node_ne_unwritten
-                  spad sn stree heval heval_eq
+                  proof.seqId spad sn stree heval heval_eq
                 have hblocks : ∀ wc init parsed', wideCoverForProof proof = some (wc, init) →
-                    parseRuns ops resolve wc 0 (expandRuns proof.firstHidden proof.runLengths) init
+                    parseRuns ops proof.seqId resolve wc 0 (expandRuns proof.firstHidden proof.runLengths) init
                       proof.hashes proof.entries = some parsed' →
                     ∀ b x, (b, x) ∈ parsed'.blocks →
                       ∃ t' : DyadicTree (Digest × Seed) b.h b.p,
-                        x = padTreeHash ops spad sn t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves stree := by
+                        x = padTreeHash ops proof.seqId spad sn t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves stree := by
                   intro wc init parsed' hwc' hpr' b x hbx
                   rw [hwc] at hwc'
                   simp only [Option.some.injEq, Prod.mk.injEq] at hwc'
@@ -1139,17 +1162,17 @@ theorem verifyProof_sound_blocks
                   simp only [Option.some.injEq] at hpr'
                   subst hpr'
                   exact tilingEval_blocks_sound_against_padTree ops hcr.node_inj hcr.node_ne_unwritten
-                    spad sn stree heval heval_eq b x (List.mem_append_left _ hbx)
+                    proof.seqId spad sn stree heval heval_eq b x (List.mem_append_left _ hbx)
                 refine ⟨?_, fun wc init parsed' hwc' => hblocks wc init parsed' (hwc.trans hwc')⟩
                 intro idx ref salt hrm
-                have hblkMem : (⟨0, idx⟩, ops.hashLeaf (resolve ref) salt) ∈ allBlocks :=
+                have hblkMem : (⟨0, idx⟩, ops.hashLeaf (resolve ref) salt proof.seqId) ∈ allBlocks :=
                   List.mem_append_left _ (hrevMem idx ref salt hrm)
-                rcases hsound idx (ops.hashLeaf (resolve ref) salt) hblkMem with
+                rcases hsound idx (ops.hashLeaf (resolve ref) salt proof.seqId) hblkMem with
                   ⟨⟨d₀, s₀⟩, hleaf_in, ⟨hlt_n, hsub_hash⟩ | hpad_hash⟩
                 · dsimp [hashTreeLeaf] at hsub_hash
-                  rcases hcr.leaf_inj (resolve ref) salt d₀ s₀ hsub_hash with ⟨rfl, rfl⟩
+                  rcases hcr.leaf_inj proof.seqId (resolve ref) salt d₀ s₀ hsub_hash with ⟨rfl, rfl⟩
                   exact ⟨hlt_n, hleaf_in⟩
-                · exact absurd hpad_hash (hcr.leaf_ne_unwritten _ _ _ _ _)
+                · exact absurd hpad_hash (hcr.leaf_ne_unwritten _ _ _ _ _ _)
               · simp [hcond] at hver
 
 /-- **§9.1 Verification Soundness Theorem:**
@@ -1171,7 +1194,7 @@ theorem verifyProof_sound
       st.author = proof.author ∧
       st.seqId = proof.seqId ∧
       st.height = proof.height ∧
-      root = padTreeHash ops st.pad st.n st.tree ∧
+      root = padTreeHash ops st.seqId st.pad st.n st.tree ∧
       ∀ idx r salt, (idx, r, salt) ∈ revealed →
         idx < st.n ∧ (idx, (resolve r, salt)) ∈ treeLeaves st.tree := by
   rcases verifyProof_sound_blocks ops hcr signedTrees heuf domain proof resolve root revealed hver with
@@ -1203,19 +1226,19 @@ def mkFullTreeProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
     reproduces `padTreeHash (buildSequenceTree leafFn H)`. -/
 theorem unitBlocks_match_sequenceTree {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (pad : Seed) (leafFn : Nat → Digest × Seed) (n H : Nat) (hle : n ≤ 2 ^ H)
+    (sid : SeqId) (pad : Seed) (leafFn : Nat → Digest × Seed) (n H : Nat) (hle : n ≤ 2 ^ H) (hH : H < 64)
     (leaves : List (Digest × Seed))
     (hlen : leaves.length = n)
     (hget : ∀ i (hi : i < n), leaves[i]'(by omega) = leafFn i) :
-    let leafBlocks := unitBlocks 0 (leaves.map fun ds => ops.hashLeaf ds.1 ds.2)
+    let leafBlocks := unitBlocks 0 (leaves.map fun ds => ops.hashLeaf ds.1 ds.2 sid)
     let allBlocks := leafBlocks ++ unwrittenBlocks ops (some pad) n (2 ^ H - n)
     feedBlocks ops.hashNode [] (allBlocks.map fun bh => (bh.1.h, bh.2)) =
-      [(H, padTreeHash ops pad n (buildSequenceTree leafFn H))] := by
+      [(H, padTreeHash ops sid pad n (buildSequenceTree leafFn H))] := by
   intro leafBlocks allBlocks
   have htLeaf : ValidTiling 0 n (leafBlocks.map Prod.fst) := by
-    have := unitBlocks_validTiling 0 (leaves.map fun ds => ops.hashLeaf ds.1 ds.2)
+    have := unitBlocks_validTiling 0 (leaves.map fun ds => ops.hashLeaf ds.1 ds.2 sid)
     simpa [leafBlocks, List.length_map, hlen] using this
-  refine feedBlocks_honest_root ops pad leafFn n H hle leafBlocks htLeaf ?_
+  refine feedBlocks_honest_root ops sid pad leafFn n H hle hH leafBlocks htLeaf ?_
   intro b x hmem
   rw [unitBlocks_mem_iff] at hmem
   rcases hmem with ⟨i, hi, rfl, hx⟩
@@ -1239,15 +1262,15 @@ theorem fullTree_verifies
     let seqId := ops.hashSeq rootSeed
     let d0 : Digest := commits.head hne
     let leafFn : Nat → Digest × Seed := fun i =>
-      (commits.getD i d0, deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i)
+      (commits.getD i d0, deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed 0 i)
     let pad := ops.hashPad rootSeed n
-    let root := padTreeHash ops pad n (buildSequenceTree leafFn h)
+    let root := padTreeHash ops seqId pad n (buildSequenceTree leafFn h)
     let sig := ops.sign sk (ops.hashSign domain root seqId h)
-    let prefixSeeds := (peaks n).map (fun b => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed b.h b.p)
+    let prefixSeeds := (peaks n).map (fun b => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed b.h b.p)
     let proof := mkFullTreeProof (ops.pubOf sk) seqId n prefixSeeds (mkPad (2 ^ h - n) pad) commits sig
     verifyProofDetail ops domain proof id =
       some (root, (unitBlocks 0 (commits.zip ((List.range n).map
-        (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i)))).map
+        (fun i => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed 0 i)))).map
         (fun x => (x.1.p, x.2.1, x.2.2))) := by
   intro n h seqId d0 leafFn pad root sig prefixSeeds proof
   have hn1 : 1 ≤ n := by cases commits with | nil => contradiction | cons _ _ => simp [n]
@@ -1270,7 +1293,7 @@ theorem fullTree_verifies
     simp [prefixSeeds, List.length_map]
   have hcov_root : ∀ anc sAnc, (anc, sAnc) ∈ (peaks n).zip prefixSeeds →
       anc.Aligned ∧ anc.endExcl ≤ 2 ^ 64 ∧
-      sAnc = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed anc.h anc.p := by
+      sAnc = deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed anc.h anc.p := by
     intro anc sAnc hm
     have hlen_ps : prefixSeeds.length = (peaks n).length := List.length_map ..
     rcases List.mem_iff_getElem.mp hm with ⟨i, hi, heq⟩
@@ -1285,12 +1308,12 @@ theorem fullTree_verifies
     · have : 2 ^ 63 ≤ 2 ^ 64 := Nat.pow_le_pow_right (by omega) (by omega)
       dsimp [Peak.endExcl] at hbnd ⊢; omega
     · rw [hs_eq]; simp [prefixSeeds, hanc_eq]
-  have hmapM : mapOption (deriveFromCover ops.ggmLeft ops.ggmRight ((peaks n).zip prefixSeeds)) (cover 0 n) =
+  have hmapM : mapOption (deriveFromCover ops.ggmLeft ops.ggmRight seqId ((peaks n).zip prefixSeeds)) (cover 0 n) =
       some prefixSeeds := by
     have hlen_ps : prefixSeeds.length = (peaks n).length := List.length_map ..
     have hgo : ∀ bs, (∀ b ∈ bs, b ∈ peaks n) →
-        mapOption (deriveFromCover ops.ggmLeft ops.ggmRight ((peaks n).zip prefixSeeds)) bs =
-        some (bs.map (fun b => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed b.h b.p)) := by
+        mapOption (deriveFromCover ops.ggmLeft ops.ggmRight seqId ((peaks n).zip prefixSeeds)) bs =
+        some (bs.map (fun b => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed b.h b.p)) := by
       intro bs hbs
       induction bs with
       | nil => rfl
@@ -1301,19 +1324,19 @@ theorem fullTree_verifies
           rw [List.mem_iff_getElem]
           refine ⟨i, by rw [List.length_zip, hlen_ps, Nat.min_self]; exact hi, ?_⟩
           rw [List.getElem_zip, hbi]
-        have hd := deriveFromCover_eq_root ops.ggmLeft ops.ggmRight
+        have hd := deriveFromCover_eq_root ops.ggmLeft ops.ggmRight seqId
           ((peaks n).zip prefixSeeds) rootSeed b hcov_root
           ⟨b, prefixSeeds[i]'(by omega), hzip_mem, Nat.le_refl _, ⟨Nat.le_refl _, Nat.le_refl _⟩⟩
         simp only [mapOption, hd, ih (fun x hx => hbs x (List.mem_cons_of_mem _ hx)), List.map_cons]
     exact hgo (peaks n) (fun _ hx => hx)
-  have hsalts_eq : expandBlockSeeds ops.ggmLeft ops.ggmRight ((peaks n).zip prefixSeeds) =
-      (List.range n).map (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i) := by
+  have hsalts_eq : expandBlockSeeds ops.ggmLeft ops.ggmRight seqId ((peaks n).zip prefixSeeds) =
+      (List.range n).map (fun i => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed 0 i) := by
     apply List.ext_getElem
-    · rw [expandBlockSeeds_length ops.ggmLeft ops.ggmRight 0 n (peaks n) prefixSeeds
+    · rw [expandBlockSeeds_length ops.ggmLeft ops.ggmRight seqId 0 n (peaks n) prefixSeeds
             (cover_validTiling 0 n) (List.length_map ..), List.length_map, List.length_range]
     · intro i hi₁ hi₂
       rw [List.length_map, List.length_range] at hi₂
-      rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight 0 n (peaks n) prefixSeeds
+      rcases expandBlockSeeds_getElem ops.ggmLeft ops.ggmRight seqId 0 n (peaks n) prefixSeeds
           (cover_validTiling 0 n) (List.length_map ..) i hi₂ with ⟨b, s, hmem_z, hcont, hget⟩
       rw [hget]
       rcases hcov_root b s hmem_z with ⟨hbal, hbend, hs_eq⟩
@@ -1326,19 +1349,19 @@ theorem fullTree_verifies
         exact (Nat.pow_le_pow_iff_right (by omega : 1 < 2)).mp hle2
       have hleaf_sub : (Peak.mk 0 i).SubsetOf b := by
         dsimp [Peak.ContainsIndex, Peak.SubsetOf, Peak.endExcl, Peak.size] at hcont ⊢; omega
-      exact deriveSubseed_trans ops.ggmLeft ops.ggmRight ⟨64, 0⟩ b ⟨0, i⟩ rootSeed
+      exact deriveSubseed_trans ops.ggmLeft ops.ggmRight seqId ⟨64, 0⟩ b ⟨0, i⟩ rootSeed
         (Nat.dvd_zero _) hbal (Nat.zero_le _) hb_le64 hleaf_sub hroot_sub
   unfold verifyProofDetail
   simp only [hhdr, Bool.not_true, Bool.false_eq_true, ↓reduceIte, hwc]
   have hsub : 2 ^ h - (2 ^ h - n) = n := by omega
   have hnotlt : ¬ (commits.length < n) := by omega
-  have hpr : parseRuns ops id (some ((peaks n).zip prefixSeeds)) 0
+  have hpr : parseRuns ops proof.seqId id (some ((peaks n).zip prefixSeeds)) 0
       (expandRuns proof.firstHidden proof.runLengths) [] proof.hashes proof.entries =
       some ⟨unitBlocks 0 ((commits.zip ((List.range n).map
-              (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i))).map
-              fun rs => ops.hashLeaf rs.1 rs.2),
+              (fun i => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed 0 i))).map
+              fun rs => ops.hashLeaf rs.1 rs.2 seqId),
             (unitBlocks 0 (commits.zip ((List.range n).map
-              (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i)))).map
+              (fun i => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed 0 i)))).map
               fun x => (x.1.p, x.2.1, x.2.2),
             (peaks n).zip prefixSeeds,
             [], [], []⟩ := by
@@ -1347,8 +1370,8 @@ theorem fullTree_verifies
     have htake : commits.take n = commits := List.take_length
     have hdrop : commits.drop n = [] := List.drop_length
     simp only [hnotlt, ↓reduceIte, htake, hdrop, List.append_nil, id]
-    have hsalts_cover : expandBlockSeeds ops.ggmLeft ops.ggmRight ((cover 0 n).zip prefixSeeds) =
-        (List.range n).map (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i) :=
+    have hsalts_cover : expandBlockSeeds ops.ggmLeft ops.ggmRight seqId ((cover 0 n).zip prefixSeeds) =
+        (List.range n).map (fun i => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed 0 i) :=
       hsalts_eq
     rw [hsalts_cover]
     rfl
@@ -1356,9 +1379,9 @@ theorem fullTree_verifies
   dsimp only [proof, mkFullTreeProof]
   rw [hsub]
   simp only [List.isEmpty_nil, Bool.not_true, Bool.or_self, Bool.false_eq_true, ↓reduceIte]
-  have hfb := unitBlocks_match_sequenceTree ops pad leafFn n h hnle
+  have hfb := unitBlocks_match_sequenceTree ops seqId pad leafFn n h hnle hh64
     (commits.zip ((List.range n).map
-      (fun i => deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 i)))
+      (fun i => deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed 0 i)))
     (by rw [List.length_zip, List.length_map, List.length_range, Nat.min_self])
     (by
       intro i hi
@@ -1392,14 +1415,14 @@ def mkLooseTreeProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
 /-- Convert a canonical loose-form proof to its §7.2 `SeedMode.revealed` fallback proof
     (`seeds = [salt[k]]`, keeping `hashes`, `unwritten`, and `pad` unchanged). -/
 def convertLooseToFallback {PubKey SeqId Seed Hash DigestRef Sig : Type}
-    (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+    (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed)
     (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig) :
     PeakProof PubKey SeqId Seed Hash DigestRef Sig :=
   let n := 2 ^ proof.height - proof.unwritten
   let sb := stepBlock n
   match proof.seeds with
   | [sStep] =>
-    let saltK := deriveSubseed ggmLeft ggmRight sb.h sb.p sStep 0 (n - 1)
+    let saltK := deriveSubseed ggmLeft ggmRight proof.seqId sb.h sb.p sStep 0 (n - 1)
     { proof with seedMode := .revealed, seeds := [saltK] }
   | _ => { proof with seedMode := .revealed }
 
@@ -1413,17 +1436,17 @@ theorem looseTree_verifies
     (domain : Domain) (sk : PrivKey) (rootSeed : Seed)
     (leafFn : Nat → Digest × Seed)
     (k : Nat) (hmax : k + 1 ≤ 2 ^ 63)
-    (hsalt_k : (leafFn k).2 = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 k) :
+    (hsalt_k : (leafFn k).2 = deriveSubseed ops.ggmLeft ops.ggmRight (ops.hashSeq rootSeed) 64 0 rootSeed 0 k) :
     let n := k + 1
     let h := treeHeight n
     let seqId := ops.hashSeq rootSeed
     let pad := ops.hashPad rootSeed n
-    let root := padTreeHash ops pad n (buildSequenceTree leafFn h)
+    let root := padTreeHash ops seqId pad n (buildSequenceTree leafFn h)
     let sig := ops.sign sk (ops.hashSign domain root seqId h)
     let leftHashes := (peaks k).map (fun b =>
-      treeHash (hashTreeLeaf ops) ops.hashNode (buildTree leafFn b.h b.p))
+      treeHash (hashTreeLeaf ops seqId) ops.hashNode (buildTree leafFn b.h b.p))
     let sb := stepBlock n
-    let stepSeed := deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed sb.h sb.p
+    let stepSeed := deriveSubseed ops.ggmLeft ops.ggmRight seqId 64 0 rootSeed sb.h sb.p
     let proof := mkLooseTreeProof (ops.pubOf sk) seqId k stepSeed pad leftHashes (leafFn k).1 sig
     verifyProofDetail ops domain proof id =
       some (root, [(k, (leafFn k).1, (leafFn k).2)]) := by
@@ -1446,21 +1469,21 @@ theorem looseTree_verifies
   have hleaf_sub_sb : (Peak.mk 0 k).SubsetOf sb := by
     have := stepBlock_contains_last n hn1
     simpa [n] using this
-  have hder_k : deriveFromCover ops.ggmLeft ops.ggmRight [(sb, stepSeed)] ⟨0, k⟩ = some (leafFn k).2 := by
-    have h1 := deriveFromCover_some_of_mem ops.ggmLeft ops.ggmRight [(sb, stepSeed)] ⟨0, k⟩ sb stepSeed
+  have hder_k : deriveFromCover ops.ggmLeft ops.ggmRight seqId [(sb, stepSeed)] ⟨0, k⟩ = some (leafFn k).2 := by
+    have h1 := deriveFromCover_some_of_mem ops.ggmLeft ops.ggmRight seqId [(sb, stepSeed)] ⟨0, k⟩ sb stepSeed
       (List.mem_cons_self ..) (Nat.zero_le _) hleaf_sub_sb
     rcases h1 with ⟨anc', sAnc', hmem', _, _, heq⟩
     simp only [List.mem_singleton, Prod.mk.injEq] at hmem'
     rcases hmem' with ⟨rfl, rfl⟩
     rw [heq, hsalt_k]
     dsimp only [stepSeed]
-    rw [deriveSubseed_trans ops.ggmLeft ops.ggmRight ⟨64, 0⟩ sb ⟨0, k⟩ rootSeed
+    rw [deriveSubseed_trans ops.ggmLeft ops.ggmRight seqId ⟨64, 0⟩ sb ⟨0, k⟩ rootSeed
         (Nat.dvd_zero _) hsb_al (Nat.zero_le _) hsb_le64 hleaf_sub_sb hsb_sub64]
   have hcov_k1 : cover k 1 = [⟨0, k⟩] := cover_aligned_block ⟨0, k⟩ (Nat.one_dvd _)
   -- Helper: feeding `((peaks k).zip leftHashes) ++ [(⟨0, k⟩, hashLeaf d_k s_k)] ++ unwrittenBlocks`
   -- produces `[(h, root)]`!
   have hfb_loose :
-      let allB := (peaks k).zip leftHashes ++ [(⟨0, k⟩, ops.hashLeaf (leafFn k).1 (leafFn k).2)] ++
+      let allB := (peaks k).zip leftHashes ++ [(⟨0, k⟩, ops.hashLeaf (leafFn k).1 (leafFn k).2 seqId)] ++
                   unwrittenBlocks ops (some pad) n (2 ^ h - n)
       feedBlocks ops.hashNode [] (allB.map fun bh => (bh.1.h, bh.2)) = [(h, root)] := by
     intro allB
@@ -1470,9 +1493,9 @@ theorem looseTree_verifies
       rw [hmapL]; exact cover_validTiling 0 k
     have htK : ValidTiling (0 + k) 1 ([Peak.mk 0 k]) := by
       simpa [Nat.zero_add, hcov_k1] using cover_validTiling k 1
-    have htLK : ValidTiling 0 n ((((peaks k).zip leftHashes) ++ [(Peak.mk 0 k, ops.hashLeaf (leafFn k).1 (leafFn k).2)]).map Prod.fst) := by
+    have htLK : ValidTiling 0 n ((((peaks k).zip leftHashes) ++ [(Peak.mk 0 k, ops.hashLeaf (leafFn k).1 (leafFn k).2 seqId)]).map Prod.fst) := by
       simpa [List.map_append, n] using ValidTiling.append htL htK
-    refine feedBlocks_honest_root ops pad leafFn n h hnle _ htLK ?_
+    refine feedBlocks_honest_root ops seqId pad leafFn n h hnle hh64 _ htLK ?_
     intro b x hm
     rw [List.mem_append] at hm
     rcases hm with hL | hK
@@ -1496,9 +1519,9 @@ theorem looseTree_verifies
       unfold wideCoverForProof; dsimp only [proof, mkLooseTreeProof]
       simp only [Nat.zero_add, hh_eq]
       simp [sb, n, leftHashes, peaks, cover]
-    have hpr0 : parseRuns ops id (some [(sb, stepSeed)]) 0
+    have hpr0 : parseRuns ops proof.seqId id (some [(sb, stepSeed)]) 0
         (expandRuns proof.firstHidden proof.runLengths) [] proof.hashes proof.entries =
-        some ⟨[(Peak.mk 0 0, ops.hashLeaf (leafFn 0).1 (leafFn 0).2)],
+        some ⟨[(Peak.mk 0 0, ops.hashLeaf (leafFn 0).1 (leafFn 0).2 seqId)],
               [(0, (leafFn 0).1, (leafFn 0).2)],
               [(Peak.mk 0 0, (leafFn 0).2)], [], [], []⟩ := by
       have hleft0 : leftHashes = [] := by simp [leftHashes, peaks, cover]
@@ -1518,7 +1541,7 @@ theorem looseTree_verifies
     simp only [Nat.zero_add, List.isEmpty_nil, Bool.not_true, Bool.or_self,
       Bool.false_eq_true, ↓reduceIte]
     have hfb0 : feedBlocks ops.hashNode []
-        (([(Peak.mk 0 0, ops.hashLeaf (leafFn 0).1 (leafFn 0).2)] ++ unwrittenBlocks ops (mkPad (2 ^ treeHeight 1 - 1) pad) (2 ^ treeHeight 1 - (2 ^ treeHeight 1 - 1)) (2 ^ treeHeight 1 - 1)).map
+        (([(Peak.mk 0 0, ops.hashLeaf (leafFn 0).1 (leafFn 0).2 seqId)] ++ unwrittenBlocks ops (mkPad (2 ^ treeHeight 1 - 1) pad) (2 ^ treeHeight 1 - (2 ^ treeHeight 1 - 1)) (2 ^ treeHeight 1 - 1)).map
           fun bh => (bh.1.h, bh.2)) = [(treeHeight 1, root)] := by
       rw [unwrittenBlocks_mkPad]
       have h1 := hfb_loose
@@ -1551,9 +1574,9 @@ theorem looseTree_verifies
       unfold wideCoverForProof; dsimp only [proof, mkLooseTreeProof]
       rw [hsub]
       simp [hk_ne, hk_bang, hn_ne1, sb, n]
-    have hpr_s : parseRuns ops id (some [(sb, stepSeed)]) 0
+    have hpr_s : parseRuns ops proof.seqId id (some [(sb, stepSeed)]) 0
         (expandRuns proof.firstHidden proof.runLengths) [] proof.hashes proof.entries =
-        some ⟨(peaks (k' + 1)).zip leftHashes ++ [(⟨0, k' + 1⟩, ops.hashLeaf (leafFn (k' + 1)).1 (leafFn (k' + 1)).2)],
+        some ⟨(peaks (k' + 1)).zip leftHashes ++ [(⟨0, k' + 1⟩, ops.hashLeaf (leafFn (k' + 1)).1 (leafFn (k' + 1)).2 seqId)],
               [(k' + 1, (leafFn (k' + 1)).1, (leafFn (k' + 1)).2)],
               [(⟨0, k' + 1⟩, (leafFn (k' + 1)).2)], [], [], []⟩ := by
       dsimp only [proof, mkLooseTreeProof, expandRuns]
@@ -1624,8 +1647,7 @@ theorem convertLooseToFallback_verifies
         | cons _ _ => simp [hseeds] at hwc_raw
         | nil =>
           simp only [hseeds] at hwc_raw
-          by_cases hcond : (proof.height == treeHeight (2 ^ proof.height - proof.unwritten) &&
-              proof.entries.length == 1 &&
+          by_cases hcond : (proof.entries.length == 1 &&
               (if 2 ^ proof.height - proof.unwritten == 1 then
                 !proof.firstHidden && proof.runLengths == [1] && proof.hashes.isEmpty
                else
@@ -1633,11 +1655,11 @@ theorem convertLooseToFallback_verifies
           · simp only [hcond, ↓reduceIte, Option.some.injEq] at hwc_raw
             subst hwc_raw
             simp only [Bool.and_eq_true, beq_iff_eq] at hcond
-            rcases hcond with ⟨⟨_, hent1⟩, hshape⟩
+            rcases hcond with ⟨hent1, hshape⟩
             let n := 2 ^ proof.height - proof.unwritten
             have hn1 : 1 ≤ n := by dsimp [n]; omega
             let sb := stepBlock n
-            let saltK := deriveSubseed ops.ggmLeft ops.ggmRight sb.h sb.p sStep 0 (n - 1)
+            let saltK := deriveSubseed ops.ggmLeft ops.ggmRight proof.seqId sb.h sb.p sStep 0 (n - 1)
             let fb := convertLooseToFallback ops.ggmLeft ops.ggmRight proof
             have hfb_eq : fb = { proof with seedMode := .revealed, seeds := [saltK] } := by
               simp [fb, convertLooseToFallback, hseeds, n, sb, saltK]
@@ -1646,17 +1668,17 @@ theorem convertLooseToFallback_verifies
             have hhdr_fb : headerChecksOk ops { proof with seedMode := .revealed, seeds := [saltK] } = true := hhdr
             have hwc_fb : wideCoverForProof { proof with seedMode := .revealed, seeds := [saltK] } = some (none, [saltK]) := rfl
             have hcov1 : cover (n - 1) 1 = [⟨0, n - 1⟩] := cover_aligned_block ⟨0, n - 1⟩ (Nat.one_dvd _)
-            have hder_sb : deriveFromCover ops.ggmLeft ops.ggmRight [(sb, sStep)] ⟨0, n - 1⟩ = some saltK := by
-              rcases deriveFromCover_some_of_mem ops.ggmLeft ops.ggmRight [(sb, sStep)] ⟨0, n - 1⟩ sb sStep
+            have hder_sb : deriveFromCover ops.ggmLeft ops.ggmRight proof.seqId [(sb, sStep)] ⟨0, n - 1⟩ = some saltK := by
+              rcases deriveFromCover_some_of_mem ops.ggmLeft ops.ggmRight proof.seqId [(sb, sStep)] ⟨0, n - 1⟩ sb sStep
                   (List.mem_cons_self ..) (Nat.zero_le _) (stepBlock_contains_last n hn1) with
                 ⟨anc', sAnc', hmem', _, _, heq⟩
               simp only [List.mem_singleton, Prod.mk.injEq] at hmem'
               rcases hmem' with ⟨rfl, rfl⟩
               exact heq
             have hparse_eq :
-                parseRuns ops resolve none 0 (expandRuns proof.firstHidden proof.runLengths)
+                parseRuns ops proof.seqId resolve none 0 (expandRuns proof.firstHidden proof.runLengths)
                   [saltK] proof.hashes proof.entries =
-                parseRuns ops resolve (some [(sb, sStep)]) 0 (expandRuns proof.firstHidden proof.runLengths)
+                parseRuns ops proof.seqId resolve (some [(sb, sStep)]) 0 (expandRuns proof.firstHidden proof.runLengths)
                   [] proof.hashes proof.entries := by
               by_cases hn_is1 : n = 1
               · have h1 : 2 ^ proof.height - proof.unwritten = 1 := hn_is1
@@ -1676,15 +1698,15 @@ theorem convertLooseToFallback_verifies
                 · rfl
                 · simp only [Nat.zero_add]
                   have hobs_eq :
-                      obtainBlockSeeds ops.ggmLeft ops.ggmRight none (cover (n - 1) 1) [saltK] =
-                      obtainBlockSeeds ops.ggmLeft ops.ggmRight (some [(sb, sStep)]) (cover (n - 1) 1) [] := by
+                      obtainBlockSeeds ops.ggmLeft ops.ggmRight proof.seqId none (cover (n - 1) 1) [saltK] =
+                      obtainBlockSeeds ops.ggmLeft ops.ggmRight proof.seqId (some [(sb, sStep)]) (cover (n - 1) 1) [] := by
                     dsimp only [obtainBlockSeeds]
                     rw [hcov1]
                     simp [mapOption, hder_sb]
-                  change (match parseRuns ops resolve none (n - 1) [(false, 1)] [saltK] _ _ with
+                  change (match parseRuns ops proof.seqId resolve none (n - 1) [(false, 1)] [saltK] _ _ with
                     | none => none
                     | some tail => some { tail with blocks := _ ++ tail.blocks }) =
-                    (match parseRuns ops resolve (some [(sb, sStep)]) (n - 1) [(false, 1)] [] _ _ with
+                    (match parseRuns ops proof.seqId resolve (some [(sb, sStep)]) (n - 1) [(false, 1)] [] _ _ with
                     | none => none
                     | some tail => some { tail with blocks := _ ++ tail.blocks })
                   dsimp only [parseRuns]

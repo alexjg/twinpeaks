@@ -18,20 +18,31 @@
 
     1. **Commit Graphs & Forks** (`CommitGraph`, `IsFork`, `CausalChain`).
     2. **The Scheme Interface** (`Scheme`: signing, stateless verification,
-       receiver ingestion & logarithmic compaction, keyless slicing/redaction,
+       receiver ingestion & single-proof compaction, keyless slicing/redaction,
        and keyless reunification of split fragments).
-    3. **Security & Correctness Laws** (`SatisfiesSpec`), including count hiding
-       under redaction (`redaction_hides_count`): a redacted proof's layout does
-       not depend on how many commits its batch held within a power-of-two
-       bucket, and every undisclosed digest is bound to a secret the holder
-       cannot derive. Like `redaction_confidential`, this is a *symbolic*
-       guarantee (no probabilities): the count influences only values that
-       depend on underivable secrets.
-    4. **End-to-End Commit-Graph Forking** (`AuthenticatesGraph`, `ForkRedactionSafe`).
+    3. **Security & Correctness Laws** (`SatisfiesSpec`), in two parts:
+       - `SatisfiesAuthSpec`: authenticity and correctness, including the shape
+         half of count hiding under redaction (`redaction_hides_count_shape`: a
+         redacted proof's layout does not depend on how many commits its batch
+         held within a power-of-two bucket). No law here mentions `CanDerive`.
+       - `SatisfiesSecrecySpec`: what a holder of a redacted proof cannot derive
+         (`redaction_confidential`, and the opacity half of count hiding,
+         `redaction_hides_count_opaque`: every undisclosed digest is bound to a
+         secret the holder cannot derive). These are *symbolic* guarantees (no
+         probabilities): the count influences only values that depend on
+         underivable secrets.
+    4. **End-to-End Commit-Graph Forking** (`AuthenticatesGraph`,
+       `ForkAuthenticated`, and `ForkRedactionSafe`, which adds secrecy).
 
   There are **zero proofs** and **zero cryptographic or tree internals** in this
   file. Lean proves in `TwinPeaks/Impl/Refinement.lean` (with zero `sorry`s and
-  zero custom axioms) that the Twin Peaks construction satisfies every law here.
+  zero custom axioms) that the Twin Peaks construction satisfies every law here:
+  `SatisfiesAuthSpec` for any seed type, assuming only that honest signatures
+  verify, that hashing is injective (an idealisation of collision resistance),
+  and that signatures cannot be forged; `ForkAuthenticated` for any seed type
+  with no such assumption; `SatisfiesSecrecySpec` and `ForkRedactionSafe` in a
+  symbolic model of seeds, under further assumptions on how honest writers
+  derive their secrets.
 -/
 
 namespace TwinPeaks.Spec
@@ -131,6 +142,10 @@ structure Scheme (Domain Author SigningKey Commit : Type) where
   /-- `true` when `proof` has been redacted (secrets for excluded commits are
       erased and reunification is permanently disabled). -/
   isRedacted : Proof → Bool
+  /-- `true` when `proof` still carries the batch seed material that a non-redacting slice
+      (`slice … false`) retains, so it can be split into fragments that can later be reunited.
+      Slicing with `redact = false` is only defined for such proofs. -/
+  isSplittable : Proof → Bool
 
   -- Incremental Signing (Concurrent Writer Sessions) --
 
@@ -148,7 +163,7 @@ structure Scheme (Domain Author SigningKey Commit : Type) where
   -- Receiver Ingestion & Compaction --
 
   /-- Receiver state for `(domain, author)` that folds sequential proofs from a
-      writer session into `O(log N)` compact proofs. -/
+      writer session into one compact proof. -/
   Tracker : Domain → Author → Type
   /-- Start an empty receiver tracker for `author` in `domain`. -/
   newTracker : (domain : Domain) → (author : Author) → Tracker domain author
@@ -166,7 +181,8 @@ structure Scheme (Domain Author SigningKey Commit : Type) where
       - `redact = true` (forking / pruning history): erases secrets for excluded
         commits and permanently marks the resulting proof redacted.
       - `redact = false` (splitting across storage fragments): retains the batch
-        seed so split fragments can later be reunited into one compact proof. -/
+        seed so split fragments can later be reunited into one compact proof;
+        only defined when `isSplittable proof`. -/
   slice : Proof → (keep : Commit → Bool) → (redact : Bool) → Option Proof
   /-- Without any `SigningKey`, reunite two non-redacted boundary slices of the
       same batch back into a single `isCompact` proof. -/
@@ -239,11 +255,25 @@ def forkProofs (proofs : List S.Proof) (inFork : Commit → Bool) : List S.Proof
 end Scheme
 
 
-/-! ## 3. Security and Correctness Specification -/
+/-! ## 3. Security and Correctness Specification
 
-/-- Complete specification of a valid `Scheme` relative to `signedLog` (the log
-    of batches genuinely signed by honest authors). -/
-structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
+  The laws come in two parts:
+
+  * `SatisfiesAuthSpec` — authenticity and correctness: unforgeability, signing, ingestion,
+    compaction, slicing, irreversibility of redaction, reunification, and the shape half of count
+    hiding. None of these mentions `CanDerive`, so they do not depend on how secrets are modelled.
+    Twin Peaks satisfies them for any seed type (`Impl/Refinement.lean`,
+    `twinPeaks_satisfies_auth`).
+  * `SatisfiesSecrecySpec` — secrecy: what a holder of a redacted proof cannot derive. These laws
+    are only as meaningful as the scheme's `CanDerive`; Twin Peaks satisfies them in a symbolic
+    model where seeds are terms and deriving means applying the GGM functions
+    (`twinPeaks_satisfies_secrecy`).
+
+  `SatisfiesSpec` is both. -/
+
+/-- Authenticity and correctness laws of a valid `Scheme` relative to `signedLog` (the log of
+    batches genuinely signed by honest authors). No law here mentions `CanDerive`. -/
+structure SatisfiesAuthSpec {Domain Author SigningKey Commit : Type}
     (S : Scheme Domain Author SigningKey Commit)
     (signedLog : List (SignedBatch Domain Author Commit S.Secret)) : Prop where
 
@@ -302,20 +332,22 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
 
   /-- **4. Keyless Single-Proof Compaction:**
       At any point, `compact tracker` replaces `N` tracked commits with a **single**
-      constant-hash (`isCompact`) proof whenever `commits` is non-empty (and `[]`
-      when empty), authenticating the exact tracked commits in order. -/
+      constant-hash (`isCompact`), non-redacted, splittable proof whenever
+      `commits` is non-empty (and `[]` when empty), authenticating the exact
+      tracked commits in order. -/
   compact_single :
     ∀ {domain author} (tracker : S.Tracker domain author),
       let commits := S.trackedCommits tracker
       let proofs  := S.compact tracker
       S.AuthenticatesAll domain author proofs commits ∧
-      (∀ p ∈ proofs, S.isCompact p = true ∧ S.isRedacted p = false) ∧
+      (∀ p ∈ proofs, S.isCompact p = true ∧ S.isRedacted p = false ∧ S.isSplittable p = true) ∧
       (commits ≠ [] → proofs.length = 1)
 
   /-- **5. Keyless Slicing:**
       Without any private key, slicing a valid proof by `keep` returns `none`
-      when all of its commits are excluded, and otherwise returns a valid proof
-      for the exact kept commits `commits.filter keep`. -/
+      when all of its commits are excluded, and otherwise — when redacting, or
+      when the proof is splittable — returns a valid proof for the exact kept
+      commits `commits.filter keep`. -/
   slice_empty :
     ∀ domain proof author commits keep redact,
       S.Authenticates domain proof author commits →
@@ -326,16 +358,14 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
     ∀ domain proof author commits keep redact,
       S.Authenticates domain proof author commits →
       commits.filter keep ≠ [] →
+      (redact = true ∨ S.isSplittable proof = true) →
       ∃ sliced,
         S.slice proof keep redact = some sliced ∧
         S.Authenticates domain sliced author (commits.filter keep)
 
-  /-- **6. Redaction Irreversibility & Confidentiality:**
-      - Slicing with `redact = true` marks the output redacted, re-slicing never
-        clears redaction, and redacted proofs can never be reunited.
-      - Any exposed secret is derivable (`canDerive_mem`), yet for a redacted
-        proof, the blinding `secret` of every excluded commit (`c ∉ revealed`)
-        cannot be derived from `exposedSecrets proof`. -/
+  /-- **6. Redaction Irreversibility:**
+      Slicing with `redact = true` marks the output redacted, re-slicing never
+      clears redaction, and redacted proofs can never be reunited. -/
   slice_redact_marks_redacted :
     ∀ proof keep out,
       S.slice proof keep true = some out → S.isRedacted out = true
@@ -347,19 +377,6 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
   redacted_cannot_reunite :
     ∀ p₁ p₂,
       S.isRedacted p₁ = true ∨ S.isRedacted p₂ = true → S.reunite p₁ p₂ = none
-
-  canDerive_mem :
-    ∀ known s, s ∈ known → S.CanDerive known s
-
-  redaction_confidential :
-    ∀ domain proof author revealed,
-      S.Authenticates domain proof author revealed →
-      S.isRedacted proof = true →
-      ∃ batch ∈ signedLog,
-        batch.domain = domain ∧
-        batch.author = author ∧
-        ∀ c secret, (c, secret) ∈ batch.entries → c ∉ revealed →
-          ¬ S.CanDerive (S.exposedSecrets proof) secret
 
   /-- **7. Keyless Fragment Splitting & Reunification:**
       If a compact, non-redacted proof is split across storage fragments using
@@ -378,24 +395,18 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
         S.isRedacted reunited = false ∧
         S.Authenticates domain reunited author commits
 
-  /-- **8. Count Hiding Under Redaction (symbolic):**
-      A redacted proof reveals nothing about how many commits its batch held
-      beyond the power-of-two bucket `(2^k / 2, 2^k]` containing that count,
-      except through values bound to secrets the holder cannot derive. There
-      are no probabilities here: like `redaction_confidential`, this is a
-      symbolic guarantee.
-      - *Shape independence:* compact the sessions of two trackers whose commit
-        counts lie in the same bucket and redact both to the same kept positions
-        (the two `keep` masks agree position by position, positions past a
-        session's last commit counting as not kept). The redacted proofs have
-        the same `shape`; only digest, secret, commit and signature values may
-        differ.
-      - *Opacity:* every undisclosed digest of a verified redacted proof commits
-        to at least one batch position whose blinding secret cannot be derived
-        from `exposedSecrets proof`: an excised commit's secret, or, past the
-        last commit, the batch's `padding` secret. -/
-  redaction_hides_count :
-    (∀ {domain₁ domain₂ : Domain} {author₁ author₂ : Author}
+  /-- **8. Count Hiding Under Redaction, Shape Independence:**
+      Compact the sessions of two trackers whose commit counts lie in the same
+      power-of-two bucket `(2^k / 2, 2^k]` and redact both to the same kept
+      positions (the two `keep` masks agree position by position, positions past
+      a session's last commit counting as not kept). The redacted proofs have
+      the same `shape`; only digest, secret, commit and signature values may
+      differ. Together with `SatisfiesSecrecySpec.redaction_hides_count_opaque`
+      this is count hiding: a redacted proof reveals nothing about how many
+      commits its batch held beyond that bucket, except through values bound to
+      secrets the holder cannot derive. -/
+  redaction_hides_count_shape :
+    ∀ {domain₁ domain₂ : Domain} {author₁ author₂ : Author}
         (tracker₁ : S.Tracker domain₁ author₁) (tracker₂ : S.Tracker domain₂ author₂)
         (keep₁ keep₂ : Commit → Bool) (k : Nat) (p₁ p₂ r₁ r₂ : S.Proof),
       let commits₁ := S.trackedCommits tracker₁
@@ -405,8 +416,43 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
       (∀ i, (commits₁.map keep₁).getD i false = (commits₂.map keep₂).getD i false) →
       S.compact tracker₁ = [p₁] → S.compact tracker₂ = [p₂] →
       S.slice p₁ keep₁ true = some r₁ → S.slice p₂ keep₂ true = some r₂ →
-      S.shape r₁ = S.shape r₂) ∧
-    (∀ domain proof author revealed,
+      S.shape r₁ = S.shape r₂
+
+/-- Secrecy laws of a valid `Scheme` relative to `signedLog`: what the holder of a redacted proof
+    cannot derive. "Derive" is the scheme's own `CanDerive`; these laws are symbolic guarantees
+    (there are no probabilities): they say which secrets are out of reach of the derivation
+    relation, not that values built from them are indistinguishable. -/
+structure SatisfiesSecrecySpec {Domain Author SigningKey Commit : Type}
+    (S : Scheme Domain Author SigningKey Commit)
+    (signedLog : List (SignedBatch Domain Author Commit S.Secret)) : Prop where
+
+  /-- **9. Redaction Confidentiality:**
+      - Any exposed secret is derivable (`canDerive_mem`), so `CanDerive` is not
+        vacuous.
+      - For a redacted proof, the blinding `secret` of every excluded commit
+        (`c ∉ revealed`) cannot be derived from `exposedSecrets proof`. -/
+  canDerive_mem :
+    ∀ known s, s ∈ known → S.CanDerive known s
+
+  redaction_confidential :
+    ∀ domain proof author revealed,
+      S.Authenticates domain proof author revealed →
+      S.isRedacted proof = true →
+      ∃ batch ∈ signedLog,
+        batch.domain = domain ∧
+        batch.author = author ∧
+        ∀ c secret, (c, secret) ∈ batch.entries → c ∉ revealed →
+          ¬ S.CanDerive (S.exposedSecrets proof) secret
+
+  /-- **10. Count Hiding Under Redaction, Opacity:**
+      Every undisclosed digest of a verified redacted proof commits to at least
+      one batch position whose blinding secret cannot be derived from
+      `exposedSecrets proof`: an excised commit's secret, or, past the last
+      commit, the batch's `padding` secret. Together with
+      `SatisfiesAuthSpec.redaction_hides_count_shape`, the count influences only
+      values that depend on underivable secrets. -/
+  redaction_hides_count_opaque :
+    ∀ domain proof author revealed,
       S.Authenticates domain proof author revealed →
       S.isRedacted proof = true →
       ∃ batch ∈ signedLog,
@@ -417,7 +463,15 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
               ¬ S.CanDerive (S.exposedSecrets proof) secret) ∨
            (batch.entries.length ≤ i ∧
               ∃ pad, batch.padding = some pad ∧
-                ¬ S.CanDerive (S.exposedSecrets proof) pad)))
+                ¬ S.CanDerive (S.exposedSecrets proof) pad))
+
+/-- Complete specification of a valid `Scheme` relative to `signedLog`: every authenticity,
+    correctness and secrecy law. The two count-hiding fields `redaction_hides_count_shape` and
+    `redaction_hides_count_opaque` are, conjoined, the single count-hiding law. -/
+structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
+    (S : Scheme Domain Author SigningKey Commit)
+    (signedLog : List (SignedBatch Domain Author Commit S.Secret)) : Prop
+  extends SatisfiesAuthSpec S signedLog, SatisfiesSecrecySpec S signedLog
 
 
 /-! ## 4. End-to-End Commit-Graph Forking & Redaction -/
@@ -439,15 +493,14 @@ structure AuthenticatesGraph {Domain Author SigningKey Commit : Type}
   within_hist : ∀ p ∈ proofs, ∀ a cs,
                   S.Authenticates domain p a cs → ∀ c ∈ cs, c ∈ history
 
-/-- End-to-end guarantee when forking an authenticated commit graph `G` at any
-    fork `inFork` (`G.IsFork inFork`):
-    Calling `S.forkProofs proofs inFork` (with **no signing keys**):
+/-- End-to-end authenticity when forking an authenticated commit graph `G` at any
+    fork `inFork` (`G.IsFork inFork`). Calling `S.forkProofs proofs inFork` (with
+    **no signing keys**):
     1. Authenticates the exact forked subgraph `history.filter inFork`.
     2. Marks every surviving proof redacted and permanently un-reunitable.
-    3. Leaks zero blinding secrets for any discarded commit (`inFork c = false`). -/
-def ForkRedactionSafe {Domain Author SigningKey Commit : Type}
-    (S : Scheme Domain Author SigningKey Commit)
-    (signedLog : List (SignedBatch Domain Author Commit S.Secret)) : Prop :=
+    Follows from `SatisfiesAuthSpec` alone. -/
+def ForkAuthenticated {Domain Author SigningKey Commit : Type}
+    (S : Scheme Domain Author SigningKey Commit) : Prop :=
   ∀ (G : CommitGraph Author Commit) (domain : Domain)
     (proofs : List S.Proof) (history : List Commit) (inFork : Commit → Bool),
     G.IsFork inFork →
@@ -455,10 +508,22 @@ def ForkRedactionSafe {Domain Author SigningKey Commit : Type}
     let forked := S.forkProofs proofs inFork
     AuthenticatesGraph S G domain forked (history.filter inFork) ∧
     (∀ p ∈ forked, S.isRedacted p = true) ∧
-    (∀ p₁ ∈ forked, ∀ p₂, S.reunite p₁ p₂ = none) ∧
-    (∀ p ∈ forked, ∃ batch ∈ signedLog,
+    (∀ p₁ ∈ forked, ∀ p₂, S.reunite p₁ p₂ = none)
+
+/-- End-to-end guarantee when forking an authenticated commit graph: `ForkAuthenticated`, and
+    3. the fork leaks zero blinding secrets for any discarded commit (`inFork c = false`).
+    Follows from `SatisfiesSpec`; the third part is a secrecy law. -/
+def ForkRedactionSafe {Domain Author SigningKey Commit : Type}
+    (S : Scheme Domain Author SigningKey Commit)
+    (signedLog : List (SignedBatch Domain Author Commit S.Secret)) : Prop :=
+  ForkAuthenticated S ∧
+  ∀ (G : CommitGraph Author Commit) (domain : Domain)
+    (proofs : List S.Proof) (history : List Commit) (inFork : Commit → Bool),
+    G.IsFork inFork →
+    AuthenticatesGraph S G domain proofs history →
+    ∀ p ∈ S.forkProofs proofs inFork, ∃ batch ∈ signedLog,
       batch.domain = domain ∧
       ∀ c secret, (c, secret) ∈ batch.entries → inFork c = false →
-        ¬ S.CanDerive (S.exposedSecrets p) secret)
+        ¬ S.CanDerive (S.exposedSecrets p) secret
 
 end TwinPeaks.Spec

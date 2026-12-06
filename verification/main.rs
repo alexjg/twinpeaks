@@ -34,6 +34,12 @@ pub mod slice;
 #[path = "../src/compact.rs"]
 pub mod compact;
 #[cfg(twinpeaks_full)]
+#[path = "../src/frontier_writer.rs"]
+pub mod frontier_writer;
+#[cfg(twinpeaks_full)]
+#[path = "../src/frontier_tracker.rs"]
+pub mod frontier_tracker;
+#[cfg(twinpeaks_full)]
 #[path = "../src/writer.rs"]
 pub mod writer;
 #[cfg(twinpeaks_full)]

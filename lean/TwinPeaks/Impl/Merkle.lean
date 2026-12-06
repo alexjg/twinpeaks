@@ -82,13 +82,15 @@ theorem treeLeaves_unique_idx {L : Type} {h p : Nat} (t : DyadicTree L h p)
 
 /-! ### The §5 `push_and_merge` Stack Machine -/
 
-/-- Exact `push_and_merge` loop from §5. -/
+/-- `push_and_merge` (`design/spec.md` §3.5), with the same branch structure as the Verus
+    `spec_push_and_merge`: merge only while the top has the incoming height and that height is
+    `< 63` (a merge never produces a node above height 63); otherwise push. -/
 def pushAndMerge {Hash : Type} (hashNode : Hash → Hash → Hash)
     (stack : List (Nat × Hash)) (h : Nat) (x : Hash) : List (Nat × Hash) :=
   match stack with
   | [] => [(h, x)]
   | (topH, left) :: rest =>
-    if topH == h then
+    if topH == h && h < 63 then
       pushAndMerge hashNode rest (h + 1) (hashNode left x)
     else
       (h, x) :: stack
@@ -136,10 +138,12 @@ theorem StrictHeightStack.length_bound {Hash : Type} {minH maxH : Nat} {s : List
     omega
 
 /-- **Bounded Verifier Stack Lemma (§10):** Whenever `pushAndMerge` receives a block of height
-    `h ≤ minH` on a `StrictHeightStack minH`, the resulting stack remains strictly ordered,
-    bounding stack depth to `≤ height + 1`. -/
+    `h ≤ minH` on a `StrictHeightStack minH` whose entries all have height `< 63`, the resulting
+    stack remains strictly ordered, bounding stack depth to `≤ height + 1`. (The height bound is
+    needed: two height-63 entries are never merged, so they would stack up.) -/
 theorem pushAndMerge_preserves_strict {Hash : Type} (hashNode : Hash → Hash → Hash)
     {minH : Nat} {stack : List (Nat × Hash)} (hs : StrictHeightStack minH stack)
+    (hlt : ∀ e ∈ stack, e.1 < 63)
     (h : Nat) (hh : h ≤ minH) (x : Hash) :
     StrictHeightStack h (pushAndMerge hashNode stack h x) := by
   induction hs generalizing h x with
@@ -147,13 +151,15 @@ theorem pushAndMerge_preserves_strict {Hash : Type} (hashNode : Hash → Hash �
     dsimp [pushAndMerge]
     exact StrictHeightStack.cons x (Nat.le_refl h) (StrictHeightStack.nil (h + 1))
   | @cons _ topH left rest hle hrest ih =>
+    have htop : topH < 63 := hlt (topH, left) (List.mem_cons_self ..)
+    have hlt' : ∀ e ∈ rest, e.1 < 63 := fun e he => hlt e (List.mem_cons_of_mem _ he)
     dsimp [pushAndMerge]
     by_cases heq : topH = h
     · subst heq
-      simp only [beq_self_eq_true, ↓reduceIte]
-      exact (ih (topH + 1) (Nat.le_refl _) (hashNode left x)).mono (by omega)
+      simp only [beq_self_eq_true, Bool.true_and, htop, decide_true, ↓reduceIte]
+      exact (ih hlt' (topH + 1) (Nat.le_refl _) (hashNode left x)).mono (by omega)
     · have hbeq : (topH == h) = false := beq_false_of_ne heq
-      simp only [hbeq]
+      simp only [hbeq, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
       refine StrictHeightStack.cons x (Nat.le_refl _) ?_
       exact StrictHeightStack.cons left (by omega) hrest
 
@@ -172,13 +178,13 @@ inductive Decomp {L Hash : Type} (hashLeaf : L → Hash) (hashNode : Hash → Ha
       Decomp hashLeaf hashNode (.node l r) (bs₁ ++ bs₂)
 
 /-- **Master Stack Evaluation Theorem:**
-    Feeding *any* valid dyadic decomposition `bs` of a height-`H` tree `t` into `pushAndMerge`
-    (starting from any stack whose existing entries all have height `≥ H`) produces the exact
-    same stack as pushing `(H, treeHash t)`. -/
+    Feeding *any* valid dyadic decomposition `bs` of a height-`H` tree `t` (`H < 64`, the
+    scheme's height cap) into `pushAndMerge` (starting from any stack whose existing entries all
+    have height `≥ H`) produces the exact same stack as pushing `(H, treeHash t)`. -/
 theorem feedBlocks_decomp {L Hash : Type}
     (hashLeaf : L → Hash) (hashNode : Hash → Hash → Hash)
     {h p : Nat} {t : DyadicTree L h p} {bs : List (Peak × Hash)}
-    (hd : Decomp hashLeaf hashNode t bs)
+    (hd : Decomp hashLeaf hashNode t bs) (hH : h < 64)
     (stack : List (Nat × Hash)) (hstack : ∀ e ∈ stack, h ≤ e.1) :
     feedBlocks hashNode stack (bs.map fun bh => (bh.1.h, bh.2)) =
       pushAndMerge hashNode stack h (treeHash hashLeaf hashNode t) := by
@@ -187,7 +193,7 @@ theorem feedBlocks_decomp {L Hash : Type}
   | @split h' _ l r _ _ _ _ ih₁ ih₂ =>
     simp only [List.map_append, feedBlocks_append]
     have hstack_l : ∀ e ∈ stack, h' ≤ e.1 := fun e he => by have := hstack e he; omega
-    rw [ih₁ stack hstack_l]
+    rw [ih₁ (by omega) stack hstack_l]
     have hpush_l : pushAndMerge hashNode stack h' (treeHash hashLeaf hashNode l) =
         (h', treeHash hashLeaf hashNode l) :: stack := by
       cases stack with
@@ -204,18 +210,19 @@ theorem feedBlocks_decomp {L Hash : Type}
       rcases he with rfl | hmem
       · exact Nat.le_refl _
       · have := hstack e hmem; omega
-    rw [ih₂ _ hstack_r]
+    rw [ih₂ (by omega) _ hstack_r]
+    have hlt : h' < 63 := by omega
     dsimp [pushAndMerge]
-    simp only [beq_self_eq_true, ↓reduceIte]
+    simp only [beq_self_eq_true, Bool.true_and, hlt, decide_true, ↓reduceIte]
     rfl
 
 theorem feedBlocks_decomp_nil {L Hash : Type}
     (hashLeaf : L → Hash) (hashNode : Hash → Hash → Hash)
     {h p : Nat} {t : DyadicTree L h p} {bs : List (Peak × Hash)}
-    (hd : Decomp hashLeaf hashNode t bs) :
+    (hd : Decomp hashLeaf hashNode t bs) (hH : h < 64) :
     feedBlocks hashNode [] (bs.map fun bh => (bh.1.h, bh.2)) =
       [(h, treeHash hashLeaf hashNode t)] := by
-  rw [feedBlocks_decomp hashLeaf hashNode hd [] (by intro _ hm; cases hm)]
+  rw [feedBlocks_decomp hashLeaf hashNode hd hH [] (by intro _ hm; cases hm)]
   rfl
 
 /-- Direct bottom-up evaluation of an untrusted tiling `bs` over `[P, P + 2^h)`. -/
@@ -249,7 +256,7 @@ theorem TilingEval.validTiling {Hash : Type} {hashNode : Hash → Hash → Hash}
 
 theorem TilingEval.feedBlocks_eq {Hash : Type} (hashNode : Hash → Hash → Hash)
     {h P : Nat} {bs : List (Peak × Hash)} {root : Hash}
-    (hte : TilingEval hashNode h P bs root)
+    (hte : TilingEval hashNode h P bs root) (hH : h < 64)
     (stack : List (Nat × Hash)) (hstack : ∀ e ∈ stack, h ≤ e.1) :
     feedBlocks hashNode stack (bs.map fun bh => (bh.1.h, bh.2)) =
       pushAndMerge hashNode stack h root := by
@@ -258,7 +265,7 @@ theorem TilingEval.feedBlocks_eq {Hash : Type} (hashNode : Hash → Hash → Has
   | @split h' _ _ _ r₁ _ _ _ ih₁ ih₂ =>
     simp only [List.map_append, feedBlocks_append]
     have hstack_l : ∀ e ∈ stack, h' ≤ e.1 := fun e he => by have := hstack e he; omega
-    rw [ih₁ stack hstack_l]
+    rw [ih₁ (by omega) stack hstack_l]
     have hpush_l : pushAndMerge hashNode stack h' r₁ = (h', r₁) :: stack := by
       cases stack with
       | nil => rfl
@@ -274,12 +281,13 @@ theorem TilingEval.feedBlocks_eq {Hash : Type} (hashNode : Hash → Hash → Has
       rcases he with rfl | hmem
       · exact Nat.le_refl _
       · have := hstack e hmem; omega
-    rw [ih₂ _ hstack_r]
+    rw [ih₂ (by omega) _ hstack_r]
+    have hlt : h' < 63 := by omega
     dsimp [pushAndMerge]
-    simp
+    simp [hlt]
 
 theorem validTiling_exists_eval {Hash : Type} (hashNode : Hash → Hash → Hash)
-    (h P : Nat) (hP : 2 ^ h ∣ P)
+    (h P : Nat) (hH : h < 64) (hP : 2 ^ h ∣ P)
     (bs : List (Peak × Hash))
     (ht : ValidTiling P (2 ^ h) (bs.map Prod.fst)) :
     ∃ root, TilingEval hashNode h P bs root ∧
@@ -343,12 +351,12 @@ theorem validTiling_exists_eval {Hash : Type} (hashNode : Hash → Hash → Hash
       have hP_c : 2 ^ c ∣ P :=
         Nat.dvd_trans (Nat.pow_dvd_pow 2 (by omega)) hP
       have hP_mid : 2 ^ c ∣ (P + 2 ^ c) := Nat.dvd_add hP_c (Nat.dvd_refl _)
-      rcases ih P hP_c bs₁ (hmap₁ ▸ ht₁) with ⟨r₁, hev₁, _⟩
-      rcases ih (P + 2 ^ c) hP_mid bs₂ (hmap₂ ▸ ht₂) with ⟨r₂, hev₂, _⟩
+      rcases ih P (by omega) hP_c bs₁ (hmap₁ ▸ ht₁) with ⟨r₁, hev₁, _⟩
+      rcases ih (P + 2 ^ c) (by omega) hP_mid bs₂ (hmap₂ ▸ ht₂) with ⟨r₂, hev₂, _⟩
       have hev := TilingEval.split hev₁ hev₂
       rw [← hbs_eq] at hev
       refine ⟨hashNode r₁ r₂, hev, ?_⟩
-      rw [hev.feedBlocks_eq hashNode [] (by intro _ hm; cases hm)]
+      rw [hev.feedBlocks_eq hashNode hH [] (by intro _ hm; cases hm)]
       rfl
 
 /-- **Collision-Resistant Merkle Extraction Theorem (§9.1):**
@@ -394,7 +402,7 @@ theorem tilingEval_sound_against_tree {L Hash : Type}
 /-! ### §8.1 Step 1 Node Recording (`pushAndMergeTracked`) -/
 
 /-- Instrumented `push_and_merge` for §8.1 Step 1 Slicing: records `(peak, hash)` for every
-    pushed block and every merged internal node. -/
+    pushed block and every merged internal node. Same merge guard as `pushAndMerge`. -/
 def pushAndMergeTracked {Hash : Type} (hashNode : Hash → Hash → Hash)
     (stack : List (Peak × Hash)) (recorded : List (Peak × Hash))
     (b : Peak) (x : Hash) : List (Peak × Hash) × List (Peak × Hash) :=
@@ -402,7 +410,7 @@ def pushAndMergeTracked {Hash : Type} (hashNode : Hash → Hash → Hash)
   match stack with
   | [] => ([(b, x)], recorded')
   | (topB, left) :: rest =>
-    if topB.h == b.h then
+    if topB.h == b.h && b.h < 63 then
       pushAndMergeTracked hashNode rest recorded' ⟨b.h + 1, topB.p⟩ (hashNode left x)
     else
       ((b, x) :: stack, recorded')
@@ -611,7 +619,7 @@ theorem EvalTree.Subtree.self {Hash : Type} (hashNode : Hash → Hash → Hash)
   | node _ _ => exact Or.inl ⟨rfl, rfl⟩
 
 theorem feedBlocksTracked_evalTree {Hash : Type} (hashNode : Hash → Hash → Hash)
-    {h P : Nat} (t : EvalTree Hash h P)
+    {h P : Nat} (t : EvalTree Hash h P) (hH : h < 64)
     (stack recorded : List (Peak × Hash))
     (hstack : ∀ e ∈ stack, h ≤ e.1.h) :
     let res := feedBlocksTracked hashNode stack recorded t.blocks
@@ -633,7 +641,8 @@ theorem feedBlocksTracked_evalTree {Hash : Type} (hashNode : Hash → Hash → H
     dsimp [EvalTree.blocks, EvalTree.root]
     rw [feedBlocksTracked_append]
     have hstack_l : ∀ e ∈ stack, h' ≤ e.1.h := fun e he => by have := hstack e he; omega
-    rcases ihl stack recorded hstack_l with ⟨hs₁_eq, _, hrec₁⟩
+    have hlt : h' < 63 := by omega
+    rcases ihl (by omega) stack recorded hstack_l with ⟨hs₁_eq, _, hrec₁⟩
     let step₁ := feedBlocksTracked hashNode stack recorded l.blocks
     have hpush₁_eq : pushAndMergeTracked hashNode stack [] ⟨h', P'⟩ (l.root hashNode) =
         ((⟨h', P'⟩, l.root hashNode) :: stack, [(⟨h', P'⟩, l.root hashNode)]) := by
@@ -653,14 +662,14 @@ theorem feedBlocksTracked_evalTree {Hash : Type} (hashNode : Hash → Hash → H
       rcases he with rfl | hmem
       · exact Nat.le_refl _
       · have := hstack e hmem; omega
-    rcases ihr step₁.1 step₁.2 hstack_r with ⟨hs₂_eq, hmerge₂, hrec₂⟩
+    rcases ihr (by omega) step₁.1 step₁.2 hstack_r with ⟨hs₂_eq, hmerge₂, hrec₂⟩
     have hpush₂_1 :
         (pushAndMergeTracked hashNode step₁.1 [] ⟨h', P' + 2 ^ h'⟩ (r.root hashNode)).1 =
           (pushAndMergeTracked hashNode stack [] ⟨h' + 1, P'⟩
             (hashNode (l.root hashNode) (r.root hashNode))).1 := by
       rw [hstep₁_s]
       dsimp [pushAndMergeTracked]
-      simp only [beq_self_eq_true, ↓reduceIte]
+      simp only [beq_self_eq_true, Bool.true_and, hlt, decide_true, ↓reduceIte]
       exact (pushAndMergeTracked_trace hashNode stack [(⟨h', P' + 2 ^ h'⟩, r.root hashNode)] []
         ⟨h' + 1, P'⟩ (hashNode (l.root hashNode) (r.root hashNode))).1
     have hpush₂_2 : ∀ e,
@@ -671,7 +680,7 @@ theorem feedBlocksTracked_evalTree {Hash : Type} (hashNode : Hash → Hash → H
       intro e
       rw [hstep₁_s]
       dsimp [pushAndMergeTracked]
-      simp only [beq_self_eq_true, ↓reduceIte]
+      simp only [beq_self_eq_true, Bool.true_and, hlt, decide_true, ↓reduceIte]
       rw [(pushAndMergeTracked_trace hashNode stack [(⟨h', P' + 2 ^ h'⟩, r.root hashNode)] []
         ⟨h' + 1, P'⟩ (hashNode (l.root hashNode) (r.root hashNode))).2]
       simp
@@ -692,10 +701,10 @@ theorem feedBlocksTracked_evalTree {Hash : Type} (hashNode : Hash → Hash → H
 /-- Every `(b, x)` recorded by `feedBlocksTracked hashNode [] [] t.blocks` is an exact subtree
     of `t`! -/
 theorem feedBlocksTracked_only_subtrees {Hash : Type} (hashNode : Hash → Hash → Hash)
-    {h P : Nat} (t : EvalTree Hash h P) {b : Peak} {x : Hash}
+    {h P : Nat} (t : EvalTree Hash h P) (hH : h < 64) {b : Peak} {x : Hash}
     (hmem : (b, x) ∈ (feedBlocksTracked hashNode [] [] t.blocks).2) :
     t.Subtree hashNode b x := by
-  rcases feedBlocksTracked_evalTree hashNode t [] [] (by intro _ hm; cases hm) with ⟨_, _, hrec⟩
+  rcases feedBlocksTracked_evalTree hashNode t hH [] [] (by intro _ hm; cases hm) with ⟨_, _, hrec⟩
   rcases hrec (b, x) hmem with hnil | htop | hsub
   · cases hnil
   · dsimp [pushAndMergeTracked] at htop
@@ -709,7 +718,7 @@ theorem feedBlocksTracked_only_subtrees {Hash : Type} (hashNode : Hash → Hash 
     `target`, then replaying `t.blocks` through `feedBlocksTracked` records `(target, xSub)` in `.2`
     where `t.Subtree hashNode target xSub`! -/
 theorem slicing_records_maximal_subblock {Hash : Type} (hashNode : Hash → Hash → Hash)
-    {h P : Nat} (t : EvalTree Hash h P)
+    {h P : Nat} (t : EvalTree Hash h P) (hH : h < 64)
     (hP : 2 ^ h ∣ P)
     (stack recorded : List (Peak × Hash))
     (hstack : ∀ e ∈ stack, h ≤ e.1.h)
@@ -735,7 +744,7 @@ theorem slicing_records_maximal_subblock {Hash : Type} (hashNode : Hash → Hash
     dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hsub_t
     have heq_p : tp = P₀ := by omega
     subst heq_p
-    rcases feedBlocksTracked_evalTree hashNode (EvalTree.cut th tp x₀) stack recorded hstack with
+    rcases feedBlocksTracked_evalTree hashNode (EvalTree.cut th tp x₀) hH stack recorded hstack with
       ⟨_, hmerge, _⟩
     exact ⟨x₀, hmerge _ (pushAndMergeTracked_self_mem hashNode stack ⟨th, tp⟩ x₀), ⟨rfl, rfl⟩⟩
   | @node h' P' l r ihl ihr =>
@@ -746,7 +755,7 @@ theorem slicing_records_maximal_subblock {Hash : Type} (hashNode : Hash → Hash
       dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hsub_t
       have heq_p : tp = P' := by omega
       subst heq_p
-      rcases feedBlocksTracked_evalTree hashNode (EvalTree.node l r) stack recorded hstack with
+      rcases feedBlocksTracked_evalTree hashNode (EvalTree.node l r) hH stack recorded hstack with
         ⟨_, hmerge, _⟩
       exact ⟨hashNode (l.root hashNode) (r.root hashNode),
         hmerge _ (pushAndMergeTracked_self_mem hashNode stack ⟨h' + 1, tp⟩
@@ -757,7 +766,7 @@ theorem slicing_records_maximal_subblock {Hash : Type} (hashNode : Hash → Hash
       have hP_mid : 2 ^ h' ∣ (P' + 2 ^ h') := Nat.dvd_add hP_c (Nat.dvd_refl _)
       have hstack_l : ∀ e ∈ stack, h' ≤ e.1.h := fun e he => by have := hstack e he; omega
       let step₁ := feedBlocksTracked hashNode stack recorded l.blocks
-      rcases feedBlocksTracked_evalTree hashNode l stack recorded hstack_l with ⟨hs₁_eq, _, _⟩
+      rcases feedBlocksTracked_evalTree hashNode l (by omega) stack recorded hstack_l with ⟨hs₁_eq, _, _⟩
       have hs₁_val : (pushAndMergeTracked hashNode stack [] ⟨h', P'⟩ (l.root hashNode)).1 =
           (⟨h', P'⟩, l.root hashNode) :: stack := by
         cases stack with
@@ -786,14 +795,14 @@ theorem slicing_records_maximal_subblock {Hash : Type} (hashNode : Hash → Hash
           omega
         have hno_sup₂ : ∀ bh ∈ r.blocks, Peak.SubsetOf target bh.1 → bh.1.h ≤ target.h :=
           fun bh hmem => hno_sup bh (List.mem_append_right _ hmem)
-        rcases ihr hP_mid step₁.1 step₁.2 hstack_r hsub_right hno_sup₂ ht_le_c with
+        rcases ihr (by omega) hP_mid step₁.1 step₁.2 hstack_r hsub_right hno_sup₂ ht_le_c with
           ⟨xSub, hrec_in₂, hsubIn₂⟩
         dsimp [EvalTree.blocks]
         rw [feedBlocksTracked_append]
         exact ⟨xSub, hrec_in₂, Or.inr (Or.inr hsubIn₂)⟩
       · have hno_sup₁ : ∀ bh ∈ l.blocks, Peak.SubsetOf target bh.1 → bh.1.h ≤ target.h :=
           fun bh hmem => hno_sup bh (List.mem_append_left _ hmem)
-        rcases ihl hP_c stack recorded hstack_l hsub_left hno_sup₁ ht_le_c with
+        rcases ihl (by omega) hP_c stack recorded hstack_l hsub_left hno_sup₁ ht_le_c with
           ⟨xSub, hrec_in₁, hsubIn₁⟩
         dsimp [EvalTree.blocks]
         rw [feedBlocksTracked_append]

@@ -20,8 +20,8 @@ open TwinPeaks
 
 /-- Free symbolic hash algebra (collision-free by constructor disjointness/injectivity). -/
 inductive SymHash where
-  | leaf (digest : String) (salt : SymSeed) : SymHash
-  | unwritten (pad : SymSeed) (h p : Nat) : SymHash
+  | leaf (digest : String) (salt : SymSeed Nat) (seqId : Nat) : SymHash
+  | unwritten (pad : SymSeed Nat) (h p : Nat) : SymHash
   | node (left right : SymHash) : SymHash
   | signMsg (domain : String) (root : SymHash) (seqId : Nat) (height : Nat) : SymHash
   deriving DecidableEq, Repr
@@ -33,18 +33,19 @@ structure SymSig where
   deriving DecidableEq, Repr
 
 /-- Symbolic `CryptoOps` instantiation with explicit `String` application domains. -/
-def symOps : CryptoOps String String SymHash SymSeed Nat Nat Nat SymSig where
+def symOps : CryptoOps String String SymHash (SymSeed Nat) Nat Nat Nat SymSig where
   hashLeaf      := SymHash.leaf
   hashUnwritten := SymHash.unwritten
   -- Symbolic stand-in for `pad_n = BLAKE3_KEYED(K_PAD, K_root || BE8(n))`: height 65 lies above
-  -- the GGM root (height 64), so no GGM tree seed equals or derives it.
-  hashPad       := fun s n => SymSeed.left s 65 n
+  -- the GGM root (height 64), so no GGM tree seed equals or derives it. (Its sequence-ID field
+  -- is a fixed `0`: the pad message carries no sequence ID.)
+  hashPad       := fun s n => SymSeed.left s 0 65 n
   hashNode      := SymHash.node
   hashSign      := SymHash.signMsg
   hashSeq       := fun
     | .root id => id
-    | .left _ h p => h * 1000 + p
-    | .right _ h p => h * 1000 + p + 1
+    | .left _ _ h p => h * 1000 + p
+    | .right _ _ h p => h * 1000 + p + 1
   ggmLeft       := SymSeed.left
   ggmRight      := SymSeed.right
   pubOf         := fun sk => sk + 100
@@ -60,7 +61,7 @@ def appDomain : String := "stockfoil-v1"
 def otherDomain : String := "other-app-v1"
 def authorSk : Nat := 7
 def authorPk : Nat := symOps.pubOf authorSk
-def tabASeedRoot : SymSeed := .root 1
+def tabASeedRoot : SymSeed Nat := .root 1
 def tabASeqId : Nat := symOps.hashSeq tabASeedRoot
 
 /-- 5-commit non-power-of-two session (`height = 3`, `unwritten = 3`). -/
@@ -71,9 +72,9 @@ def seqALeaves : List String := ["a0", "a1", "a2", "a3", "b0", "b1", "a4", "a5"]
 
 /-- Drive `writerSignStep` + `ingestProof` across 8 commits (including a 2-leaf adoption step
     for `["b0", "b1"]` while committing `"a4"` — still a single signature!). -/
-def runWorkedExample : Option (WriterState String SymSeed × TrackerState String SymHash SymSeed Nat SymSig) := do
-  let mut w : WriterState String SymSeed := ⟨[], tabASeedRoot⟩
-  let mut tr : TrackerState String SymHash SymSeed Nat SymSig := ⟨none, [], [], none⟩
+def runWorkedExample : Option (WriterState String (SymSeed Nat) × TrackerState String SymHash (SymSeed Nat) Nat SymSig) := do
+  let mut w : WriterState String (SymSeed Nat) := ⟨[], tabASeedRoot⟩
+  let mut tr : TrackerState String SymHash (SymSeed Nat) Nat SymSig := ⟨none, [], [], none⟩
   -- Steps 0..3: Tab A commits a0..a3 (`adopted = []`)
   for d in ["a0", "a1", "a2", "a3"] do
     let (w', loose, _) := writerSignStep symOps appDomain authorSk w [] d
@@ -94,9 +95,9 @@ def runWorkedExample : Option (WriterState String SymSeed × TrackerState String
   if looseA5.hashes.length != 3 then failure
   -- Full 8-commit proof via `mkFullTreeProof`:
   let leafFn := seqLeafFn symOps w5.commits "a5" tabASeedRoot
-  let root := padTreeHash symOps (symOps.hashPad tabASeedRoot 8) 8 (buildSequenceTree leafFn 3)
+  let root := padTreeHash symOps tabASeqId (symOps.hashPad tabASeedRoot 8) 8 (buildSequenceTree leafFn 3)
   let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId 3)
-  let sPeak := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 3 0
+  let sPeak := deriveSubseed symOps.ggmLeft symOps.ggmRight tabASeqId 64 0 tabASeedRoot 3 0
   let full8 := mkFullTreeProof authorPk tabASeqId 8 [sPeak] none w5.commits sig
   if !verifyProof symOps appDomain full8 id then failure
   pure (w5, tr)
@@ -109,12 +110,12 @@ def runWorkedExample : Option (WriterState String SymSeed × TrackerState String
   | none => false
 
 /-- Full 8-commit plain Merkle tree proof (`height = 3`, `unwritten = 0`, `seedMode = .prefix`). -/
-def fullTreeProof8 : PeakProof Nat Nat SymSeed SymHash Nat SymSig :=
-  let sPk := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 3 0
+def fullTreeProof8 : PeakProof Nat Nat (SymSeed Nat) SymHash Nat SymSig :=
+  let sPk := deriveSubseed symOps.ggmLeft symOps.ggmRight tabASeqId 64 0 tabASeedRoot 3 0
   let tree := buildSequenceTree
     (fun idx => (seqALeaves.getD idx "",
-      deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot 0 idx)) 3
-  let root := padTreeHash symOps (symOps.hashPad tabASeedRoot 8) 8 tree
+      deriveSubseed symOps.ggmLeft symOps.ggmRight tabASeqId 64 0 tabASeedRoot 0 idx)) 3
+  let root := padTreeHash symOps tabASeqId (symOps.hashPad tabASeedRoot 8) 8 tree
   let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId 3)
   mkFullTreeProof authorPk tabASeqId 8 [sPk] none (List.range 8) sig
 
@@ -123,7 +124,7 @@ def fullTreeProof8 : PeakProof Nat Nat SymSeed SymHash Nat SymSig :=
 
 -- Fork keeping B's branch `{a0, a1, a2, b0, b1}` (indices `{0, 1, 2, 4, 5}`):
 -- Expect `seedMode = .revealed`, `unwritten = 0`, `runLengths = [3, 1, 2, 2]`, 3 seeds, 2 hashes!
-def forkBranchB : Option (PeakProof Nat Nat SymSeed SymHash Nat SymSig) :=
+def forkBranchB : Option (PeakProof Nat Nat (SymSeed Nat) SymHash Nat SymSig) :=
   (sliceProof symOps fullTreeProof8 (fun i => seqALeaves.getD i "")
     (fun idx => idx ∈ ([0, 1, 2, 4, 5] : List Nat)) true).map Prod.fst
 
@@ -173,9 +174,9 @@ def forkBranchB : Option (PeakProof Nat Nat SymSeed SymHash Nat SymSig) :=
 -- §7.2 Out-of-order gap fallback: loose commit at `k = 4` arriving on an empty tracker never blocks,
 -- and converts to a valid `seedMode = .revealed` 1-leaf proof!
 #guard
-  let w4 : WriterState String SymSeed := ⟨["c0", "c1", "c2", "c3"], tabASeedRoot⟩
+  let w4 : WriterState String (SymSeed Nat) := ⟨["c0", "c1", "c2", "c3"], tabASeedRoot⟩
   let (_, loose4, _) := writerSignStep symOps appDomain authorSk w4 [] "c4"
-  let emptyTr : TrackerState String SymHash SymSeed Nat SymSig := ⟨none, [], [], none⟩
+  let emptyTr : TrackerState String SymHash (SymSeed Nat) Nat SymSig := ⟨none, [], [], none⟩
   match ingestProof symOps appDomain authorPk emptyTr loose4 with
   | .inr fb =>
     fb.seedMode == .revealed &&
@@ -187,19 +188,19 @@ def forkBranchB : Option (PeakProof Nat Nat SymSeed SymHash Nat SymSig) :=
 -- A valid height-62 tree with `runLengths = [2^62 - 2, 2]` (61 hidden sibling hashes + 2 revealed
 -- leaves) verifies AND slices down to 1 leaf in milliseconds — proving `sliceProof` is
 -- `O(|entries| + |hashes| + height)` and never expands `2^62`!
-def sparseHeight62Proof : PeakProof Nat Nat SymSeed SymHash String SymSig :=
+def sparseHeight62Proof : PeakProof Nat Nat (SymSeed Nat) SymHash String SymSig :=
   let h : Nat := 62
   let hiddenLen : Nat := 2 ^ h - 2
   let hidBlocks := cover 0 hiddenLen
-  let sPeak := deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 tabASeedRoot h 0
-  let fakeHashes := hidBlocks.map (fun b => SymHash.leaf s!"hidden_{b.h}_{b.p}" (.root 99))
-  let sLeaf0 := deriveSubseed symOps.ggmLeft symOps.ggmRight h 0 sPeak 0 hiddenLen
-  let sLeaf1 := deriveSubseed symOps.ggmLeft symOps.ggmRight h 0 sPeak 0 (hiddenLen + 1)
-  let hLeaf0 := symOps.hashLeaf "d_penult" sLeaf0
-  let hLeaf1 := symOps.hashLeaf "d_last" sLeaf1
+  let sPeak := deriveSubseed symOps.ggmLeft symOps.ggmRight tabASeqId 64 0 tabASeedRoot h 0
+  let fakeHashes := hidBlocks.map (fun b => SymHash.leaf s!"hidden_{b.h}_{b.p}" (.root 99) tabASeqId)
+  let sLeaf0 := deriveSubseed symOps.ggmLeft symOps.ggmRight tabASeqId h 0 sPeak 0 hiddenLen
+  let sLeaf1 := deriveSubseed symOps.ggmLeft symOps.ggmRight tabASeqId h 0 sPeak 0 (hiddenLen + 1)
+  let hLeaf0 := symOps.hashLeaf "d_penult" sLeaf0 tabASeqId
+  let hLeaf1 := symOps.hashLeaf "d_last" sLeaf1 tabASeqId
   let allBlocks := hidBlocks.zip fakeHashes |>.map (fun bh => (bh.1.h, bh.2))
   let finalStack := feedBlocks symOps.hashNode [] (allBlocks ++ [(0, hLeaf0), (0, hLeaf1)])
-  let root := match finalStack with | [(_, r)] => r | _ => SymHash.leaf "err" (.root 0)
+  let root := match finalStack with | [(_, r)] => r | _ => SymHash.leaf "err" (.root 0) 0
   let sig := symOps.sign authorSk (symOps.hashSign appDomain root tabASeqId h)
   { author := authorPk, seqId := tabASeqId, height := h, unwritten := 0, pad := none,
     firstHidden := true, runLengths := [hiddenLen, 2], seedMode := .prefix,
@@ -232,6 +233,7 @@ def symScheme : Spec.Scheme String Nat Nat String :=
     | [compact5] =>
       symScheme.isCompact compact5 &&
       !symScheme.isRedacted compact5 &&
+      symScheme.isSplittable compact5 &&
       compact5.height == 3 &&
       compact5.unwritten == 3 &&
       compact5.pad.isSome &&
@@ -297,7 +299,7 @@ def symScheme : Spec.Scheme String Nat Nat String :=
     | _ => false
   | none => false
 
--- **Count Hiding Under Redaction (`redaction_hides_count`):**
+-- **Count Hiding Under Redaction (`redaction_hides_count_shape`, `redaction_hides_count_opaque`):**
 -- Sessions of 5 and 8 commits share height 3. Redacting both to the same kept positions `{0, 1, 2}`
 -- gives the same shape (`unwritten = 0`, no pad, `runLengths = [3, 5]`, 1 seed, 2 hashes) and the
 -- same hidden spans `[3, 4)` and `[4, 8)`, though `[4, 8)` covers 1 excised commit plus 3 padding
@@ -336,27 +338,43 @@ def symScheme : Spec.Scheme String Nat Nat String :=
     | _ => false
   | none => false
 
-/-- The symbolic pad stand-in `hashPad s n = left s 65 n` satisfies the `SoundCrypto.padSeparated`
-    premise: no GGM sub-block seed of `s` below height 64 derives it. -/
-theorem symOps_padSeparated (rootSeed : SymSeed) (n h p : Nat) (hh : h < 64) :
-    ¬ IsSeedDescendant (deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 rootSeed h p)
+-- Boundary slicing (`redact = false`) is defined only for proofs that carry prefix seeds (§8.1):
+-- the first loose step of a session (span 1) slices without redaction; the second (span 2) is not
+-- splittable, so `slice … false` fails while `slice … true` (redaction) succeeds.
+#guard
+  let w0 := symScheme.newWriter tabASeedRoot
+  let (w1, p1) := symScheme.sign appDomain authorSk w0 "c0"
+  let (_, p2) := symScheme.sign appDomain authorSk w1 "c1"
+  symScheme.isSplittable p1 && !symScheme.isSplittable p2 &&
+  (match symScheme.slice p1 (fun _ => true) false with
+   | some s1 => !symScheme.isRedacted s1 && symScheme.verify appDomain s1 == some (authorPk, ["c0"])
+   | none => false) &&
+  (symScheme.slice p2 (fun _ => true) false).isNone &&
+  (match symScheme.slice p2 (fun _ => true) true with
+   | some s2 => symScheme.isRedacted s2 && symScheme.verify appDomain s2 == some (authorPk, ["c1"])
+   | none => false)
+
+/-- The symbolic pad stand-in `hashPad s n = left s 0 65 n` satisfies the `SymbolicSeeds.padSeparated`
+    premise: no GGM sub-block seed of `s` below height 64, under any sequence ID, derives it. -/
+theorem symOps_padSeparated (rootSeed : SymSeed Nat) (sid n h p : Nat) (hh : h < 64) :
+    ¬ IsSeedDescendant (deriveSubseed symOps.ggmLeft symOps.ggmRight sid 64 0 rootSeed h p)
         (symOps.hashPad rootSeed n) := by
   intro hdesc
-  change IsSeedDescendant (deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed h p)
-    (SymSeed.left rootSeed 65 n) at hdesc
+  change IsSeedDescendant (deriveSubseed SymSeed.left SymSeed.right sid 64 0 rootSeed h p)
+    (SymSeed.left rootSeed 0 65 n) at hdesc
   have hnot : ¬ (64 ≤ h) := by omega
   rw [deriveSubseed.eq_def] at hdesc
   simp only [hnot, ↓reduceIte, Nat.reduceSub, Nat.zero_add] at hdesc
-  -- The sub-block seed descends from the height-63 child `left s 63 0` or `right s 63 2^63`.
-  have key : ∀ child : SymSeed, child.depth = rootSeed.depth + 1 →
-      child ≠ SymSeed.left rootSeed 65 n →
-      IsSeedDescendant child (SymSeed.left rootSeed 65 n) → False := by
+  -- The sub-block seed descends from the height-63 child `left s sid 63 0` or `right s sid 63 2^63`.
+  have key : ∀ child : SymSeed Nat, child.depth = rootSeed.depth + 1 →
+      child ≠ SymSeed.left rootSeed 0 65 n →
+      IsSeedDescendant child (SymSeed.left rootSeed 0 65 n) → False := by
     intro child hd hne hc
     exact hne (hc.eq_of_depth_eq (by simp [SymSeed.depth, hd]))
   split at hdesc
-  · exact key (.left rootSeed 63 0) (by simp [SymSeed.depth]) (by simp)
-      ((deriveSubseed_isDescendant 63 0 _ h p).trans hdesc)
-  · exact key (.right rootSeed 63 (2 ^ 63)) (by simp [SymSeed.depth]) (by simp)
-      ((deriveSubseed_isDescendant 63 (2 ^ 63) _ h p).trans hdesc)
+  · exact key (.left rootSeed sid 63 0) (by simp [SymSeed.depth]) (by simp)
+      ((deriveSubseed_isDescendant sid 63 0 _ h p).trans hdesc)
+  · exact key (.right rootSeed sid 63 (2 ^ 63)) (by simp [SymSeed.depth]) (by simp)
+      ((deriveSubseed_isDescendant sid 63 (2 ^ 63) _ h p).trans hdesc)
 
 end TwinPeaks.Examples

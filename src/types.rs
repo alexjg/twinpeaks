@@ -1,8 +1,9 @@
 //! Core commit, author, sequence, seed, and signature value types, plus [`Error`].
 //!
 //! Twin Peaks authenticates sequences of opaque 32-octet [`Digest`] leaves under an author's
-//! 32-octet Ed25519 [`PublicKey`]. Each [`Writer`](crate::Writer) instance generates a fresh,
-//! ephemeral 16-octet secret [`RootSeed`] from which it derives:
+//! 32-octet Ed25519 [`PublicKey`]. Each writer ([`Writer`](crate::Writer) or
+//! [`FrontierWriter`](crate::FrontierWriter)) is created with a fresh, ephemeral 16-octet secret
+//! [`RootSeed`] from which it derives:
 //!
 //! - a public 16-octet [`SequenceId`] (`BLAKE3_KEYED(K_SEQ, root_seed)[0..16]`), and
 //! - a binary GGM tree of 16-octet [`Seed`] values whose height-0 leaves blind individual
@@ -10,15 +11,16 @@
 //!
 //! # Secret vs. Public Values
 //!
-//! - **Secret (writer-only):** [`RootSeed`] is non-`Copy`, non-`Clone`, redacted in [`Debug`],
-//!   and overwritten with zeros on [`Drop`]. It must never be persisted, shared across processes,
-//!   or derived deterministically from an Ed25519 signing key.
-//! - **Conditionally disclosed:** [`Seed`] values inside a [`PeakProof`](crate::PeakProof) reveal
-//!   blinding salts *only* for the dyadic subtrees covered by those seeds; slicing with
-//!   `redact = true` replaces wider ancestor seeds with narrower revealed-block seeds so excised
-//!   leaves remain blinded by 128-bit salts, provided every unredacted copy is then destroyed.
-//!   These seeds are ordinary data: only [`RootSeed`] is wiped from memory by this crate.
-//! - **Public:** [`Digest`], [`NodeHash`], [`PublicKey`], [`Signature`], and [`SequenceId`].
+//! - Secret (writer only): [`RootSeed`] is neither `Copy` nor `Clone`, is redacted in [`Debug`],
+//!   and is overwritten with zeros on [`Drop`]. It must never be persisted, shared across
+//!   processes, or derived deterministically from an Ed25519 signing key.
+//! - Disclosed selectively: a [`Seed`] inside a [`PeakProof`](crate::PeakProof) reveals the
+//!   blinding salts of the dyadic block it covers and nothing else.
+//!   [`redact_proof`](crate::redact_proof) replaces wider ancestor seeds with seeds of revealed
+//!   blocks, so excised leaves stay blinded by 128-bit salts, provided every unredacted copy is
+//!   then destroyed. These seeds, and the pads in proofs, are ordinary data: this crate wipes
+//!   only [`RootSeed`] from memory.
+//! - Public: [`Digest`], [`NodeHash`], [`PublicKey`], [`Signature`], and [`SequenceId`].
 #[cfg(not(verus_keep_ghost))]
 use verus_builtin_macros::verus;
 #[cfg(verus_keep_ghost)]
@@ -30,15 +32,16 @@ verus! {
 ///
 /// Twin Peaks treats digests as uninterpreted 32-octet values (typically commit or object hashes
 /// computed by the host application). Before entering the Merkle tree, each leaf digest at index
-/// `i` is blinded with its 16-octet GGM leaf salt via [`hash_leaf`](crate::domain::hash_leaf).
+/// `i` is blinded with its 16-octet GGM leaf salt and the sequence ID:
+/// `BLAKE3_KEYED(K_LEAF, digest || salt || seq_id)` (specification §2.2, §3.3).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Digest(pub [u8; 32]);
 
 /// A 32-octet Merkle subtree or tree-root hash.
 ///
-/// Produced by [`hash_leaf`](crate::domain::hash_leaf), [`hash_node`](crate::domain::hash_node),
-/// or [`hash_unwritten`](crate::domain::hash_unwritten).
+/// A blinded leaf hash, the hash of two sibling nodes, or the blinded hash of an unwritten padding
+/// block (specification §2.2, §3.3).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct NodeHash(pub [u8; 32]);
@@ -56,10 +59,11 @@ pub struct PublicKey(pub [u8; 32]);
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Signature(pub [u8; 64]);
 
-/// A 16-octet public identifier uniquely naming one [`Writer`](crate::Writer) sequence.
+/// A 16-octet public identifier of one writer's sequence.
 ///
-/// Computed as the first 16 octets of `BLAKE3_KEYED(K_SEQ, root_seed)` via
-/// [`hash_seq`](crate::domain::hash_seq). Safe to transmit, index, and store publicly.
+/// Computed as the first 16 octets of `BLAKE3_KEYED(K_SEQ, root_seed)` (specification §2.2), so
+/// distinct random root seeds give distinct IDs with overwhelming probability; a dishonest author
+/// can choose one. Safe to transmit, index, and store publicly.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct SequenceId(pub [u8; 16]);
@@ -67,23 +71,22 @@ pub struct SequenceId(pub [u8; 16]);
 /// A 16-octet GGM subtree seed (for `height > 0`) or leaf blinding salt (for `height == 0`).
 ///
 /// Possession of the `Seed` for an aligned dyadic block `[p, p + 2^h)` lets any party
-/// deterministically derive the seeds and leaf salts of all `2^h` leaves inside that block via
-/// [`derive_subseed`](crate::ggm::derive_subseed) or
-/// [`BlockSaltCursor`](crate::ggm::BlockSaltCursor), while revealing nothing about sibling blocks.
+/// deterministically derive the seeds and leaf salts of all `2^h` leaves inside that block by
+/// walking down the GGM tree (specification §3.2), while revealing nothing about sibling blocks.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Seed(pub [u8; 16]);
 
-/// Ephemeral 16-octet secret root seed of a [`Writer`](crate::Writer) sequence.
+/// Ephemeral 16-octet secret root seed of one writer's sequence.
 ///
-/// `RootSeed` sits at height 64 of the writer's GGM tree (`[0, 2^64)`). It intentionally omits
-/// `Copy` and `Clone`, formats as `RootSeed([REDACTED])` in [`Debug`], and overwrites its bytes
-/// with zeros when dropped.
+/// `RootSeed` sits at height 64 of the writer's GGM tree (`[0, 2^64)`) and also derives the
+/// writer's per-signature pads. It deliberately omits `Copy` and `Clone`, formats as
+/// `RootSeed([REDACTED])` in [`Debug`], and overwrites its bytes with zeros when dropped.
 ///
 /// # Security
 ///
-/// A `RootSeed` (and the [`Writer`](crate::Writer) that owns it) **must** stay in memory within a
-/// single process:
+/// A `RootSeed` (and the [`Writer`](crate::Writer) or [`FrontierWriter`](crate::FrontierWriter)
+/// that owns it) must stay in memory within a single process:
 ///
 /// - Never persist a `RootSeed` to disk, local storage, or snapshots (a crash recovery or VM
 ///   fork would sign two different digests at the same leaf index, breaking salt hiding and
@@ -119,46 +122,151 @@ impl RootSeed {
     }
 }
 
-/// Errors returned by Twin Peaks signing, verification, slicing, and reunification.
+/// Errors returned by Twin Peaks signing, verification, slicing, reunification and sequence
+/// tracking.
+///
+/// The variants below name the [`FrontierWriter`](crate::FrontierWriter) and
+/// [`FrontierTracker`](crate::FrontierTracker) methods that return them. The
+/// [`Writer`](crate::Writer) and [`Tracker`](crate::Tracker) methods of the same name return the
+/// same errors, except that `Writer::full_proof` and `Tracker::full_proof` can return only
+/// [`Error::EmptySequence`]. [`Tracker::resume`](crate::Tracker::resume) and
+/// [`Tracker::resume_with_leaves`](crate::Tracker::resume_with_leaves) return
+/// [`Error::NotPrefixProof`] or [`Error::CannotAdvance`].
+///
+/// The enum is `#[non_exhaustive]`: later versions may add variants, so a `match` on it needs a
+/// wildcard arm.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
+#[non_exhaustive]
 pub enum Error {
     /// Author [`PublicKey`] failed Ed25519 point decompression. A key that decodes but has small
     /// order is reported as [`Error::InvalidSignature`] instead.
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`reunite_proof`](crate::reunite_proof)
+    /// and [`FrontierWriter::complete_step`](crate::FrontierWriter::complete_step) /
+    /// [`FrontierWriter::step`](crate::FrontierWriter::step).
     InvalidPublicKey,
-    /// Tree bounds (`height < 64` and `unwritten < 2^height`), dyadic peak alignment, sequence
-    /// capacity (`MAX_LEAVES`), or `PreparedStep` sequence length check failed.
-    InvalidPeak,
-    /// `run_lengths` was empty, contained a zero-length run, overflowed `u64`, or did not sum to
-    /// the leaf span `2^height - unwritten`.
+    /// Malformed tree geometry: `height >= 64` or `unwritten >= 2^height`, a proof (in any seed
+    /// mode) that [`verify_proof`](crate::verify_proof) finds with a height other than the minimal
+    /// `ceil_log2(s)` for its span `s = 2^height - unwritten`, `n` outside `1..=MAX_LEAVES` in
+    /// [`PeakProof::full_tree`](crate::PeakProof::full_tree), or a Merkle fold that does not
+    /// produce a single root at the stated height.
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`slice_proof`](crate::slice_proof),
+    /// [`redact_proof`](crate::redact_proof), [`reunite_proof`](crate::reunite_proof) and
+    /// [`PeakProof::full_tree`](crate::PeakProof::full_tree).
+    InvalidGeometry,
+    /// Appending `adopted.len() + 1` leaves would take the sequence past
+    /// [`MAX_LEAVES`](crate::MAX_LEAVES) (`2^63`). Rotate to a fresh [`FrontierWriter`](crate::FrontierWriter) with
+    /// a new random [`RootSeed`].
+    ///
+    /// Returned by [`FrontierWriter::prepare_step`](crate::FrontierWriter::prepare_step) and
+    /// [`FrontierWriter::step`](crate::FrontierWriter::step).
+    SequenceFull,
+    /// The [`FrontierWriter`](crate::FrontierWriter) has committed another step since the
+    /// [`PreparedStep`](crate::PreparedStep) was created, so the prepared step no longer extends
+    /// it, or the prepared step was created by another writer (another sequence ID or domain).
+    /// Prepare the step again on this writer.
+    ///
+    /// Returned by [`FrontierWriter::complete_step`](crate::FrontierWriter::complete_step).
+    StalePreparedStep,
+    /// `run_lengths` was empty, contained a zero-length run, overflowed `u64`, did not sum to the
+    /// leaf span `2^height - unwritten`, or (for a `LooseStep` proof) was not the canonical
+    /// loose-step run shape.
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`slice_proof`](crate::slice_proof) and
+    /// [`redact_proof`](crate::redact_proof).
     InvalidRuns,
-    /// Proof revealed zero leaves, or `entries.len()` did not equal the sum of revealed runs.
+    /// Proof revealed zero leaves, or `entries.len()` did not equal the sum of revealed runs (or,
+    /// in [`PeakProof::full_tree`](crate::PeakProof::full_tree), `n`; in the `full_proof`
+    /// methods, the sequence's leaf count).
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`slice_proof`](crate::slice_proof),
+    /// [`redact_proof`](crate::redact_proof),
+    /// [`PeakProof::full_tree`](crate::PeakProof::full_tree),
+    /// [`FrontierTracker::full_proof`](crate::FrontierTracker::full_proof) and
+    /// [`FrontierWriter::full_proof`](crate::FrontierWriter::full_proof).
     InvalidEntries,
+    /// A [`DigestResolver`](crate::DigestResolver) returned `None` for an entry the proof reveals:
+    /// for example a [`TableResolver`](crate::TableResolver) index outside its table, or a store
+    /// that does not hold the entry. The proof cannot be checked or sliced without that digest.
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`slice_proof`](crate::slice_proof),
+    /// [`redact_proof`](crate::redact_proof), [`reunite_proof`](crate::reunite_proof) and their
+    /// `_with` closure forms.
+    UnresolvedEntry,
     /// `seeds.len()` did not match the count required by [`SeedMode`](crate::SeedMode) (`1` for
-    /// `LooseStep`, `popcount(n)` for `Prefix`, or total revealed dyadic cover blocks for
-    /// `Revealed`), or cover derivation failed.
+    /// `LooseStep`, `popcount(s)` for `Prefix` with span `s`, or the total number of dyadic cover
+    /// blocks of the revealed runs for `Revealed`), or a revealed leaf is not covered by any
+    /// supplied seed (for example, a `LooseStep` proof revealing leaves outside its step block).
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`slice_proof`](crate::slice_proof),
+    /// [`redact_proof`](crate::redact_proof), [`reunite_proof`](crate::reunite_proof) and
+    /// [`PeakProof::full_tree`](crate::PeakProof::full_tree).
     InvalidSeeds,
     /// `hashes.len()` did not match the total number of dyadic cover blocks across hidden runs.
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`slice_proof`](crate::slice_proof) and
+    /// [`redact_proof`](crate::redact_proof).
     InvalidHashes,
     /// Strict Ed25519 signature verification failed under the supplied [`Domain`](crate::Domain)
     /// and [`PublicKey`]. Also returned when the public key decodes but has small order.
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`reunite_proof`](crate::reunite_proof)
+    /// and [`FrontierWriter::complete_step`](crate::FrontierWriter::complete_step) /
+    /// [`FrontierWriter::step`](crate::FrontierWriter::step).
     InvalidSignature,
     /// Slicing predicate retained zero revealed leaves (`PeakProof` must reveal at least one leaf).
+    ///
+    /// Returned by [`slice_proof`](crate::slice_proof) and [`redact_proof`](crate::redact_proof).
     EmptySlice,
-    /// Requested a non-redacting slice (`redact = false`) from a proof that does not carry
-    /// prefix-wide seeds ([`SeedMode::Prefix`](crate::SeedMode::Prefix), or `LooseStep` at `n == 1`).
-    CannotPreserveWideSeeds,
-    /// Reserved error for signature count mismatch against prepared peaks.
-    SignatureCountMismatch,
-    /// Digest count passed to [`reunite_peak`](crate::reunite_peak) did not equal the tree's
+    /// [`slice_proof`](crate::slice_proof) (a non-redacting boundary slice) was given a proof that
+    /// does not carry prefix seeds: a [`SeedMode::Revealed`](crate::SeedMode::Revealed) proof, or a
+    /// [`SeedMode::LooseStep`](crate::SeedMode::LooseStep) proof with span greater than 1.
+    MissingPrefixSeeds,
+    /// Digest count passed to [`reunite_proof`](crate::reunite_proof) did not equal the tree's
     /// leaf span `2^height - unwritten`.
     InvalidReunificationLength,
-    /// [`reunite_peak`](crate::reunite_peak) was called on a proof whose `seed_mode` is not
-    /// [`SeedMode::Prefix`](crate::SeedMode::Prefix).
-    MissingWideSeed,
     /// [`PeakProof::pad`](crate::PeakProof::pad) was absent although `unwritten > 0`, or present
     /// although `unwritten == 0`.
+    ///
+    /// Returned by [`verify_proof`](crate::verify_proof), [`slice_proof`](crate::slice_proof),
+    /// [`redact_proof`](crate::redact_proof), [`reunite_proof`](crate::reunite_proof) and
+    /// [`PeakProof::full_tree`](crate::PeakProof::full_tree).
     InvalidPad,
+    /// A [`Verified`](crate::Verified) token passed to a
+    /// [`FrontierTracker`](crate::FrontierTracker) was verified under a different
+    /// [`Domain`](crate::Domain), or its proof is for a different author or sequence ID than the
+    /// tracker's.
+    ///
+    /// Returned by [`FrontierTracker::admit_step`](crate::FrontierTracker::admit_step) and
+    /// [`FrontierTracker::advance_from_proof`](crate::FrontierTracker::advance_from_proof).
+    WrongSequence,
+    /// [`FrontierTracker::admit_step`](crate::FrontierTracker::admit_step) was given a proof that
+    /// does not have the loose-proof shape
+    /// ([`PeakProof::is_loose_form`](crate::PeakProof::is_loose_form) is `false`).
+    NotLooseStep,
+    /// An operation that needs the prefix seeds of a whole tree was given a proof whose
+    /// `seed_mode` is not [`SeedMode::Prefix`](crate::SeedMode::Prefix).
+    ///
+    /// Returned by [`reunite_proof`](crate::reunite_proof) and
+    /// [`FrontierTracker::advance_from_proof`](crate::FrontierTracker::advance_from_proof).
+    NotPrefixProof,
+    /// [`FrontierTracker::advance_from_proof`](crate::FrontierTracker::advance_from_proof) was
+    /// given a proof whose span is not greater than the tracker's current count.
+    StaleProof,
+    /// [`FrontierTracker::advance_from_proof`](crate::FrontierTracker::advance_from_proof) could
+    /// not extend the tracked prefix: `tail_digests` did not hold exactly the missing digests'
+    /// count, the proof's seeds disagree with the tracked frontier, or the root rebuilt from the
+    /// tracked frontier and `tail_digests` differs from the proof's verified root.
+    CannotAdvance,
+    /// A compact proof was requested for a sequence with no leaves yet: a
+    /// [`FrontierTracker`](crate::FrontierTracker) that has admitted nothing, or a
+    /// [`FrontierWriter`](crate::FrontierWriter) that has completed no step.
+    ///
+    /// Returned by [`FrontierTracker::full_proof`](crate::FrontierTracker::full_proof) and
+    /// [`FrontierWriter::full_proof`](crate::FrontierWriter::full_proof).
+    EmptySequence,
 }
 
 } // verus!
@@ -198,22 +306,35 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
             Self::InvalidPublicKey => "invalid Ed25519 public key",
-            Self::InvalidPeak => "invalid dyadic peak height or alignment",
-            Self::InvalidRuns => "invalid run lengths for peak",
+            Self::InvalidGeometry => {
+                "invalid tree geometry: height, unwritten count or Merkle fold"
+            }
+            Self::SequenceFull => "step would exceed the maximum sequence length (2^63 leaves)",
+            Self::StalePreparedStep => {
+                "prepared step does not extend this writer (stale or from another writer)"
+            }
+            Self::InvalidRuns => "invalid run lengths",
             Self::InvalidEntries => "invalid revealed entry count",
-            Self::InvalidSeeds => "invalid GGM seed count",
+            Self::UnresolvedEntry => "a revealed entry could not be resolved to a digest",
+            Self::InvalidSeeds => "invalid GGM seed count or seed coverage",
             Self::InvalidHashes => "invalid hidden subtree hash count",
             Self::InvalidSignature => "invalid Ed25519 signature",
-            Self::EmptySlice => "cannot slice peak proof to an empty subset",
-            Self::CannotPreserveWideSeeds => {
-                "cannot preserve prefix seeds: proof does not carry them"
-            }
-            Self::SignatureCountMismatch => "signature count does not match prepared peaks",
+            Self::EmptySlice => "cannot slice a proof to an empty subset",
+            Self::MissingPrefixSeeds => "boundary slice requires a proof that carries prefix seeds",
             Self::InvalidReunificationLength => {
                 "reunification requires all written digests of the tree"
             }
-            Self::MissingWideSeed => "reunification requires a SeedMode::Prefix proof",
             Self::InvalidPad => "padding pad must be present iff unwritten > 0",
+            Self::WrongSequence => {
+                "verified proof is for a different domain, author or sequence than the tracker"
+            }
+            Self::NotLooseStep => "proof is not in canonical loose-step form",
+            Self::NotPrefixProof => "operation requires a SeedMode::Prefix proof",
+            Self::StaleProof => "proof does not extend beyond the tracked leaf count",
+            Self::CannotAdvance => {
+                "tail digests, seeds or root are inconsistent with the tracked prefix"
+            }
+            Self::EmptySequence => "sequence has no leaves to prove",
         };
         f.write_str(msg)
     }

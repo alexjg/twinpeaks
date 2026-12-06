@@ -1,4 +1,7 @@
-//! Domain-separated keyed-BLAKE3 hash primitives and application [`Domain`] keys.
+//! Domain-separated keyed-BLAKE3 hash primitives (specification §2.2) and application [`Domain`]
+//! keys.
+//!
+//! Crate-private except for [`Domain`], which is re-exported at the crate root.
 //!
 //! Every hash in Twin Peaks uses BLAKE3 in 32-octet keyed mode (`blake3::keyed_hash`). Seven fixed
 //! internal keys separate Merkle leaves, internal Merkle nodes, unwritten padding blocks, the
@@ -8,28 +11,18 @@
 //!
 //! | Constant / Type | Key derivation | Message layout | Input size |
 //! | --- | --- | --- | ---: |
-//! | [`K_LEAF`] | `derive_key("twinpeaks-v1 leaf", b"")` | `digest(32) \|\| salt(16)` | 48 B |
-//! | [`K_NODE`] | `derive_key("twinpeaks-v1 node", b"")` | `left(32) \|\| right(32)` | 64 B |
-//! | [`K_UNWRITTEN`] | `derive_key("twinpeaks-v1 unwritten", b"")` | `pad(16) \|\| BE1(h) \|\| BE8(p)` | 25 B |
-//! | [`K_PAD`] | `derive_key("twinpeaks-v1 pad", b"")` | `k_root(16) \|\| BE8(n)` | 24 B |
-//! | [`K_SEQ`] | `derive_key("twinpeaks-v1 seq", b"")` | `k_root(16)` | 16 B |
-//! | [`K_GGM_L`] | `derive_key("twinpeaks-v1 ggm-left", b"")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 B |
-//! | [`K_GGM_R`] | `derive_key("twinpeaks-v1 ggm-right", b"")` | `seed(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 25 B |
-//! | [`Domain`] | `derive_key("twinpeaks-v1 root", context)` | `root(32) \|\| seq_id(16) \|\| BE1(height)` | 49 B |
+//! | `K_LEAF` | `derive_key("twinpeaks-v1 leaf", b"")` | `digest(32) \|\| salt(16) \|\| seq_id(16)` | 64 B |
+//! | `K_NODE` | `derive_key("twinpeaks-v1 node", b"")` | `left(32) \|\| right(32)` | 64 B |
+//! | `K_UNWRITTEN` | `derive_key("twinpeaks-v1 unwritten", b"")` | `pad(16) \|\| BE1(h) \|\| BE8(p)` | 25 B |
+//! | `K_PAD` | `derive_key("twinpeaks-v1 pad", b"")` | `k_root(16) \|\| BE8(n)` | 24 B |
+//! | `K_SEQ` | `derive_key("twinpeaks-v1 seq", b"")` | `k_root(16)` | 16 B |
+//! | `K_GGM_L` | `derive_key("twinpeaks-v1 ggm-left", b"")` | `seed(16) \|\| seq_id(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 41 B |
+//! | `K_GGM_R` | `derive_key("twinpeaks-v1 ggm-right", b"")` | `seed(16) \|\| seq_id(16) \|\| BE1(child_h) \|\| BE8(child_p)` | 41 B |
+//! | `Domain` | `derive_key("twinpeaks-v1 root", context)` | `root(32) \|\| seq_id(16) \|\| BE1(height)` | 49 B |
 //!
 //! Every message is at most 64 octets, so each primitive call executes a single BLAKE3 block
-//! compression. Seeds, leaf salts, and sequence IDs truncate the 32-octet digest to its first 16
-//! octets (`[0..16]`).
-//!
-//! # Examples
-//!
-//! ```
-//! use twinpeaks::Domain;
-//!
-//! // Applications sharing Ed25519 keys across protocols should bind a distinct context:
-//! let app_domain = Domain::from_context(b"my-commit-graph-v1");
-//! assert_ne!(app_domain, Domain::DEFAULT);
-//! ```
+//! compression. Seeds, leaf salts, pads, and sequence IDs truncate the 32-octet digest to its
+//! first 16 octets (`[0..16]`).
 use crate::trusted::blake3_boundary;
 #[cfg(verus_keep_ghost)]
 use crate::trusted::blake3_boundary::keyed_digest;
@@ -91,18 +84,31 @@ pub const K_SIGN_DEFAULT: [u8; 32] = [
 
 /// Application domain-separator key binding Ed25519 root signatures to a specific protocol.
 ///
-/// Wraps the 32-octet keyed-BLAKE3 key `blake3::derive_key("twinpeaks-v1 root", context)` used by
-/// [`hash_sign`]. Proofs signed under one `Domain` fail verification with
+/// Wraps the 32-octet BLAKE3 key `blake3::derive_key("twinpeaks-v1 root", context)`. Every tree
+/// root is signed as the 32-octet message `BLAKE3_KEYED(domain, root || seq_id || BE1(height))`
+/// (specification §2.2), so proofs signed under one `Domain` fail verification with
 /// [`Error::InvalidSignature`](crate::Error::InvalidSignature) under any other `Domain`.
 ///
 /// Applications that may share Ed25519 keys with other protocols should derive a dedicated domain
 /// via [`Domain::from_context`] rather than using [`Domain::DEFAULT`].
+///
+/// # Examples
+///
+/// ```
+/// use twinpeaks::Domain;
+///
+/// // Applications sharing Ed25519 keys across protocols should bind a distinct context:
+/// let app_domain = Domain::from_context(b"my-commit-graph-v1");
+/// assert_ne!(app_domain, Domain::DEFAULT);
+/// assert_eq!(Domain::DEFAULT, Domain::from_context(b""));
+/// ```
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub struct Domain(pub [u8; 32]);
 
 impl Domain {
-    /// Default Twin Peaks domain derived from the empty context (`b""`, equal to [`K_SIGN_DEFAULT`]).
+    /// Default Twin Peaks domain derived from the empty context:
+    /// `blake3::derive_key("twinpeaks-v1 root", b"")`.
     pub const DEFAULT: Self = Self(K_SIGN_DEFAULT);
 
     /// Construct a `Domain` directly from a precomputed 32-octet `derive_key("twinpeaks-v1 root", context)` output.
@@ -136,8 +142,8 @@ pub open spec fn spec_first16(x: [u8; 32]) -> [u8; 16] {
     ]
 }
 
-pub open spec fn spec_hash_leaf(digest: Digest, salt: Seed) -> NodeHash {
-    NodeHash(keyed_digest(K_LEAF, digest.0@ + salt.0@))
+pub open spec fn spec_hash_leaf(digest: Digest, salt: Seed, seq_id: SequenceId) -> NodeHash {
+    NodeHash(keyed_digest(K_LEAF, digest.0@ + salt.0@ + seq_id.0@))
 }
 
 pub open spec fn spec_hash_node(left: NodeHash, right: NodeHash) -> NodeHash {
@@ -167,12 +173,17 @@ pub open spec fn spec_hash_seq(k_root: [u8; 16]) -> SequenceId {
     SequenceId(spec_first16(keyed_digest(K_SEQ, k_root@)))
 }
 
-pub open spec fn spec_ggm_left(seed: Seed, child_h: u8, child_p: u64) -> Seed {
-    Seed(spec_first16(keyed_digest(K_GGM_L, seed.0@ + seq![child_h] + spec_be8(child_p))))
+/// GGM message `seed(16) || seq_id(16) || BE1(child_h) || BE8(child_p)` (§2.2, §3.2).
+pub open spec fn spec_ggm_msg(seed: Seed, seq_id: SequenceId, child_h: u8, child_p: u64) -> Seq<u8> {
+    seed.0@ + seq_id.0@ + seq![child_h] + spec_be8(child_p)
 }
 
-pub open spec fn spec_ggm_right(seed: Seed, child_h: u8, child_p: u64) -> Seed {
-    Seed(spec_first16(keyed_digest(K_GGM_R, seed.0@ + seq![child_h] + spec_be8(child_p))))
+pub open spec fn spec_ggm_left(seed: Seed, seq_id: SequenceId, child_h: u8, child_p: u64) -> Seed {
+    Seed(spec_first16(keyed_digest(K_GGM_L, spec_ggm_msg(seed, seq_id, child_h, child_p))))
+}
+
+pub open spec fn spec_ggm_right(seed: Seed, seq_id: SequenceId, child_h: u8, child_p: u64) -> Seed {
+    Seed(spec_first16(keyed_digest(K_GGM_R, spec_ggm_msg(seed, seq_id, child_h, child_p))))
 }
 
 fn first16(bytes: &[u8; 32]) -> (out: [u8; 16])
@@ -202,12 +213,12 @@ fn be8_bytes(x: u64) -> (out: [u8; 8])
     out
 }
 
-/// Hash a written leaf [`Digest`] blinded by its 16-octet leaf `salt`:
-/// `BLAKE3_KEYED(K_LEAF, digest || salt)`.
-pub fn hash_leaf(digest: &Digest, salt: &Seed) -> (out: NodeHash)
-    ensures out == spec_hash_leaf(*digest, *salt),
+/// Hash a written leaf [`Digest`] blinded by its 16-octet leaf `salt`, bound to the sequence
+/// `seq_id`: `BLAKE3_KEYED(K_LEAF, digest || salt || seq_id)`.
+pub fn hash_leaf(digest: &Digest, salt: &Seed, seq_id: &SequenceId) -> (out: NodeHash)
+    ensures out == spec_hash_leaf(*digest, *salt, *seq_id),
 {
-    let mut buf: [u8; 48] = [0u8; 48];
+    let mut buf: [u8; 64] = [0u8; 64];
     let mut i: usize = 0;
     while i < 32
         invariant
@@ -229,7 +240,19 @@ pub fn hash_leaf(digest: &Digest, salt: &Seed) -> (out: NodeHash)
         buf[32 + k] = salt.0[k];
         k += 1;
     }
-    assert(buf@ =~= digest.0@ + salt.0@);
+    let mut m: usize = 0;
+    while m < 16
+        invariant
+            m <= 16,
+            forall|j: int| 0 <= j < 32 ==> buf[j] == digest.0[j],
+            forall|j: int| 0 <= j < 16 ==> buf[32 + j] == salt.0[j],
+            forall|j: int| 0 <= j < m ==> buf[48 + j] == seq_id.0[j],
+        decreases 16 - m,
+    {
+        buf[48 + m] = seq_id.0[m];
+        m += 1;
+    }
+    assert(buf@ =~= digest.0@ + salt.0@ + seq_id.0@);
     NodeHash(blake3_boundary::keyed_hash(&K_LEAF, &buf))
 }
 
@@ -310,7 +333,7 @@ pub fn hash_seq(k_root: &[u8; 16]) -> (out: SequenceId)
     SequenceId(first16(&digest))
 }
 
-/// Build the 25-octet message `seed(16) || BE1(h) || BE8(p)` shared by GGM steps and padding blocks.
+/// Build the 25-octet padding-block message `pad(16) || BE1(h) || BE8(p)`.
 fn seed_block_msg(seed: &Seed, h: u8, p: u64) -> (out: [u8; 25])
     ensures out@ == seed.0@ + seq![h] + spec_be8(p),
 {
@@ -343,10 +366,55 @@ fn seed_block_msg(seed: &Seed, h: u8, p: u64) -> (out: [u8; 25])
     buf
 }
 
-fn ggm_step(key: &[u8; 32], seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
-    ensures out == Seed(spec_first16(keyed_digest(*key, seed.0@ + seq![child_h] + spec_be8(child_p)))),
+/// Build the 41-octet GGM message `seed(16) || seq_id(16) || BE1(child_h) || BE8(child_p)`.
+fn ggm_msg(seed: &Seed, seq_id: &SequenceId, child_h: u8, child_p: u64) -> (out: [u8; 41])
+    ensures out@ == spec_ggm_msg(*seed, *seq_id, child_h, child_p),
 {
-    let buf = seed_block_msg(seed, child_h, child_p);
+    let mut buf: [u8; 41] = [0u8; 41];
+    let mut i: usize = 0;
+    while i < 16
+        invariant
+            i <= 16,
+            forall|j: int| 0 <= j < i ==> buf[j] == seed.0[j],
+        decreases 16 - i,
+    {
+        buf[i] = seed.0[i];
+        i += 1;
+    }
+    let mut k: usize = 0;
+    while k < 16
+        invariant
+            k <= 16,
+            forall|j: int| 0 <= j < 16 ==> buf[j] == seed.0[j],
+            forall|j: int| 0 <= j < k ==> buf[16 + j] == seq_id.0[j],
+        decreases 16 - k,
+    {
+        buf[16 + k] = seq_id.0[k];
+        k += 1;
+    }
+    buf[32] = child_h;
+    let be = be8_bytes(child_p);
+    let mut m: usize = 0;
+    while m < 8
+        invariant
+            m <= 8,
+            forall|j: int| 0 <= j < 16 ==> buf[j] == seed.0[j],
+            forall|j: int| 0 <= j < 16 ==> buf[16 + j] == seq_id.0[j],
+            buf[32] == child_h,
+            forall|j: int| 0 <= j < m ==> buf[33 + j] == be[j],
+        decreases 8 - m,
+    {
+        buf[33 + m] = be[m];
+        m += 1;
+    }
+    assert(buf@ =~= spec_ggm_msg(*seed, *seq_id, child_h, child_p));
+    buf
+}
+
+fn ggm_step(key: &[u8; 32], seed: &Seed, seq_id: &SequenceId, child_h: u8, child_p: u64) -> (out: Seed)
+    ensures out == Seed(spec_first16(keyed_digest(*key, spec_ggm_msg(*seed, *seq_id, child_h, child_p)))),
+{
+    let buf = ggm_msg(seed, seq_id, child_h, child_p);
     let digest = blake3_boundary::keyed_hash(key, &buf);
     Seed(first16(&digest))
 }
@@ -399,20 +467,20 @@ pub fn hash_unwritten(pad: &Seed, h: u8, p: u64) -> (out: NodeHash)
     NodeHash(blake3_boundary::keyed_hash(&K_UNWRITTEN, &buf))
 }
 
-/// Derive the left child GGM seed at `(child_h, child_p)` from parent `seed`:
-/// `BLAKE3_KEYED(K_GGM_L, seed || [child_h] || child_p.to_be_bytes())[0..16]`.
-pub fn ggm_left(seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
-    ensures out == spec_ggm_left(*seed, child_h, child_p),
+/// Derive the left child GGM seed at `(child_h, child_p)` from parent `seed` in the sequence
+/// `seq_id`: `BLAKE3_KEYED(K_GGM_L, seed || seq_id || [child_h] || child_p.to_be_bytes())[0..16]`.
+pub fn ggm_left(seed: &Seed, seq_id: &SequenceId, child_h: u8, child_p: u64) -> (out: Seed)
+    ensures out == spec_ggm_left(*seed, *seq_id, child_h, child_p),
 {
-    ggm_step(&K_GGM_L, seed, child_h, child_p)
+    ggm_step(&K_GGM_L, seed, seq_id, child_h, child_p)
 }
 
-/// Derive the right child GGM seed at `(child_h, child_p)` from parent `seed`:
-/// `BLAKE3_KEYED(K_GGM_R, seed || [child_h] || child_p.to_be_bytes())[0..16]`.
-pub fn ggm_right(seed: &Seed, child_h: u8, child_p: u64) -> (out: Seed)
-    ensures out == spec_ggm_right(*seed, child_h, child_p),
+/// Derive the right child GGM seed at `(child_h, child_p)` from parent `seed` in the sequence
+/// `seq_id`: `BLAKE3_KEYED(K_GGM_R, seed || seq_id || [child_h] || child_p.to_be_bytes())[0..16]`.
+pub fn ggm_right(seed: &Seed, seq_id: &SequenceId, child_h: u8, child_p: u64) -> (out: Seed)
+    ensures out == spec_ggm_right(*seed, *seq_id, child_h, child_p),
 {
-    ggm_step(&K_GGM_R, seed, child_h, child_p)
+    ggm_step(&K_GGM_R, seed, seq_id, child_h, child_p)
 }
 
 } // verus!
@@ -457,7 +525,10 @@ mod tests {
         let mut pad_msg = k_root.to_vec();
         pad_msg.extend_from_slice(&n.to_be_bytes());
         let pad = hash_pad(&k_root, n);
-        assert_eq!(pad.0[..], blake3::keyed_hash(&K_PAD, &pad_msg).as_bytes()[..16]);
+        assert_eq!(
+            pad.0[..],
+            blake3::keyed_hash(&K_PAD, &pad_msg).as_bytes()[..16]
+        );
         assert_ne!(pad, hash_pad(&k_root, n + 1));
 
         let mut uw_msg = pad.0.to_vec();

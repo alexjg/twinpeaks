@@ -11,9 +11,10 @@
     values may differ.
   - **Hidden-block geometry** (`parseRuns_hidden_not_in_cover`): every hidden block of a proof
     is disjoint from every revealed seed-cover block, so the GGM seeds a redacted proof exposes
-    never cover a hidden position. `Refinement.lean` combines this with `SoundCrypto` to show
-    every hidden block covers an excised leaf whose salt, or a padding position whose pad, is
-    not derivable (`redacted_hidden_blocks_blinded`).
+    never cover a hidden position. `Refinement.lean` combines this with `SoundCrypto` and
+    `SymbolicSeeds` to show, for symbolic seeds, that every hidden block covers an excised leaf
+    whose salt, or a padding position whose pad, is not derivable
+    (`redacted_hidden_blocks_blinded`).
 -/
 import TwinPeaks.Impl.Slicing
 
@@ -68,11 +69,11 @@ def PeakProof.shape {PubKey SeqId Seed Hash DigestRef Sig : Type}
 
 /-- With `redact = true`, `emitOutputRuns` emits one hash per hidden block and one seed per
     revealed block: both counts depend only on the output runs. -/
-theorem emitOutputRuns_redact_length {Seed Hash : Type}
-    (ggmLeft ggmRight : Seed → Nat → Nat → Seed)
+theorem emitOutputRuns_redact_length {Seed SeqId Hash : Type}
+    (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (recorded : List (Peak × Hash)) (coverSeeds : List (Peak × Seed))
     (pos : Nat) (runs : List (Bool × Nat)) (hs : List Hash) (ss : List Seed)
-    (h : emitOutputRuns ggmLeft ggmRight recorded coverSeeds true pos runs = some (hs, ss)) :
+    (h : emitOutputRuns ggmLeft ggmRight sid recorded coverSeeds true pos runs = some (hs, ss)) :
     hs.length = (hiddenRunBlocks pos runs).length ∧
       ss.length = (revealedRunBlocks pos runs).length := by
   induction runs generalizing pos hs ss with
@@ -88,7 +89,7 @@ theorem emitOutputRuns_redact_length {Seed Hash : Type}
       cases h1 : mapOption (lookupRecorded recorded) (cover pos c) with
       | none => rw [h1] at h; cases h
       | some hs₀ =>
-        cases h2 : emitOutputRuns ggmLeft ggmRight recorded coverSeeds true (pos + c) tl with
+        cases h2 : emitOutputRuns ggmLeft ggmRight sid recorded coverSeeds true (pos + c) tl with
         | none => rw [h1, h2] at h; cases h
         | some tail =>
           rcases tail with ⟨tH, tS⟩
@@ -101,13 +102,13 @@ theorem emitOutputRuns_redact_length {Seed Hash : Type}
           · simp [revealedRunBlocks, ihS]
     | false =>
       simp only [emitOutputRuns] at h
-      cases h2 : emitOutputRuns ggmLeft ggmRight recorded coverSeeds true (pos + c) tl with
+      cases h2 : emitOutputRuns ggmLeft ggmRight sid recorded coverSeeds true (pos + c) tl with
       | none => rw [h2] at h; cases h
       | some tail =>
         rcases tail with ⟨tH, tS⟩
         rw [h2] at h
         simp only [↓reduceIte] at h
-        cases h1 : mapOption (deriveFromCover ggmLeft ggmRight coverSeeds) (cover pos c) with
+        cases h1 : mapOption (deriveFromCover ggmLeft ggmRight sid coverSeeds) (cover pos c) with
         | none => rw [h1] at h; cases h
         | some ss₀ =>
           rw [h1] at h
@@ -247,7 +248,7 @@ theorem sliceProof_redact_unfold {Domain Digest Hash Seed SeqId PubKey PrivKey S
         some (segs0, kept) ∧
       coalesceSegments (if proof.unwritten > 0 then segs0 ++ [(true, proof.unwritten)] else segs0) =
         some (fh, rl) ∧
-      emitOutputRuns ops.ggmLeft ops.ggmRight recorded cov true 0 (expandRuns fh rl) = some (hs, ss) ∧
+      emitOutputRuns ops.ggmLeft ops.ggmRight proof.seqId recorded cov true 0 (expandRuns fh rl) = some (hs, ss) ∧
       out.height = proof.height ∧ out.unwritten = 0 ∧ out.pad = none ∧
       out.firstHidden = fh ∧ out.runLengths = rl ∧ out.seedMode = .revealed ∧
       out.seeds = ss ∧ out.hashes = hs := by
@@ -261,7 +262,7 @@ theorem sliceProof_redact_unfold {Domain Digest Hash Seed SeqId PubKey PrivKey S
     | none => rw [h3] at h; cases h
     | some wcP =>
       rw [h3] at h; dsimp only at h
-      cases h4 : parseRuns ops resolve wcP.1 0 (expandRuns proof.firstHidden proof.runLengths) wcP.2 proof.hashes proof.entries with
+      cases h4 : parseRuns ops proof.seqId resolve wcP.1 0 (expandRuns proof.firstHidden proof.runLengths) wcP.2 proof.hashes proof.entries with
       | none => rw [h4] at h; cases h
       | some parsed =>
         rw [h4] at h; dsimp only at h
@@ -283,7 +284,7 @@ theorem sliceProof_redact_unfold {Domain Digest Hash Seed SeqId PubKey PrivKey S
               | some cs =>
                 simp only [decide_eq_true_eq] at h
                 rw [h8] at h; dsimp only at h
-                cases h9 : emitOutputRuns ops.ggmLeft ops.ggmRight
+                cases h9 : emitOutputRuns ops.ggmLeft ops.ggmRight proof.seqId
                     (feedBlocksTracked ops.hashNode [] [] (parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten)).2
                     parsed.revealedCover true 0 (expandRuns cs.1 cs.2) with
                 | none => rw [h9] at h; cases h
@@ -437,8 +438,8 @@ theorem sliceProof_redact_fullTree_shape_eq
   have hfeq' := hfeq hrlneA
   subst hfeq'
   -- Output hash and seed counts depend only on the output runs.
-  rcases emitOutputRuns_redact_length _ _ _ _ 0 _ _ _ heA with ⟨hlhA, hlsA⟩
-  rcases emitOutputRuns_redact_length _ _ _ _ 0 _ _ _ heB with ⟨hlhB, hlsB⟩
+  rcases emitOutputRuns_redact_length _ _ _ _ _ 0 _ _ _ heA with ⟨hlhA, hlsA⟩
+  rcases emitOutputRuns_redact_length _ _ _ _ _ 0 _ _ _ heB with ⟨hlhB, hlsB⟩
   refine ⟨?_, huA, hpadA, huB, hpadB⟩
   simp only [PeakProof.shape, hHA, hHB, hH, huA, huB, hpadA, hpadB, hfA, hfB, hrA, hrB, hmA, hmB,
     hsdA, hsdB, hhsA, hhsB, hlhA, hlhB, hlsA, hlsB]
@@ -470,11 +471,11 @@ theorem hiddenRunBlocks_bounds (pos : Nat) (runs : List (Bool × Nat)) (b : Peak
     `[pos, pos + segTotal runs)`. -/
 theorem parseRuns_revealedCover_bounds
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId)
     (resolve : DigestRef → Digest) (wideCover : Option (List (Peak × Seed)))
     (pos : Nat) (runs : List (Bool × Nat)) (seeds : List Seed) (hashes : List Hash)
     (entries : List DigestRef) (parsed : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve wideCover pos runs seeds hashes entries = some parsed) :
+    (hp : parseRuns ops sid resolve wideCover pos runs seeds hashes entries = some parsed) :
     ∀ b s, (b, s) ∈ parsed.revealedCover → pos ≤ b.p ∧ b.endExcl ≤ pos + segTotal runs := by
   induction runs generalizing pos seeds hashes entries parsed with
   | nil =>
@@ -488,7 +489,7 @@ theorem parseRuns_revealedCover_bounds
       simp only [parseRuns] at hp
       split at hp
       · cases hp
-      · cases hrec : parseRuns ops resolve wideCover (pos + c) tl seeds
+      · cases hrec : parseRuns ops sid resolve wideCover (pos + c) tl seeds
             (hashes.drop (cover pos c).length) entries with
         | none => rw [hrec] at hp; cases hp
         | some tail =>
@@ -500,7 +501,7 @@ theorem parseRuns_revealedCover_bounds
           simp only [segTotal]; omega
     | false =>
       simp only [parseRuns] at hp
-      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover (cover pos c) seeds with
+      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight sid wideCover (cover pos c) seeds with
       | none => rw [hobs] at hp; cases hp
       | some bp =>
         rcases bp with ⟨bSeeds, remSeeds⟩
@@ -508,7 +509,7 @@ theorem parseRuns_revealedCover_bounds
         dsimp only at hp
         split at hp
         · cases hp
-        · cases hrec : parseRuns ops resolve wideCover (pos + c) tl remSeeds hashes (entries.drop c) with
+        · cases hrec : parseRuns ops sid resolve wideCover (pos + c) tl remSeeds hashes (entries.drop c) with
           | none => rw [hrec] at hp; cases hp
           | some tail =>
             rw [hrec] at hp
@@ -525,11 +526,11 @@ theorem parseRuns_revealedCover_bounds
     contains the first position of any hidden block of the same runs. -/
 theorem parseRuns_hidden_not_in_cover
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId)
     (resolve : DigestRef → Digest) (wideCover : Option (List (Peak × Seed)))
     (pos : Nat) (runs : List (Bool × Nat)) (seeds : List Seed) (hashes : List Hash)
     (entries : List DigestRef) (parsed : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve wideCover pos runs seeds hashes entries = some parsed) :
+    (hp : parseRuns ops sid resolve wideCover pos runs seeds hashes entries = some parsed) :
     ∀ b ∈ hiddenRunBlocks pos runs, ∀ b' s, (b', s) ∈ parsed.revealedCover →
       ¬ b'.ContainsIndex b.p := by
   induction runs generalizing pos seeds hashes entries parsed with
@@ -541,7 +542,7 @@ theorem parseRuns_hidden_not_in_cover
       simp only [parseRuns] at hp
       split at hp
       · cases hp
-      · cases hrec : parseRuns ops resolve wideCover (pos + c) tl seeds
+      · cases hrec : parseRuns ops sid resolve wideCover (pos + c) tl seeds
             (hashes.drop (cover pos c).length) entries with
         | none => rw [hrec] at hp; cases hp
         | some tail =>
@@ -553,7 +554,7 @@ theorem parseRuns_hidden_not_in_cover
           rcases hb with hcur | htl
           · -- `b` lies in this hidden run, `b'` strictly after it.
             have hbb := (cover_validTiling pos c).mem_bounds hcur
-            have hb' := parseRuns_revealedCover_bounds ops resolve wideCover (pos + c) tl seeds _ entries
+            have hb' := parseRuns_revealedCover_bounds ops sid resolve wideCover (pos + c) tl seeds _ entries
               tail hrec b' s hm
             have := b.size_pos
             dsimp [Peak.ContainsIndex, Peak.endExcl] at hcont hbb
@@ -561,7 +562,7 @@ theorem parseRuns_hidden_not_in_cover
           · exact ih (pos + c) _ _ _ tail hrec b htl b' s hm hcont
     | false =>
       simp only [parseRuns] at hp
-      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover (cover pos c) seeds with
+      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight sid wideCover (cover pos c) seeds with
       | none => rw [hobs] at hp; cases hp
       | some bp =>
         rcases bp with ⟨bSeeds, remSeeds⟩
@@ -569,7 +570,7 @@ theorem parseRuns_hidden_not_in_cover
         dsimp only at hp
         split at hp
         · cases hp
-        · cases hrec : parseRuns ops resolve wideCover (pos + c) tl remSeeds hashes (entries.drop c) with
+        · cases hrec : parseRuns ops sid resolve wideCover (pos + c) tl remSeeds hashes (entries.drop c) with
           | none => rw [hrec] at hp; cases hp
           | some tail =>
             rw [hrec] at hp
@@ -589,11 +590,11 @@ theorem parseRuns_hidden_not_in_cover
     to the Merkle fold. -/
 theorem parseRuns_hidden_mem_blocks
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId)
     (resolve : DigestRef → Digest) (wideCover : Option (List (Peak × Seed)))
     (pos : Nat) (runs : List (Bool × Nat)) (seeds : List Seed) (hashes : List Hash)
     (entries : List DigestRef) (parsed : ParseResult Hash DigestRef Seed)
-    (hp : parseRuns ops resolve wideCover pos runs seeds hashes entries = some parsed) :
+    (hp : parseRuns ops sid resolve wideCover pos runs seeds hashes entries = some parsed) :
     ∀ bx ∈ (hiddenRunBlocks pos runs).zip hashes, bx ∈ parsed.blocks := by
   induction runs generalizing pos seeds hashes entries parsed with
   | nil => intro bx hm; simp [hiddenRunBlocks] at hm
@@ -605,7 +606,7 @@ theorem parseRuns_hidden_mem_blocks
       split at hp
       · cases hp
       · next hlen =>
-        cases hrec : parseRuns ops resolve wideCover (pos + c) tl seeds
+        cases hrec : parseRuns ops sid resolve wideCover (pos + c) tl seeds
             (hashes.drop (cover pos c).length) entries with
         | none => rw [hrec] at hp; cases hp
         | some tail =>
@@ -623,7 +624,7 @@ theorem parseRuns_hidden_mem_blocks
           · exact List.mem_append_right _ (ih (pos + c) _ _ _ tail hrec bx htl)
     | false =>
       simp only [parseRuns] at hp
-      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight wideCover (cover pos c) seeds with
+      cases hobs : obtainBlockSeeds ops.ggmLeft ops.ggmRight sid wideCover (cover pos c) seeds with
       | none => rw [hobs] at hp; cases hp
       | some bp =>
         rcases bp with ⟨bSeeds, remSeeds⟩
@@ -631,7 +632,7 @@ theorem parseRuns_hidden_mem_blocks
         dsimp only at hp
         split at hp
         · cases hp
-        · cases hrec : parseRuns ops resolve wideCover (pos + c) tl remSeeds hashes (entries.drop c) with
+        · cases hrec : parseRuns ops sid resolve wideCover (pos + c) tl remSeeds hashes (entries.drop c) with
           | none => rw [hrec] at hp; cases hp
           | some tail =>
             rw [hrec] at hp
