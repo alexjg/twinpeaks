@@ -1,0 +1,15 @@
+{
+  "change_id": "xtqoyllqnuptxlnlyyxwmmpwlynmrpwl",
+  "algorithm": "patience",
+  "next_id": 0,
+  "files": {
+    "design/spec.md": {
+      "pre_image_hash": "f4988ce39b08e88f",
+      "post_image_hash": "20590cd310a0f91b",
+      "post_image_file": "518417665d09c8fb.txt",
+      "pre_image_file": "518417665d09c8fb_pre.txt"
+    }
+  },
+  "annotations": [],
+  "comment": ""
+}

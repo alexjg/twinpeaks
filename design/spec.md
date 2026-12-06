@@ -205,12 +205,29 @@ seed(c, mid) = BLAKE3_KEYED(K_GGM_R, seed(h, p) || BE1(c) || BE8(mid))[0..16]
 
 The salt of leaf `i` is `salt[i] = seed(0, i)`.
 
-Given the seed `s_anc` of an ancestor block `(h_anc, p_anc)` containing a
-sub-block `(h_sub, p_sub)` (`0 <= h_sub <= h_anc`), `derive_subseed` descends
-in `h_anc − h_sub` hashes and `O(1)` space without expanding sibling subtrees.
-Streaming all `2^h` leaf salts of a block `(h, p)` left-to-right uses an
-iterative depth-first stack of at most `h` pending right-child frames
-(`<= 63` frames, `< 2 KiB`) with zero heap allocation.
+For a block `(h_sub, p_sub)` contained in a block `(h_anc, p_anc)` whose seed
+`s_anc` is known (`0 <= h_sub <= h_anc <= 64`), `derive_subseed` walks down
+the tree in `h_anc − h_sub` hashes:
+
+```text
+derive_subseed((h_anc, p_anc), s_anc, (h_sub, p_sub)):
+    (h, p, s) = (h_anc, p_anc, s_anc)
+    while h > h_sub:
+        c   = h − 1
+        mid = p + 2^c
+        if p_sub < mid:
+            s = BLAKE3_KEYED(K_GGM_L, s || BE1(c) || BE8(p))[0..16]
+        else:
+            s = BLAKE3_KEYED(K_GGM_R, s || BE1(c) || BE8(mid))[0..16]
+            p = mid
+        h = c
+    return s
+```
+
+so `seed(h_sub, p_sub) = derive_subseed((h_anc, p_anc), seed(h_anc, p_anc), (h_sub, p_sub))`.
+The **leaf salts** of a block `(h, p)` with seed `s_b` are
+`derive_subseed((h, p), s_b, (0, i))` for `i = p, …, p + 2^h − 1`, in that
+order.
 
 The **minimal aligned cover** `cover(x, rem)` of a half-open interval
 `[x, x + rem)` (`x + rem < 2^64`) is the unique sequence of aligned blocks
@@ -277,6 +294,28 @@ pre-fork leaf count `n` (section 9). Only the padding contribution to `R_n`
 depends on `pad_n`; the signed message layout is unchanged. Domain separation
 between `K_LEAF`, `K_NODE`, and `K_UNWRITTEN` prevents forging a real leaf in
 `[n, 2^H)` or substituting a padding hash for a written leaf or node.
+
+### 3.5 Folding blocks into a root
+
+Every party computes a root the same way: by feeding block hashes, in
+left-to-right leaf order, into a stack of `(height, hash)` entries that merges
+equal-height neighbours.
+
+```text
+push(stack, h, x):
+    while stack is non-empty and top(stack).height == h:
+        require h < 63
+        (_, left) = pop(stack)
+        x = BLAKE3_KEYED(K_NODE, left || x)
+        h = h + 1
+    require stack holds fewer than 64 entries
+    append (h, x) to stack
+```
+
+A failed `require` rejects the input. A sequence of blocks **folds to** `R` at
+height `H` when, starting from the empty stack and calling `push` for each
+block in order, the stack ends holding exactly the one entry `(H, R)`. When
+the blocks tile `[0, 2^H)` and carry the hashes of section 3.3, `R = H(H, 0)`.
 
 ---
 
@@ -388,42 +427,50 @@ verifier MUST enforce every rule below; any violation invalidates the proof.
    to sum (without overflow) to `s`. Runs alternate in kind, starting hidden
    iff `first_hidden`. Require at least one revealed run and `entries.len()`
    equal to the total revealed length.
-4. Validate `seed_mode`:
-   - `Prefix`: require `seeds.len() == popcount(s)` and form the wide cover
-     `cover(0, s)` zipped with `seeds`.
-   - `LooseStep`: require `height == tree_height(s)`, `seeds.len() == 1`,
-     `entries.len() == 1`, canonical loose `first_hidden`/`run_lengths`/`hashes`,
-     and form the 1-block wide cover `[step_block(s)]` zipped with `seeds`.
-   - `Revealed`: no wide cover; seeds are consumed sequentially across revealed
-     cover blocks.
-5. Initialize an empty `MerkleStack` (capacity 64), an optional
-   `WideCoverCursor` (stack-allocated `<= 64`-entry `Peaks` + `SpineCache`),
-   and `pos = 0`. For each run of length `c`:
+4. Validate `seed_mode` and determine the **covering seeds**, a list of
+   `(block, seed)` pairs from which revealed salts are derived:
+   - `Prefix`: require `seeds.len() == popcount(s)`. The covering seeds are the
+     blocks of `cover(0, s)` paired in order with `seeds`.
+   - `LooseStep`: require `height == tree_height(s)`, `seeds.len() == 1` and
+     `entries.len() == 1`. If `s == 1`, require `first_hidden == false`,
+     `run_lengths == [1]` and `hashes` empty; otherwise require
+     `first_hidden == true` and `run_lengths == [s − 1, 1]`. The covering seeds
+     are the single pair `(step_block(s), seeds[0])`.
+   - `Revealed`: there are no covering seeds; `seeds` is consumed in order,
+     one per block of each revealed run.
+5. Start with an empty stack (section 3.5) and `pos = 0`. For each run of
+   length `c`, in order:
    - **Hidden run:** for each block `(h, _)` of `cover(pos, c)` in order,
-     consume the next element `x` of `hashes` and call
-     `push_and_merge(stack, h, x)`. *(No GGM derivations are performed for
-     hidden runs.)*
-   - **Revealed run:** for each block `(h_b, p_b)` of `cover(pos, c)` in order:
-     - Obtain `s_b`: if `wide_cursor` is present, derive `s_b` from the unique
-       containing block in the wide cover via `SpineCache`; otherwise consume
-       the next element of `seeds`.
-     - Stream the `2^h_b` leaf salts of `(h_b, p_b, s_b)` left-to-right using
-       `BlockSaltCursor` (`<= 63` frames). For each `salt`, consume the next
-       entry `r` of `entries` and call
-       `push_and_merge(stack, 0, BLAKE3_KEYED(K_LEAF, resolve(r) || salt))`.
+     consume the next element `x` of `hashes` and call `push(stack, h, x)`.
+   - **Revealed run:** for each block `b` of `cover(pos, c)` in order:
+     - Obtain its seed `s_b`. With covering seeds, require some pair `(B, s_B)`
+       among them with `b` contained in `B`, and let
+       `s_b = derive_subseed(B, s_B, b)`. Without, consume the next element of
+       `seeds`.
+     - For each leaf salt of `(b, s_b)` in order (section 3.2), consume the
+       next entry `r` of `entries` and call
+       `push(stack, 0, BLAKE3_KEYED(K_LEAF, resolve(r) || salt))`.
    - Set `pos = pos + c`.
 6. Require every element of `hashes`, `seeds` (when `seed_mode == Revealed`),
    and `entries` to have been consumed exactly once.
 7. If `unwritten > 0`, for each block `(h, p)` of `cover(s, unwritten)` in
-   order, call `push_and_merge(stack, h, U(pad, h, p))` (one hash per block, at
-   most `H` hashes).
-8. Require `stack` to hold exactly one entry, `(height, root)`.
+   order, call `push(stack, h, U(pad, h, p))`.
+8. Require the stack to hold exactly one entry `(height, root)`; that is, the
+   blocks fed in steps 5 and 7 fold to `root` at `height`.
 9. Require strict Ed25519 verification of `signature` under `author` over
    `M(D, seq_id, height)` computed from `root`.
 
-Verification is stateless, runs in a single left-to-right pass, and uses
-under 8 KiB of working memory (excluding the Ed25519 check) with zero heap allocation and
-`O(entries.len() + hashes.len() + height)` hashing work.
+Verification is stateless and runs in a single left-to-right pass, with
+`O(entries.len() + hashes.len() + height)` hashing work: hidden runs and
+padding cost one `push` per cover block, never one per leaf.
+
+*Implementation note (non-normative).* The stack never holds more than 64
+entries, and leaf salts of a block can be produced by a depth-first walk
+holding at most 63 pending seeds, so a verifier needs no heap allocation. The
+reference implementation uses under 8 KiB of working memory, excluding the
+Ed25519 check. Its `MerkleStack`, `BlockSaltCursor` and `SpineCache` types
+implement the stack, the salt walk, and a cache for repeated `derive_subseed`
+calls under the same covering seed.
 
 ---
 
@@ -484,10 +531,11 @@ long-term `SigningKey` alone. A restarted process starts a fresh sequence at
 
 ## 7. Receiver tracking: step admission, fallback, and advancement
 
-For active sequences, a `SequenceTracker` tracks per `(author, seq_id)`:
+For an active sequence a receiver MAY keep a **tracker** per
+`(author, seq_id)`, holding:
 - the contiguous verified leaf count `n`,
-- `frontier`: `<= 64` `FrontierBlock { peak, root, seed }` entries matching
-  `cover(0, n)` (no per-block signatures), and
+- the **frontier**: one `(block, root, seed)` entry per block of `cover(0, n)`
+  (at most 64, with no per-block signatures), and
 - the single latest signed root `(height, unwritten, pad, root, signature)`.
 
 ### 7.1 Admitting a loose step
@@ -496,17 +544,22 @@ Given an admitted digest `c` carrying a statelessly verified loose proof at
 leaf `k = n_new − 1` and optional `AdoptionRecord` (`m` adopted digests,
 `extra_seeds`):
 
-1. **Contiguity.** If `k < m` or `self.n != k − m`, fall back via section 7.2
+1. **Contiguity.** If `k < m` or `n != k − m`, fall back via section 7.2
    without blocking `c`.
 2. **Causality and uniqueness.** Verify S1–S3 and resolve `SeqRun`s.
-3. **Frontier update and seed consistency.** For each newly completed block
-   `m_blk` of `cover(0, n_new)` with `end_excl > self.n` paired with its seed
-   from `extra_seeds ++ [own_proof.seeds[0]]`:
-   - Check `entry.seed == derive_subseed(m_blk, entry.peak)` for every merged
-     stored `FrontierBlock` in `[m_blk.start, self.n)`, pushing `entry.root`.
-   - Stream `[max(m_blk.start, self.n), m_blk.end_excl())` leaves and fold to
-     `m_blk`'s root.
-4. **Root consistency.** Fold the resulting `cover(0, n_new)` frontier plus
+3. **Frontier update and seed consistency.** Take the blocks of
+   `cover(0, n_new)` that end after leaf `n − 1`, paired in order with the
+   seeds `extra_seeds ++ [own_proof.seeds[0]]` (require the counts to match).
+   For each such block `B` with seed `s_B`:
+   - For every frontier entry `(b, root_b, seed_b)` with `b` inside `B`,
+     require `seed_b == derive_subseed(B, s_B, b)` and call
+     `push(stack_B, b.height, root_b)`, in order.
+   - For each leaf `i` from `max(B.start, n)` to the end of `B`, call
+     `push(stack_B, 0, H(0, i))`, using the adopted or own digest for leaf `i`
+     and the salt `derive_subseed(B, s_B, (0, i))`.
+   - Require these to fold to some `root_B` at `B`'s height; the new frontier
+     entry is `(B, root_B, s_B)`.
+4. **Root consistency.** Fold the roots of the resulting `cover(0, n_new)` frontier plus
    `U(own_proof.pad, h, p)` over the blocks `(h, p)` of
    `cover(n_new, unwritten)` and require the result to equal `own_root`.
    *(Zero extra Ed25519 verifications are required.)*
@@ -517,16 +570,19 @@ leaf `k = n_new − 1` and optional `AdoptionRecord` (`m` adopted digests,
 ### 7.2 Fallback on sequence-step failure
 
 If any check in section 7.1 fails, admit `c` without mutating tracker state by
-converting `own_proof` via `convert_loose_to_fallback` (`SeedMode::Revealed`,
-`seeds = [salt[k]]`, retaining `hashes`, `unwritten`, `pad`, and `signature`).
+converting `own_proof` to its **fallback form**: `seed_mode = Revealed` and
+`seeds = [derive_subseed(step_block(n_new), own_proof.seeds[0], (0, k))]`
+(which is `salt[k]`), with every other field unchanged.
 
 ### 7.3 Advancing sequences from admitted fragment proofs
 
-When syncing compacted fragments, `SequenceTracker` MAY advance from `self.n`
-to any `target_n > self.n` given a verified `SeedMode::Prefix` proof whose
-`seeds` match `cover(0, target_n)` and whose digests for `[self.n, target_n)`
-are known, checking seed consistency against `[0, self.n)` and verifying that
-the folded root (padding blinded by the proof's `pad`) equals `verified.root`.
+When syncing compacted fragments, a tracker MAY advance from `n` to any
+`target_n > n` given a verified `SeedMode::Prefix` proof whose `seeds` match
+`cover(0, target_n)` and whose digests for `[n, target_n)` are known. It
+applies step 3 of section 7.1 to every block of `cover(0, target_n)`, paired
+in order with the proof's `seeds` and using those digests as the new leaves,
+then steps 4 and 5, and requires the folded root (padding blinded
+by the proof's `pad`) to equal the proof's verified root.
 
 ---
 
@@ -537,23 +593,26 @@ the folded root (padding blinded by the proof's `pad`) equals `verified.root`.
 Given a verified `PeakProof`, a non-empty subset `T` of its revealed leaves,
 and `redact: bool`:
 
-1. **Rebuild.** Require `pad` to be present iff `unwritten > 0`. Replay
-   `[0, n)` AND the padding blocks `U(pad, h, p)` of `cover(n, unwritten)` into
-   `TrackedMerkleStack`, recording every pushed and merged `(block, hash)`.
+1. **Rebuild.** Require `pad` to be present iff `unwritten > 0`. With `s` the
+   proof's span, fold the proof as in section 5 (the runs over `[0, s)`, then
+   the padding blocks `U(pad, h, p)` of `cover(s, unwritten)`), recording the
+   hash of every block `(h, p)` that is pushed or produced by a merge.
 2. **Run-interval partitioning (`O(|entries| + |hashes| + H)`).** Walk input
-   runs in `[0, n)` left-to-right, partitioning revealed runs by `T` and
+   runs in `[0, s)` left-to-right, partitioning revealed runs by `T` and
    coalescing adjacent segments. When `redact == true` and `unwritten > 0`,
    append a hidden segment of length `unwritten` (coalescing with any trailing
    hidden segment) and set `unwritten' = 0`.
-3. **Hashes.** Emit `tracked.lookup(b)` for each block `b` of `cover(x, c)` in
-   each output hidden run.
+3. **Hashes.** Emit the hash recorded in step 1 for each block `b` of
+   `cover(x, c)` in each output hidden run `[x, x + c)`; reject if any is
+   missing.
 4. **Seeds:**
    - `redact == false` (permitted on `SeedMode::Prefix`, or `LooseStep` when
-     `n == 1`): set `seed_mode = Prefix`, `unwritten' = unwritten`,
-     `pad' = pad`, and keep `seeds = cover(0, n)`.
+     `s == 1`): set `seed_mode = Prefix`, `unwritten' = unwritten`,
+     `pad' = pad`, and keep the input `seeds` (those of `cover(0, s)`).
    - `redact == true`: set `seed_mode = Revealed`, `unwritten' = 0`,
-     `pad' = None`, derive `seed(b)` for each block `b` of `cover(x, c)` in
-     each output revealed run, and omit every wider seed and `pad` from the
+     `pad' = None`, emit `seed(b)` for each block `b` of `cover(x, c)` in
+     each output revealed run (derived with `derive_subseed` from the input's
+     covering seeds, or from its per-block seeds when it is `Revealed`), and omit every wider seed and `pad` from the
      output. The padding hashes survive only inside the hidden-suffix hashes
      of step 3.
 
@@ -579,7 +638,8 @@ To fork an admitted history to an ancestor-closed commit set `D`:
 4. **Destroy every unredacted copy.** Slicing produces new proofs; it does not
    alter its inputs. The party performing the fork MUST delete, from memory and
    from storage, every item that still carries seeds or a pad covering leaves
-   outside `D`: the source proofs, loose proofs of commits outside `D`, and any `SequenceTracker` state for the affected sequences.
+   outside `D`: the source proofs, loose proofs of commits outside `D`, and
+   any tracker state for the affected sequences.
    Redaction gives no protection against a party that retains such a copy, or
    that received one before the fork.
 
