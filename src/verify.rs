@@ -88,9 +88,9 @@ use crate::ggm::{spec_derive_subseed, spec_stream_block_salts_len};
 use crate::merkle::MerkleStack;
 #[cfg(verus_keep_ghost)]
 use crate::merkle::{spec_feed_blocks, spec_feed_blocks_append};
-use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_written_count};
+use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_leaf_span};
 #[cfg(verus_keep_ghost)]
-use crate::proof::{spec_tree_bounds, spec_written_count};
+use crate::proof::{spec_tree_bounds, spec_leaf_span};
 #[cfg(verus_keep_ghost)]
 use crate::spec::{
     abstract_peak_proof, spec_block_salts_for_cover, spec_derive_from_cover, spec_header_valid,
@@ -337,7 +337,7 @@ fn validate_header<R, Res: DigestResolver<R>>(
             Ok((key, n, wide_peaks)) => {
                 &&& key.author_bytes() == proof.author.0
                 &&& spec_tree_bounds(proof.height, proof.unwritten)
-                &&& n as nat == spec_written_count(proof.height, proof.unwritten)
+                &&& n as nat == spec_leaf_span(proof.height, proof.unwritten)
                 &&& n >= 1 && n <= MAX_LEAVES
                 &&& spec_header_valid(abstract_peak_proof(proof, resolved_digests(proof.entries@, _resolver)))
                 &&& match (proof.seed_mode, wide_peaks) {
@@ -365,7 +365,7 @@ fn validate_header<R, Res: DigestResolver<R>>(
         Some(k) => k,
         None => return Err(Error::InvalidPublicKey),
     };
-    let n = match tree_written_count(proof.height, proof.unwritten) {
+    let n = match tree_leaf_span(proof.height, proof.unwritten) {
         Some(n) => n,
         None => return Err(Error::InvalidPeak),
     };
@@ -389,7 +389,7 @@ fn validate_header<R, Res: DigestResolver<R>>(
     while i < proof.run_lengths.len()
         invariant
             i <= proof.run_lengths.len(),
-            n as nat == spec_written_count(proof.height, proof.unwritten),
+            n as nat == spec_leaf_span(proof.height, proof.unwritten),
             sum <= n,
             rev_total <= sum,
             forall|j: int| 0 <= j < i ==> proof.run_lengths@[j] >= 1,
@@ -961,7 +961,7 @@ pub(crate) fn fold_unwritten_tail(
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidPublicKey`] if `proof.author` is not a valid canonical Ed25519 public key.
+/// - [`Error::InvalidPublicKey`] if `proof.author` does not decode as an Ed25519 point.
 /// - [`Error::InvalidPeak`] if `proof.height >= 64`, `proof.unwritten >= 2^proof.height`, or a
 ///   `SeedMode::LooseStep` proof has non-minimal `height != ceil_log2(n)`.
 /// - [`Error::InvalidPad`] if `proof.pad` is absent while `proof.unwritten > 0`, or present while
@@ -1046,7 +1046,7 @@ pub fn verify_proof<R, Res: DigestResolver<R>>(
             run_idx <= proof.run_lengths.len(),
             spec_header_valid(abs),
             spec_tree_bounds(proof.height, proof.unwritten),
-            n as nat == spec_written_count(proof.height, proof.unwritten),
+            n as nat == spec_leaf_span(proof.height, proof.unwritten),
             (n as nat) + (proof.unwritten as nat) == pow2(proof.height as nat),
             pow2(proof.height as nat) < pow2(64),
             (pos as nat) + spec_sum_runs(proof.run_lengths@.skip(run_idx as int)) == n as nat,

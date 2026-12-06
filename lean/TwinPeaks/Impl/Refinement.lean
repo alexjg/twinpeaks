@@ -20,10 +20,13 @@
     4. **Main Refinement Theorems**:
        • `twinPeaksScheme : Spec.Scheme Domain PubKey PrivKey Commit`
        • `twinPeaks_satisfies_spec : Spec.SatisfiesSpec (twinPeaksScheme ops) ...`
+         (including `redaction_hides_count`, via `sliceProof_redact_fullTree_shape_eq` and
+         `redacted_hidden_blocks_blinded`)
        • `satisfiesSpec_implies_forkRedactionSafe` & `twinPeaks_forkRedactionSafe`
 -/
 import TwinPeaks.Spec
 import TwinPeaks.Impl.Protocol
+import TwinPeaks.Impl.CountHiding
 
 namespace TwinPeaks.Impl
 
@@ -272,6 +275,9 @@ def twinPeaksScheme {Domain Commit Hash SeqId PubKey PrivKey Sig : Type}
   Secret := SymSeed
   exposedSecrets p := p.seeds
   CanDerive := DerivableFrom
+  Shape := ProofShape
+  shape p := p.shape
+  hiddenSpans p := p.hiddenBlocks.map (fun b => (b.p, b.size))
 
 /-! ## 3. Helper Lemmas for In-Order Frontier Collapse, Reunification & Redaction -/
 
@@ -484,10 +490,19 @@ structure SoundCrypto {Domain Commit Hash SeqId PubKey PrivKey Sig : Type}
     (signedTrees : List (SignedTree Domain Commit Hash SymSeed SeqId PubKey)) : Prop where
   cr         : CollisionResistant ops
   euf        : EufCma ops signedTrees
+  /-- Every honest tree's leaf salts and padding pad come from one root key `K_root`:
+      `salt[idx] = GGM(K_root)[idx]` and `pad = hashPad K_root n` (§3.2, §3.3). -/
   honestSeed : ∀ st ∈ signedTrees,
     ∃ rootSeed : SymSeed,
+      st.pad = ops.hashPad rootSeed st.n ∧
       ∀ idx d s, idx < st.n → (idx, (d, s)) ∈ treeLeaves st.tree →
         s = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed 0 idx
+  /-- Symbolic domain separation of the padding pad (`K_PAD` vs. `K_GGM_L` / `K_GGM_R`):
+      `hashPad K_root n` is not a GGM descendant of any proper sub-block seed of `K_root`,
+      so no seed a proof can carry derives the pad. -/
+  padSeparated : ∀ (rootSeed : SymSeed) (n h p : Nat), h < 64 →
+    ¬ IsSeedDescendant (deriveSubseed ops.ggmLeft ops.ggmRight 64 0 rootSeed h p)
+        (ops.hashPad rootSeed n)
 
 /-- Written `(commit, secret)` entry extractor (leaf indices `< n`) shared by `signedTreeToBatch`
     and `pairwise_mem_sublist`. -/
@@ -499,7 +514,8 @@ def signedTreeToBatch {Domain Commit Hash SeqId PubKey : Type}
     Spec.SignedBatch Domain PubKey Commit SymSeed :=
   { domain  := st.domain
     author  := st.author
-    entries := (treeLeaves st.tree).filterMap (leafWrittenEntry st.n) }
+    entries := (treeLeaves st.tree).filterMap (leafWrittenEntry st.n)
+    padding := some st.pad }
 
 /-- Helper: indices in `treeLeaves (t : DyadicTree L h p)` are strictly increasing! -/
 private theorem treeLeaves_pairwise {L : Type} {h p : Nat} (t : DyadicTree L h p) :
@@ -573,6 +589,367 @@ private theorem pairwise_mem_sublist {Commit Seed : Type} (n : Nat)
           exact List.Sublist.cons _ ih_sub
         · simp only [leafWrittenEntry, hy1, ↓reduceIte]; exact ih_sub
 
+/-! ### Count-Hiding Helpers (`redaction_hides_count`) -/
+
+/-- Counts in the bucket `(2^k / 2, 2^k]` all get tree height `k`. -/
+theorem treeHeight_eq_of_bucket : ∀ (k n : Nat), n ≤ 2 ^ k → 2 ^ k < 2 * n → treeHeight n = k := by
+  intro k
+  induction k with
+  | zero =>
+    intro n h1 h2
+    have : n = 1 := by simp at h1 h2; omega
+    subst this
+    unfold treeHeight; simp
+  | succ k ih =>
+    intro n h1 h2
+    rw [Nat.pow_succ] at h1 h2
+    have hk := Nat.two_pow_pos k
+    have hn : ¬ n ≤ 1 := by omega
+    unfold treeHeight
+    simp only [hn, ↓reduceIte]
+    rw [ih ((n + 1) / 2) (by omega) (by omega)]
+    omega
+
+/-- Leaf indices of a dyadic tree are exactly `p, p + 1, …, p + 2^h - 1`, in order. -/
+theorem treeLeaves_map_fst {L : Type} {h p : Nat} (t : DyadicTree L h p) :
+    (treeLeaves t).map Prod.fst = List.range' p (2 ^ h) := by
+  induction t with
+  | leaf p₀ v => simp [treeLeaves]
+  | @node h' p' l r ihl ihr =>
+    simp only [treeLeaves, List.map_append, ihl, ihr]
+    rw [List.range'_append_1, Nat.pow_succ]
+    congr 1
+    omega
+
+/-- In a leaf list indexed `k, k + 1, …`, the written entry extractor keeps exactly the leaves
+    with index `< n`, so leaf `i < n` sits at batch position `i - k`. -/
+theorem filterMap_leafWrittenEntry_getElem? {Commit Seed : Type} (n : Nat) :
+    ∀ (L : List (Nat × (Commit × Seed))) (k m : Nat), L.map Prod.fst = List.range' k m →
+      ∀ i v, (i, v) ∈ L → i < n → (L.filterMap (leafWrittenEntry n))[i - k]? = some v := by
+  intro L
+  induction L with
+  | nil => intro _ _ _ _ _ hm; cases hm
+  | cons x xs ih =>
+    intro k m hL i v hm hi
+    cases m with
+    | zero => simp at hL
+    | succ m =>
+      simp only [List.map_cons, List.range'_succ, List.cons.injEq] at hL
+      rcases hL with ⟨hx, hxs⟩
+      rcases List.mem_cons.mp hm with heq | htl
+      · subst heq
+        dsimp at hx; subst hx
+        simp [leafWrittenEntry, hi]
+      · have hge : k + 1 ≤ i := by
+          have : i ∈ xs.map Prod.fst := List.mem_map.mpr ⟨(i, v), htl, rfl⟩
+          rw [hxs, List.mem_range'_1] at this
+          omega
+        have hkn : x.1 < n := by omega
+        have := ih (k + 1) m hxs i v htl hi
+        rw [List.filterMap_cons]
+        simp only [leafWrittenEntry, hkn, ↓reduceIte]
+        rw [show i - k = (i - (k + 1)) + 1 by omega]
+        simpa using this
+
+/-- …and there are at most `n - k` written entries. -/
+theorem filterMap_leafWrittenEntry_length {Commit Seed : Type} (n : Nat) :
+    ∀ (L : List (Nat × (Commit × Seed))) (k m : Nat), L.map Prod.fst = List.range' k m →
+      (L.filterMap (leafWrittenEntry n)).length ≤ n - k := by
+  intro L
+  induction L with
+  | nil => intro _ _ _; simp
+  | cons x xs ih =>
+    intro k m hL
+    cases m with
+    | zero => simp at hL
+    | succ m =>
+      simp only [List.map_cons, List.range'_succ, List.cons.injEq] at hL
+      rcases hL with ⟨hx, hxs⟩
+      have := ih (k + 1) m hxs
+      rw [List.filterMap_cons]
+      by_cases hkn : x.1 < n
+      · simp only [leafWrittenEntry, hkn, ↓reduceIte, List.length_cons]; omega
+      · simp only [leafWrittenEntry, hkn, ↓reduceIte]; omega
+
+/-- Looking up index `i` among unit blocks numbered from `pos`. -/
+theorem find?_unitBlocks {Commit : Type} : ∀ (L : List Commit) (pos i : Nat),
+    ((unitBlocks pos L).map (fun x => (x.1.p, x.2))).find? (fun q => q.1 == i) =
+      if pos ≤ i then (L[i - pos]?).map (fun c => (i, c)) else none := by
+  intro L
+  induction L with
+  | nil => intro pos i; simp [unitBlocks]
+  | cons c cs ih =>
+    intro pos i
+    simp only [unitBlocks, List.map_cons, List.find?_cons]
+    by_cases hpi : pos = i
+    · subst hpi; simp
+    · have hne : (pos == i) = false := beq_false_of_ne hpi
+      simp only [hne, ih (pos + 1) i]
+      by_cases hlt : pos + 1 ≤ i
+      · have h1 : pos ≤ i := by omega
+        simp only [hlt, h1, ↓reduceIte]
+        rw [show i - pos = (i - (pos + 1)) + 1 by omega]
+        simp
+      · have h1 : ¬ pos ≤ i := by omega
+        simp [hlt, h1]
+
+/-- A compacted proof is the full-tree proof of the tracked commits. -/
+theorem compactTracker_eq_single {Commit Hash SeqId PubKey Sig : Type}
+    (author : PubKey) (tr : TrackerState Commit Hash SymSeed SeqId Sig)
+    (p : PeakProof PubKey SeqId SymSeed Hash Commit Sig)
+    (h : compactTracker author tr = [p]) :
+    ∃ sid seeds pad sig, p = mkFullTreeProof author sid tr.leaves.length seeds pad tr.leaves sig := by
+  unfold compactTracker at h
+  split at h
+  · split at h
+    · cases h
+    · simp only [List.cons.injEq, and_true] at h
+      exact ⟨_, _, _, _, h.symm⟩
+  · cases h
+
+/-- Commit-level redaction of a full-tree proof is index-level redaction with the commit mask. -/
+theorem sliceByCommit_fullTree {Domain Commit Hash SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Commit Hash SymSeed SeqId PubKey PrivKey Sig)
+    (author : PubKey) (sid : SeqId) (L : List Commit) (seeds : List SymSeed)
+    (pad : Option SymSeed) (sig : Sig) (keep : Commit → Bool) :
+    sliceByCommit ops (mkFullTreeProof author sid L.length seeds pad L sig) keep true =
+      (sliceProof ops (mkFullTreeProof author sid L.length seeds pad L sig) id
+        (fun i => (L.map keep).getD i false) true).map Prod.fst := by
+  unfold sliceByCommit
+  simp only [Bool.true_or]
+  congr 2
+  funext i
+  have hidx : extractIndexedEntries 0
+      (expandRuns (mkFullTreeProof (Hash := Hash) author sid L.length seeds pad L sig).firstHidden
+        (mkFullTreeProof (Hash := Hash) author sid L.length seeds pad L sig).runLengths)
+      (mkFullTreeProof (Hash := Hash) author sid L.length seeds pad L sig).entries =
+      (unitBlocks 0 L).map (fun x => (x.1.p, x.2)) := by
+    simp [mkFullTreeProof, expandRuns, extractIndexedEntries]
+  rw [hidx, find?_unitBlocks]
+  simp only [Nat.zero_le, ↓reduceIte, Nat.sub_zero]
+  cases hL : L[i]? with
+  | none => simp [List.getD_eq_getElem?_getD, hL]
+  | some c => simp [List.getD_eq_getElem?_getD, hL]
+
+theorem getD_map_false_lt {α : Type} (L : List α) (f : α → Bool) (i : Nat)
+    (h : (L.map f).getD i false = true) : i < L.length := by
+  rw [List.getD_eq_getElem?_getD] at h
+  cases hL : L[i]? with
+  | none => simp [hL] at h
+  | some _ => exact (List.getElem?_eq_some_iff.mp hL).1
+
+/-- **Redacted Proof Opacity (§9.2, count hiding):** for any verified redacted proof, the
+    padding pad of its honest signed tree is not derivable from the proof's seeds, and every hidden
+    block `b` (with hash `x`) is blinded:
+    - `x` is the honest `padTreeHash` of the signed subtree at `b`, and one of that hash's secret
+      inputs (`padTreeInputs`) is not derivable from the proof's seeds;
+    - concretely, if `b` starts at a written position its leaf salt is not derivable, and if it
+      starts in the padding region the pad is not derivable. -/
+theorem redacted_hidden_blocks_blinded {Domain Commit Hash SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Commit Hash SymSeed SeqId PubKey PrivKey Sig)
+    (hggmL : ops.ggmLeft = SymSeed.left)
+    (hggmR : ops.ggmRight = SymSeed.right)
+    (signedTrees : List (SignedTree Domain Commit Hash SymSeed SeqId PubKey))
+    (hsound : SoundCrypto ops signedTrees)
+    (domain : Domain) (proof : PeakProof PubKey SeqId SymSeed Hash Commit Sig)
+    (root : Hash) (rev : List (Nat × Commit × SymSeed))
+    (hver : verifyProofDetail ops domain proof id = some (root, rev))
+    (hred : proof.seedMode = .revealed) :
+    ∃ st ∈ signedTrees,
+      st.domain = domain ∧ st.author = proof.author ∧ st.height = proof.height ∧
+      (∀ idx r salt, (idx, r, salt) ∈ rev → idx < st.n ∧ (idx, (r, salt)) ∈ treeLeaves st.tree) ∧
+      ¬ DerivableFrom proof.seeds st.pad ∧
+      (∀ b ∈ proof.hiddenBlocks, b.endExcl ≤ 2 ^ st.height ∧
+        ∀ v, (b.p, v) ∈ treeLeaves st.tree → b.p < st.n → ¬ DerivableFrom proof.seeds v.2) ∧
+      ∀ b x, (b, x) ∈ proof.hiddenBlocks.zip proof.hashes →
+        ∃ t' : DyadicTree (Commit × SymSeed) b.h b.p,
+          (∀ e ∈ treeLeaves t', e ∈ treeLeaves st.tree) ∧
+          x = padTreeHash ops st.pad st.n t' ∧
+          ∃ s ∈ padTreeInputs st.pad st.n t', ¬ DerivableFrom proof.seeds s := by
+  rcases verifyProof_sound_blocks ops hsound.cr signedTrees hsound.euf domain proof id root rev hver with
+    ⟨st, hst_mem, hdom, hauth_st, _, hst_heq, _, hrev_in, hblocks⟩
+  rcases hsound.honestSeed st hst_mem with ⟨rootSeed, hpad_eq, hhonest⟩
+  -- Unpack verification of a `SeedMode.revealed` proof.
+  have hver' := hver
+  unfold verifyProofDetail at hver'
+  cases hhdr : headerChecksOk ops proof with
+  | false => simp [hhdr] at hver'
+  | true =>
+  rcases headerChecksOk_unpack ops proof hhdr with ⟨_, hh64, huw, _, _, hsum, _⟩
+  simp only [hhdr, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hver'
+  have hwc_rev : wideCoverForProof proof = some (none, proof.seeds) := by
+    unfold wideCoverForProof; rw [hred]
+  rw [hwc_rev] at hver'; dsimp only at hver'
+  cases hpr : parseRuns ops id none 0 (expandRuns proof.firstHidden proof.runLengths) proof.seeds proof.hashes proof.entries with
+  | none => rw [hpr] at hver'; cases hver'
+  | some parsed =>
+  rw [hpr] at hver'; dsimp only at hver'
+  by_cases hrem : (!parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty) = true
+  · simp [hrem] at hver'
+  have hremS : parsed.remSeeds = [] := by
+    simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hrem
+    exact Classical.byContradiction fun h => hrem (Or.inl (Or.inl h))
+  have hrev_eq : parsed.revealed = rev := by
+    simp only [hrem] at hver'
+    cases hstk : feedBlocks ops.hashNode []
+        ((parsed.blocks ++ unwrittenBlocks ops proof.pad (2 ^ proof.height - proof.unwritten) proof.unwritten).map
+          fun bh => (bh.1.h, bh.2)) with
+    | nil => rw [hstk] at hver'; cases hver'
+    | cons hd tl =>
+      cases tl with
+      | cons _ _ => rw [hstk] at hver'; cases hver'
+      | nil =>
+        rw [hstk] at hver'; dsimp only at hver'
+        by_cases hc : (hd.1 == proof.height &&
+            ops.verify proof.author (ops.hashSign domain hd.2 proof.seqId proof.height) proof.signature) = true
+        · simp only [hc, ↓reduceIte] at hver'; injection hver' with hp; exact congrArg Prod.snd hp
+        · simp only [hc] at hver'; cases hver'
+  -- Every consumed seed sits in `parsed.revealedCover`.
+  have hcons_in_cov : ∀ pos0 runs0 s0 h0 e0 res0,
+      parseRuns ops id none pos0 runs0 s0 h0 e0 = some res0 →
+      res0.remSeeds = [] →
+      ∀ s ∈ s0, ∃ b, (b, s) ∈ res0.revealedCover := by
+    intro pos0 runs0
+    induction runs0 generalizing pos0 with
+    | nil =>
+      intro s0 _ _ _ hp' hrem' s hs
+      dsimp [parseRuns] at hp'; injection hp' with hp'; subst hp'; dsimp at hrem'; rw [hrem'] at hs; cases hs
+    | cons hd tl ihr =>
+      intro s0 h0 e0 res0 hp' hrem' s hs
+      rcases hd with ⟨isHid, c0⟩
+      cases isHid with
+      | true =>
+        dsimp [parseRuns] at hp'; split at hp'; · cases hp'
+        · cases h1 : parseRuns ops id none (pos0 + c0) tl s0 _ e0 with
+          | none => rw [h1] at hp'; cases hp'
+          | some t0 =>
+            rw [h1] at hp'; injection hp' with hp'; subst hp'
+            exact ihr (pos0 + c0) s0 _ e0 t0 h1 hrem' s hs
+      | false =>
+        dsimp [parseRuns] at hp'
+        cases ho : obtainBlockSeeds ops.ggmLeft ops.ggmRight none (cover pos0 c0) s0 with
+        | none => rw [ho] at hp'; cases hp'
+        | some bp =>
+          rcases bp with ⟨bS, rS⟩
+          rw [ho] at hp'; dsimp only at hp'
+          unfold obtainBlockSeeds at ho
+          dsimp only at ho
+          split at ho; · cases ho
+          · injection ho with hbp; injection hbp with hbS hrS; subst hbS; subst hrS
+            split at hp'; · cases hp'
+            · cases h1 : parseRuns ops id none (pos0 + c0) tl (s0.drop (cover pos0 c0).length) h0 (e0.drop c0) with
+              | none => rw [h1] at hp'; cases hp'
+              | some t0 =>
+                rw [h1] at hp'; injection hp' with hp'; subst hp'
+                have hsplit_s : s0 = s0.take (cover pos0 c0).length ++ s0.drop (cover pos0 c0).length :=
+                  (List.take_append_drop _ _).symm
+                rw [hsplit_s, List.mem_append] at hs
+                rcases hs with hcur_s | htl_s
+                · rcases List.mem_iff_getElem.mp hcur_s with ⟨i, hi, hg⟩
+                  have hlt : i < (cover pos0 c0).length := by rw [List.length_take] at hi; omega
+                  refine ⟨(cover pos0 c0)[i], List.mem_append_left _ ?_⟩
+                  rw [List.mem_iff_getElem]
+                  exact ⟨i, by rw [List.length_zip, List.length_take]; omega, by rw [List.getElem_zip, hg]⟩
+                · rcases ihr (pos0 + c0) _ h0 _ t0 h1 hrem' s htl_s with ⟨b, hb⟩
+                  exact ⟨b, List.mem_append_right _ hb⟩
+  -- Every seed-cover block is canonical: its seed is `GGM(K_root)` at that block, below height 64.
+  have hcov_sp := (parseRuns_revealed_spec ops id none 0 (expandRuns proof.firstHidden proof.runLengths)
+    proof.seeds proof.hashes proof.entries parsed hpr).2.2
+  have hrunTot : segTotal (expandRuns proof.firstHidden proof.runLengths) ≤ 2 ^ proof.height := by
+    rw [segTotal_expandRuns, hsum]; omega
+  have hcanon : ∀ b s, (b, s) ∈ parsed.revealedCover →
+      b.h < 64 ∧ b.Aligned ∧ b.endExcl ≤ 2 ^ 64 ∧
+      s = deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed b.h b.p := by
+    intro b s hb_cov
+    have hb_end := (parseRuns_revealedCover_bounds ops id none 0 _ proof.seeds proof.hashes proof.entries
+      parsed hpr b s hb_cov).2
+    rcases hcov_sp b s hb_cov with ⟨hbal, hb_idx⟩
+    have hpowH : 2 ^ proof.height < 2 ^ 64 := Nat.pow_lt_pow_right (by omega) hh64
+    have hbe64 : b.endExcl ≤ 2 ^ 64 := by omega
+    have hbh : b.h < 64 := by
+      have h1 : 2 ^ b.h < 2 ^ 64 := by dsimp [Peak.endExcl, Peak.size] at hb_end; omega
+      exact (Nat.pow_lt_pow_iff_right (by omega : 1 < 2)).mp h1
+    have hbh64 : b.h ≤ 64 := by omega
+    have hbp_c : b.ContainsIndex b.p := ⟨Nat.le_refl _, by have := b.size_pos; dsimp [Peak.endExcl]; omega⟩
+    rcases hb_idx b.p hbp_c with ⟨r₀, hr₀⟩
+    rw [hrev_eq] at hr₀
+    have hsalt_bp := hhonest b.p r₀ _ (hrev_in b.p r₀ _ hr₀).1 (hrev_in b.p r₀ _ hr₀).2
+    have hs_eq_target : deriveSubseed SymSeed.left SymSeed.right b.h b.p s 0 b.p =
+        deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed 0 b.p := by
+      rw [← hggmL, ← hggmR]; exact hsalt_bp
+    have hb_sub64 : b.SubsetOf ⟨64, 0⟩ := by
+      dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hbe64 ⊢; omega
+    have hleaf_sub_b : (Peak.mk 0 b.p).SubsetOf b := by
+      dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size]; have hsz := b.size_pos; dsimp [Peak.size] at hsz; omega
+    have htrans_bp : deriveSubseed SymSeed.left SymSeed.right b.h b.p
+        (deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed b.h b.p) 0 b.p =
+        deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed 0 b.p :=
+      deriveSubseed_trans SymSeed.left SymSeed.right ⟨64, 0⟩ b ⟨0, b.p⟩ rootSeed
+        (Nat.dvd_zero _) hbal (Nat.zero_le _) hbh64 hleaf_sub_b hb_sub64
+    have hder_inj : ∀ h₀ p₀ x₁ x₂,
+        deriveSubseed SymSeed.left SymSeed.right h₀ p₀ x₁ 0 p₀ =
+        deriveSubseed SymSeed.left SymSeed.right h₀ p₀ x₂ 0 p₀ → x₁ = x₂ := by
+      intro h₀
+      induction h₀ with
+      | zero => intro p₀ x₁ x₂ h0; simp [deriveSubseed.eq_def] at h0; exact h0
+      | succ c' ihd =>
+        intro p₀ x₁ x₂ h0
+        rw [deriveSubseed.eq_def (hAnc := c' + 1), deriveSubseed.eq_def (hAnc := c' + 1)] at h0
+        have hlt : p₀ < p₀ + 2 ^ c' := by have := Nat.two_pow_pos c'; omega
+        simp only [↓reduceIte, Nat.add_sub_cancel, hlt] at h0
+        have hleft_eq := ihd p₀ _ _ h0
+        injection hleft_eq
+    exact ⟨hbh, hbal, hbe64, hder_inj b.h b.p s _ (hs_eq_target.trans htrans_bp.symm)⟩
+  -- The pad is not derivable (`padSeparated`).
+  have hpad_nd : ¬ DerivableFrom proof.seeds st.pad := by
+    intro hderiv
+    rw [derivableFrom_iff_descendant] at hderiv
+    rcases hderiv with ⟨s, hs_mem, hdesc⟩
+    rcases hcons_in_cov 0 _ proof.seeds proof.hashes proof.entries parsed hpr hremS s hs_mem with ⟨b, hb_cov⟩
+    rcases hcanon b s hb_cov with ⟨hbh, _, _, rfl⟩
+    have := hsound.padSeparated rootSeed st.n b.h b.p hbh
+    rw [hggmL, hggmR, ← hpad_eq] at this
+    exact this hdesc
+  -- The salt at the first position of a hidden block is not derivable.
+  have hsalt_nd : ∀ b ∈ proof.hiddenBlocks, ∀ v, (b.p, v) ∈ treeLeaves st.tree → b.p < st.n →
+      ¬ DerivableFrom proof.seeds v.2 := by
+    intro b hb v hv hlt hderiv
+    have hsalt : v.2 = deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed 0 b.p := by
+      rw [← hggmL, ← hggmR]; exact hhonest b.p v.1 v.2 hlt hv
+    have hbb := hiddenRunBlocks_bounds 0 _ b hb
+    have hpowH : 2 ^ proof.height < 2 ^ 64 := Nat.pow_lt_pow_right (by omega) hh64
+    have hj64 : b.p < 2 ^ 64 := by have := b.size_pos; dsimp [Peak.endExcl] at hbb; omega
+    rw [hsalt] at hderiv
+    rw [derivableFrom_iff_descendant] at hderiv
+    rcases hderiv with ⟨s, hs_mem, hdesc⟩
+    rcases hcons_in_cov 0 _ proof.seeds proof.hashes proof.entries parsed hpr hremS s hs_mem with ⟨b', hb_cov⟩
+    have hnot := parseRuns_hidden_not_in_cover ops id none 0 _ proof.seeds proof.hashes proof.entries
+      parsed hpr b hb b' s hb_cov
+    rcases hcanon b' s hb_cov with ⟨_, hbal, hbe64, rfl⟩
+    exact redacted_salt_not_derivable ⟨64, 0⟩ (Nat.dvd_zero _) rootSeed [b']
+      (fun b'' hb'' => by
+        rw [List.mem_singleton.mp hb'']
+        exact ⟨hbal, by dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size] at hbe64 ⊢; omega⟩)
+      b.p ⟨Nat.zero_le _, by dsimp [Peak.endExcl, Peak.size]; exact hj64⟩
+      (fun b'' hb'' => by rw [List.mem_singleton.mp hb'']; exact hnot)
+      (by rw [derivableFrom_iff_descendant]; exact ⟨_, List.mem_cons_self .., hdesc⟩)
+  refine ⟨st, hst_mem, hdom, hauth_st, hst_heq, hrev_in, hpad_nd, ?_, ?_⟩
+  · intro b hb
+    refine ⟨?_, hsalt_nd b hb⟩
+    have := (hiddenRunBlocks_bounds 0 _ b hb).2.2
+    rw [hst_heq]; omega
+  · intro b x hbx
+    have hb : b ∈ proof.hiddenBlocks := (List.of_mem_zip hbx).1
+    rcases hblocks none proof.seeds parsed hwc_rev hpr b x
+        (parseRuns_hidden_mem_blocks ops id none 0 _ proof.seeds proof.hashes proof.entries parsed hpr
+          (b, x) hbx) with ⟨t', hx, hsub⟩
+    refine ⟨t', hsub, hx, ?_⟩
+    rcases padTreeInputs_first st.pad st.n t' with ⟨hge, hlt⟩
+    by_cases hbn : st.n ≤ b.p
+    · exact ⟨st.pad, hge hbn, hpad_nd⟩
+    · rcases hlt (by omega) with ⟨v, hv, hin⟩
+      exact ⟨v.2, hin, hsalt_nd b hb v (hsub _ hv) (by omega)⟩
+
 /-- **Main Refinement Theorem:**
     Plain-Merkle-tree Twin Peaks satisfies **every** law of `Spec.SatisfiesSpec`,
     including `compact_single` (1 single proof for ANY non-empty session!),
@@ -602,6 +979,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
     canDerive_mem := fun known s hm => DerivableFrom.base hm
     redaction_confidential := ?_
     boundary_split_reunites := ?_
+    redaction_hides_count := ?_
   }
   · -- 1. `unforgeable`
     intro domain proof author commits hauth
@@ -1398,7 +1776,7 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
       rcases hauth with ⟨rfl, rfl⟩
       rcases verifyProof_sound ops hsound.cr signedTrees hsound.euf domain proof id root rev hver with
         ⟨st, hst_mem, hdom, hauth_st, _, hst_heq, _, hrev_in⟩
-      rcases hsound.honestSeed st hst_mem with ⟨rootSeed, hhonest⟩
+      rcases hsound.honestSeed st hst_mem with ⟨rootSeed, _, hhonest⟩
       refine ⟨signedTreeToBatch st, List.mem_map.mpr ⟨st, hst_mem, rfl⟩, hdom, hauth_st, ?_⟩
       intro c secret hmem_b hnot_rev
       -- Find leaf index `j` of `(c, secret)` in `treeLeaves st.tree`:
@@ -2035,6 +2413,70 @@ theorem twinPeaks_satisfies_spec {Domain Commit Hash SeqId PubKey PrivKey Sig : 
       change (verifyProofDetail ops domain proof id).map (fun (_, r) => (proof.author, r.map fun t => t.2.1)) = some (proof.author, commits)
       rw [hver]
       simp [hcomm_eq]
+  · -- 8. `redaction_hides_count`
+    refine ⟨?_, ?_⟩
+    · -- 8a. Shape independence: both compacted proofs are full-tree proofs of the same height.
+      intro domain₁ domain₂ author₁ author₂ tr₁ tr₂ keep₁ keep₂ k p₁ p₂ r₁ r₂
+      dsimp only
+      intro hb₁ hb₁' hb₂ hb₂' hmask hc₁ hc₂ hs₁ hs₂
+      dsimp [twinPeaksScheme] at hb₁ hb₁' hb₂ hb₂' hmask hc₁ hc₂ hs₁ hs₂ ⊢
+      rcases compactTracker_eq_single author₁ tr₁.state p₁ hc₁ with ⟨sid₁, seeds₁, pad₁, sig₁, rfl⟩
+      rcases compactTracker_eq_single author₂ tr₂.state p₂ hc₂ with ⟨sid₂, seeds₂, pad₂, sig₂, rfl⟩
+      rw [sliceByCommit_fullTree] at hs₁ hs₂
+      rcases Option.map_eq_some_iff.mp hs₁ with ⟨⟨r₁', rev₁⟩, hsl₁, hr₁⟩
+      rcases Option.map_eq_some_iff.mp hs₂ with ⟨⟨r₂', rev₂⟩, hsl₂, hr₂⟩
+      dsimp only at hr₁ hr₂
+      subst hr₁; subst hr₂
+      have hH₁ := treeHeight_eq_of_bucket k _ hb₁ hb₁'
+      have hH₂ := treeHeight_eq_of_bucket k _ hb₂ hb₂'
+      have hmask_lt : ∀ (L : List Commit) (f : Commit → Bool) (i : Nat),
+          (decide (i < L.length) && (L.map f).getD i false) = (L.map f).getD i false := by
+        intro L f i
+        cases h : (L.map f).getD i false with
+        | false => simp
+        | true => simp [getD_map_false_lt L f i h]
+      exact (sliceProof_redact_fullTree_shape_eq ops _ _ id id _ _
+        tr₁.state.leaves.length tr₂.state.leaves.length rfl rfl rfl rfl rfl rfl
+        (by simp only [mkFullTreeProof, hH₁, hH₂])
+        (fun i => by rw [hmask_lt, hmask_lt]; exact hmask i)
+        _ _ _ _ hsl₁ hsl₂).1
+    · -- 8b. Opacity: every hidden block starts at an excised leaf or in the padding region.
+      intro domain proof author revealed hauth hred
+      dsimp [Spec.Scheme.Authenticates, twinPeaksScheme] at hauth hred ⊢
+      have hrm : proof.seedMode = .revealed := beq_iff_eq.mp hred
+      cases hver : verifyProofDetail ops domain proof id with
+      | none => simp [hver] at hauth
+      | some pair =>
+        rcases pair with ⟨root, rev⟩
+        simp only [hver, Option.map_some, Option.some.injEq, Prod.mk.injEq] at hauth
+        rcases hauth with ⟨rfl, rfl⟩
+        rcases redacted_hidden_blocks_blinded ops hggmL hggmR signedTrees hsound domain proof root rev
+            hver hrm with ⟨st, hst_mem, hdom, hauth_st, _, _, hpad_nd, hhid, _⟩
+        refine ⟨signedTreeToBatch st, List.mem_map.mpr ⟨st, hst_mem, rfl⟩, hdom, hauth_st, ?_⟩
+        intro span hspan
+        rcases List.mem_map.mp hspan with ⟨b, hb, rfl⟩
+        rcases hhid b hb with ⟨hbend, hsalt⟩
+        have hbsz := b.size_pos
+        refine ⟨b.p, Nat.le_refl _, by omega, ?_⟩
+        have hfst := treeLeaves_map_fst st.tree
+        by_cases hbn : b.p < st.n
+        · left
+          have hmem : b.p ∈ (treeLeaves st.tree).map Prod.fst := by
+            rw [hfst, List.mem_range'_1]
+            dsimp [Peak.endExcl] at hbend
+            omega
+          rcases List.mem_map.mp hmem with ⟨⟨j, v⟩, hv, hj⟩
+          dsimp only at hj
+          subst hj
+          refine ⟨v.1, v.2, ?_, hsalt v hv hbn⟩
+          have := filterMap_leafWrittenEntry_getElem? st.n (treeLeaves st.tree) 0 _ hfst b.p v hv hbn
+          simp only [Nat.sub_zero] at this
+          exact this
+        · right
+          refine ⟨?_, st.pad, rfl, hpad_nd⟩
+          have := filterMap_leafWrittenEntry_length st.n (treeLeaves st.tree) 0 _ hfst
+          dsimp [signedTreeToBatch]
+          omega
 
 /-- **Generic Commit-Graph Fork Theorem:**
     *Any* authentication scheme `S` satisfying `Spec.SatisfiesSpec S signedLog`

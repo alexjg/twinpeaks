@@ -66,7 +66,7 @@
 //! assert_eq!(select_greedy_cover(6, &cands), Some(vec![2]));
 //! ```
 use crate::domain::Domain;
-use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_written_count};
+use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_leaf_span};
 #[cfg(verus_keep_ghost)]
 use crate::spec::{abstract_peak_proof, spec_verify_proof};
 use crate::types::{Error, Seed};
@@ -121,7 +121,7 @@ pub fn reunite_peak<R, Res: DigestResolver<R>>(
     if !matches!(source_proof.seed_mode, SeedMode::Prefix) {
         return Err(Error::MissingWideSeed);
     }
-    let n = match tree_written_count(source_proof.height, source_proof.unwritten) {
+    let n = match tree_leaf_span(source_proof.height, source_proof.unwritten) {
         Some(n) => n,
         None => return Err(Error::InvalidPeak),
     };

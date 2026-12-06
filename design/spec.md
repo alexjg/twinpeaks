@@ -284,10 +284,15 @@ between `K_LEAF`, `K_NODE`, and `K_UNWRITTEN` prevents forging a real leaf in
 
 ### 4.1 `PeakProof` and `SeedMode`
 
-A `PeakProof` authenticates a non-empty subset of the written leaves `[0, n)`
-of one signed tree `(H, unwritten)` (`n = 2^H − unwritten >= 1`). The written
-prefix `[0, n)` is partitioned left to right into alternating hidden and
-revealed runs.
+A `PeakProof` authenticates a non-empty subset of the leaves of one signed
+tree of height `H`. Its **span** is `s = 2^H − unwritten >= 1`, and `[0, s)` is
+partitioned left to right into alternating hidden and revealed runs.
+
+The span is a property of the proof; `n` remains the writer's leaf count. On
+every proof that has not been redacted, `unwritten = 2^H − n` and so `s = n`.
+A redacted proof (section 8.1) has `unwritten = 0` and so `s = 2^H >= n`: its
+trailing hidden run covers the excised leaves and the padding together, and
+the proof does not reveal `n`.
 
 ```text
 enum SeedMode {
@@ -300,10 +305,10 @@ PeakProof<DigestRef> {
     author:       [u8; 32],       // Ed25519 public key A
     seq_id:       [u8; 16],
     height:       u8,             // H in 0..63
-    unwritten:    u64,            // u in 0..2^H; written count n = 2^H - u >= 1
+    unwritten:    u64,            // u in 0..2^H; span s = 2^H - u >= 1
     pad:          Option<[u8; 16]>, // pad_n; present iff unwritten > 0
     first_hidden: bool,           // kind of the first run
-    run_lengths:  Vec<u64>,       // each >= 1; kinds alternate; sum = n
+    run_lengths:  Vec<u64>,       // each >= 1; kinds alternate; sum = s
     seed_mode:    SeedMode,
     seeds:        Vec<[u8; 16]>,  // per SeedMode
     hashes:       Vec<[u8; 32]>,  // for each hidden run [x, x+c): H(b) for b in cover(x, c)
@@ -377,18 +382,18 @@ verifier MUST enforce every rule below; any violation invalidates the proof.
 
 1. Require `author` to decode as a valid Ed25519 public key (section 2.1).
 2. Require `height < 64` and `unwritten < 2^height`. Let
-   `n = 2^height − unwritten` (`1 <= n <= 2^63`). Require `pad` to be present
-   if and only if `unwritten > 0`.
+   `s = 2^height − unwritten` (`1 <= s <= 2^63`) be the span (section 4.1).
+   Require `pad` to be present if and only if `unwritten > 0`.
 3. Require `run_lengths` to be non-empty, every length `>= 1`, and the lengths
-   to sum (without overflow) to `n`. Runs alternate in kind, starting hidden
+   to sum (without overflow) to `s`. Runs alternate in kind, starting hidden
    iff `first_hidden`. Require at least one revealed run and `entries.len()`
    equal to the total revealed length.
 4. Validate `seed_mode`:
-   - `Prefix`: require `seeds.len() == popcount(n)` and form the wide cover
-     `cover(0, n)` zipped with `seeds`.
-   - `LooseStep`: require `height == tree_height(n)`, `seeds.len() == 1`,
+   - `Prefix`: require `seeds.len() == popcount(s)` and form the wide cover
+     `cover(0, s)` zipped with `seeds`.
+   - `LooseStep`: require `height == tree_height(s)`, `seeds.len() == 1`,
      `entries.len() == 1`, canonical loose `first_hidden`/`run_lengths`/`hashes`,
-     and form the 1-block wide cover `[step_block(n)]` zipped with `seeds`.
+     and form the 1-block wide cover `[step_block(s)]` zipped with `seeds`.
    - `Revealed`: no wide cover; seeds are consumed sequentially across revealed
      cover blocks.
 5. Initialize an empty `MerkleStack` (capacity 64), an optional
@@ -409,7 +414,7 @@ verifier MUST enforce every rule below; any violation invalidates the proof.
    - Set `pos = pos + c`.
 6. Require every element of `hashes`, `seeds` (when `seed_mode == Revealed`),
    and `entries` to have been consumed exactly once.
-7. If `unwritten > 0`, for each block `(h, p)` of `cover(n, unwritten)` in
+7. If `unwritten > 0`, for each block `(h, p)` of `cover(s, unwritten)` in
    order, call `push_and_merge(stack, h, U(pad, h, p))` (one hash per block, at
    most `H` hashes).
 8. Require `stack` to hold exactly one entry, `(height, root)`.

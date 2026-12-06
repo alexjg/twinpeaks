@@ -71,9 +71,9 @@ use crate::block::{Peak, peaks};
 use crate::domain::{Domain, hash_leaf};
 use crate::ggm::{SpineCache, derive_subseed};
 use crate::merkle::MerkleStack;
-use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_written_count};
+use crate::proof::{PeakProof, SeedMode, VerifiedPeak, tree_leaf_span};
 #[cfg(verus_keep_ghost)]
-use crate::proof::{spec_is_loose_form, spec_tree_bounds, spec_written_count};
+use crate::proof::{spec_is_loose_form, spec_tree_bounds, spec_leaf_span};
 use crate::types::{Digest, NodeHash, PublicKey, Seed, SequenceId, Signature};
 use crate::verify::fold_unwritten_tail;
 use alloc::vec::Vec;
@@ -249,7 +249,7 @@ impl SequenceTracker {
         &&& self.n <= MAX_LEAVES
         &&& (self.n > 0 ==> (
             spec_tree_bounds(self.latest_height, self.latest_unwritten)
-            && self.n as nat == spec_written_count(self.latest_height, self.latest_unwritten)
+            && self.n as nat == spec_leaf_span(self.latest_height, self.latest_unwritten)
             && (self.latest_pad is Some <==> self.latest_unwritten > 0)
         ))
         &&& forall|i: int| 0 <= i < self.len ==> peak_valid(self.frontier[i].peak)
@@ -326,7 +326,7 @@ impl SequenceTracker {
                     &&& self.count_spec() > 0
                     &&& snap.count == self.count_spec()
                     &&& spec_tree_bounds(snap.height, snap.unwritten)
-                    &&& snap.count as nat == spec_written_count(snap.height, snap.unwritten)
+                    &&& snap.count as nat == spec_leaf_span(snap.height, snap.unwritten)
                     &&& snap.seeds@.len() == self.len_spec()
                     &&& (snap.pad is Some <==> snap.unwritten > 0)
                 }
@@ -399,7 +399,7 @@ impl SequenceTracker {
                     && fb.seed_mode == SeedMode::Revealed,
             },
     {
-        let next_n = match own_proof.written_count() {
+        let next_n = match own_proof.leaf_span() {
             Some(n) => n,
             None => return StepOutcome::Fallback(own_proof.convert_loose_to_fallback()),
         };
@@ -660,7 +660,7 @@ impl SequenceTracker {
             !out ==> *final(self) == *old(self),
             out ==> ({
                 &&& spec_tree_bounds(verified.height, verified.unwritten)
-                &&& final(self).count_spec() as nat == spec_written_count(verified.height, verified.unwritten)
+                &&& final(self).count_spec() as nat == spec_leaf_span(verified.height, verified.unwritten)
             }),
     {
         if !matches!(verified.seed_mode, SeedMode::Prefix) {
@@ -669,7 +669,7 @@ impl SequenceTracker {
         if verified.author.0 != self.author.0 || verified.seq_id.0 != self.seq_id.0 {
             return false;
         }
-        let target_n = match tree_written_count(verified.height, verified.unwritten) {
+        let target_n = match tree_leaf_span(verified.height, verified.unwritten) {
             Some(n) => n,
             None => return false,
         };

@@ -6,6 +6,8 @@
   - cross-domain non-replay check,
   - single-signature compaction for non-power-of-two sessions (`compact_single`),
   - fork redaction coalescing unwritten padding (`unwritten = 0`, hiding exact pre-fork `n`),
+  - count hiding: `n = 5` and `n = 8` sessions redact to the same shape and hidden spans, and a
+    pure-padding hidden block hashes to `U(pad, h, p)` (`symOps_padSeparated` checks the pad premise),
   - branch-B fork, nested fork, prefix fork, boundary slice + keyless reunification,
   - §7.2 out-of-order fallback (`convertLooseToFallback`), and
   - height-62 sparse proof run-interval slicing (`O(|entries| + |hashes| + height)`, zero OOM!).
@@ -294,5 +296,67 @@ def symScheme : Spec.Scheme String Nat Nat String :=
        | _ => false)
     | _ => false
   | none => false
+
+-- **Count Hiding Under Redaction (`redaction_hides_count`):**
+-- Sessions of 5 and 8 commits share height 3. Redacting both to the same kept positions `{0, 1, 2}`
+-- gives the same shape (`unwritten = 0`, no pad, `runLengths = [3, 5]`, 1 seed, 2 hashes) and the
+-- same hidden spans `[3, 4)` and `[4, 8)`, though `[4, 8)` covers 1 excised commit plus 3 padding
+-- leaves for `n = 5` and 4 excised commits for `n = 8`.
+#guard match symScheme.streamSession appDomain authorSk tabASeedRoot seq5Leaves,
+             symScheme.streamSession appDomain authorSk (.root 2) seqALeaves with
+  | some tr5, some tr8 =>
+    match symScheme.compact tr5, symScheme.compact tr8 with
+    | [p5], [p8] =>
+      match symScheme.slice p5 (fun c => c ∈ ["c0", "c1", "c2"]) true,
+            symScheme.slice p8 (fun c => c ∈ ["a0", "a1", "a2"]) true with
+      | some r5, some r8 =>
+        PeakProof.shape r5 == PeakProof.shape r8 &&
+        r5.runLengths == [3, 5] && r5.pad.isNone && r5.hashes.length == 2 &&
+        symScheme.hiddenSpans r5 == [(3, 1), (4, 4)] &&
+        symScheme.hiddenSpans r5 == symScheme.hiddenSpans r8
+      | _, _ => false
+    | _, _ => false
+  | _, _ => false
+
+-- With 6 commits (height 3) and kept prefix `{0..4}`, the hidden span `[6, 8)` is pure padding.
+-- Its hash is `U(pad_6, 1, 6)`, keyed by the per-signature pad that redaction drops, not a public
+-- constant a holder could recompute to learn `n ≤ 6`.
+#guard
+  let seq6 : List String := ["c0", "c1", "c2", "c3", "c4", "c5"]
+  match symScheme.streamSession appDomain authorSk tabASeedRoot seq6 with
+  | some tr6 =>
+    match symScheme.compact tr6 with
+    | [p6] =>
+      match symScheme.slice p6 (fun c => c != "c5") true with
+      | some r6 =>
+        symScheme.hiddenSpans r6 == [(5, 1), (6, 2)] &&
+        r6.hashes.getLast? == some (.unwritten (symOps.hashPad tabASeedRoot 6) 1 6) &&
+        r6.pad.isNone
+      | none => false
+    | _ => false
+  | none => false
+
+/-- The symbolic pad stand-in `hashPad s n = left s 65 n` satisfies the `SoundCrypto.padSeparated`
+    premise: no GGM sub-block seed of `s` below height 64 derives it. -/
+theorem symOps_padSeparated (rootSeed : SymSeed) (n h p : Nat) (hh : h < 64) :
+    ¬ IsSeedDescendant (deriveSubseed symOps.ggmLeft symOps.ggmRight 64 0 rootSeed h p)
+        (symOps.hashPad rootSeed n) := by
+  intro hdesc
+  change IsSeedDescendant (deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed h p)
+    (SymSeed.left rootSeed 65 n) at hdesc
+  have hnot : ¬ (64 ≤ h) := by omega
+  rw [deriveSubseed.eq_def] at hdesc
+  simp only [hnot, ↓reduceIte, Nat.reduceSub, Nat.zero_add] at hdesc
+  -- The sub-block seed descends from the height-63 child `left s 63 0` or `right s 63 2^63`.
+  have key : ∀ child : SymSeed, child.depth = rootSeed.depth + 1 →
+      child ≠ SymSeed.left rootSeed 65 n →
+      IsSeedDescendant child (SymSeed.left rootSeed 65 n) → False := by
+    intro child hd hne hc
+    exact hne (hc.eq_of_depth_eq (by simp [SymSeed.depth, hd]))
+  split at hdesc
+  · exact key (.left rootSeed 63 0) (by simp [SymSeed.depth]) (by simp)
+      ((deriveSubseed_isDescendant 63 0 _ h p).trans hdesc)
+  · exact key (.right rootSeed 63 (2 ^ 63)) (by simp [SymSeed.depth]) (by simp)
+      ((deriveSubseed_isDescendant 63 (2 ^ 63) _ h p).trans hdesc)
 
 end TwinPeaks.Examples

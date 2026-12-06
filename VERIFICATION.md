@@ -45,6 +45,7 @@ The laws of `SatisfiesSpec`:
 | `slice_redact_marks_redacted`, `redaction_preserved`, `redacted_cannot_reunite` | Redaction is permanent. |
 | `redaction_confidential` | The blinding secret of an excluded commit cannot be derived from a redacted proof's exposed secrets. |
 | `boundary_split_reunites` | Two non-redacting slices of a compact proof reunite into a compact proof for all the commits. |
+| `redaction_hides_count` | Two sessions whose lengths need the same tree height, redacted to the same kept positions, give proofs of identical shape (height, runs, seed and hash counts). And every hidden hash of a redacted proof covers at least one position whose secret cannot be derived from the proof: an excised commit's salt, or the pad. |
 
 ### What is assumed
 
@@ -59,14 +60,21 @@ enters as explicit hypotheses on the theorems:
   log of honestly signed trees.
 - **`LawfulCrypto`** says honest signatures verify.
 - **`honestSeed`** says honest writers derive every leaf salt from one root
-  seed through the GGM tree.
+  seed through the GGM tree, and the pad from the same root seed.
+- **`padSeparated`** says the pad is not a GGM seed or a descendant of one. It
+  stands for the pad being derived under its own key (`K_PAD`).
 
 ### Limits
 
 - **Secrecy is symbolic.** Seeds are terms (`SymSeed`), and "cannot be
   derived" means not reachable by the derivation rules. There are no
   probabilities, so nothing here is an indistinguishability or
-  computational-security proof.
+  computational-security proof. In particular `redaction_hides_count` shows
+  that the leaf count influences only values built from secrets the holder
+  cannot derive; it does not show that those values are indistinguishable.
+- **Count hiding covers honest sessions.** The shape half of
+  `redaction_hides_count` is about proofs compacted from a tracker, which use
+  the minimal tree height.
 - **Erasure is modelled, not enforced.** `redaction_confidential` is about what
   a redacted proof contains. It says nothing about a party that kept an
   unredacted copy.
@@ -88,8 +96,9 @@ grep -rn 'sorry\|^axiom' lean/TwinPeaks       # expect only prose mentions
 ```
 
 and add `#print axioms TwinPeaks.Impl.twinPeaks_satisfies_spec` at the end of
-`Refinement.lean`; Lean then lists every axiom the proof depends on, which
-should be only Lean's own standard ones.
+`Refinement.lean`; Lean then lists every axiom the proof depends on. The
+expected answer is Lean's three standard ones: `propext`, `Classical.choice`
+and `Quot.sound`.
 
 ## 2. The Verus proofs
 
@@ -213,6 +222,6 @@ output across implementations.
 | The Rust code does not panic or overflow | — | proved, inside `verus!` and given preconditions | — |
 | Slicing yields a proof that verifies | proved for the model | structure only | yes |
 | A redacted proof exposes no secret of a discarded commit | proved, symbolically | — | — |
-| A redacted proof hides the pre-fork leaf count | not stated | — | one regression test |
+| A redacted proof hides the pre-fork leaf count | proved, symbolically, for honest sessions | — | one regression test |
 | Trackers compact any prefix to one proof | proved for the model | invariants only | yes |
 | Budgeted verification matches one-shot verification | — | — | yes |

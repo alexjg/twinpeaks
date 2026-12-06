@@ -504,7 +504,7 @@ impl Writer {
     ///
     /// - [`Error::InvalidPeak`] if `self.len()` no longer matches the length when `prepared` was
     ///   built.
-    /// - [`Error::InvalidPublicKey`] if `self.author()` is not a valid canonical Ed25519 point.
+    /// - [`Error::InvalidPublicKey`] if `self.author()` does not decode as an Ed25519 point.
     /// - [`Error::InvalidSignature`] if `signature` fails strict Ed25519 verification over
     ///   `prepared.message()`.
     #[verifier::spinoff_prover]

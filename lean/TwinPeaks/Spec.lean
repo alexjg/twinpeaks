@@ -20,7 +20,13 @@
     2. **The Scheme Interface** (`Scheme`: signing, stateless verification,
        receiver ingestion & logarithmic compaction, keyless slicing/redaction,
        and keyless reunification of split fragments).
-    3. **Security & Correctness Laws** (`SatisfiesSpec`).
+    3. **Security & Correctness Laws** (`SatisfiesSpec`), including count hiding
+       under redaction (`redaction_hides_count`): a redacted proof's layout does
+       not depend on how many commits its batch held within a power-of-two
+       bucket, and every undisclosed digest is bound to a secret the holder
+       cannot derive. Like `redaction_confidential`, this is a *symbolic*
+       guarantee (no probabilities): the count influences only values that
+       depend on underivable secrets.
     4. **End-to-End Commit-Graph Forking** (`AuthenticatesGraph`, `ForkRedactionSafe`).
 
   There are **zero proofs** and **zero cryptographic or tree internals** in this
@@ -87,11 +93,18 @@ inductive IngestResult (Tracker Proof : Type) where
     random per-commit blinding secrets, anyone holding a redacted proof could
     still guess a low-entropy discarded commit and test whether its hash matches.
     Redacting a proof must erase every secret that could derive an excised
-    commit's `Secret`. -/
+    commit's `Secret`.
+
+    Why an optional `padding` secret? A batch may be signed as a structure with
+    more positions than commits. If the unused positions were filled with public
+    constants, a holder of a redacted proof could recompute the digests covering
+    them and learn how many commits the batch held. `padding` is the secret (if
+    any) that blinds every position past the last commit. -/
 structure SignedBatch (Domain Author Commit Secret : Type) where
   domain  : Domain
   author  : Author
   entries : List (Commit × Secret)
+  padding : Option Secret
 
 /-- The ordered list of commits in a `SignedBatch`. -/
 def SignedBatch.commits {Domain Author Commit Secret : Type}
@@ -167,6 +180,19 @@ structure Scheme (Domain Author SigningKey Commit : Type) where
   exposedSecrets : Proof → List Secret
   /-- `CanDerive known target` holds when an adversary given `known` can derive `target`. -/
   CanDerive : List Secret → Secret → Prop
+
+  -- Count-Hiding Model for Redaction --
+
+  /-- Public layout of a proof: everything about it except digest, secret,
+      commit and signature values. -/
+  Shape : Type
+  /-- The layout of `proof`. -/
+  shape : Proof → Shape
+  /-- For each undisclosed digest that `proof` carries in place of hidden
+      commits, the batch positions `[start, start + len)` it commits to
+      (positions count commits in batch order, continuing past the last commit
+      into unused positions). -/
+  hiddenSpans : Proof → List (Nat × Nat)
 
 
 namespace Scheme
@@ -351,6 +377,47 @@ structure SatisfiesSpec {Domain Author SigningKey Commit : Type}
         S.isCompact reunited = true ∧
         S.isRedacted reunited = false ∧
         S.Authenticates domain reunited author commits
+
+  /-- **8. Count Hiding Under Redaction (symbolic):**
+      A redacted proof reveals nothing about how many commits its batch held
+      beyond the power-of-two bucket `(2^k / 2, 2^k]` containing that count,
+      except through values bound to secrets the holder cannot derive. There
+      are no probabilities here: like `redaction_confidential`, this is a
+      symbolic guarantee.
+      - *Shape independence:* compact the sessions of two trackers whose commit
+        counts lie in the same bucket and redact both to the same kept positions
+        (the two `keep` masks agree position by position, positions past a
+        session's last commit counting as not kept). The redacted proofs have
+        the same `shape`; only digest, secret, commit and signature values may
+        differ.
+      - *Opacity:* every undisclosed digest of a verified redacted proof commits
+        to at least one batch position whose blinding secret cannot be derived
+        from `exposedSecrets proof`: an excised commit's secret, or, past the
+        last commit, the batch's `padding` secret. -/
+  redaction_hides_count :
+    (∀ {domain₁ domain₂ : Domain} {author₁ author₂ : Author}
+        (tracker₁ : S.Tracker domain₁ author₁) (tracker₂ : S.Tracker domain₂ author₂)
+        (keep₁ keep₂ : Commit → Bool) (k : Nat) (p₁ p₂ r₁ r₂ : S.Proof),
+      let commits₁ := S.trackedCommits tracker₁
+      let commits₂ := S.trackedCommits tracker₂
+      commits₁.length ≤ 2 ^ k → 2 ^ k < 2 * commits₁.length →
+      commits₂.length ≤ 2 ^ k → 2 ^ k < 2 * commits₂.length →
+      (∀ i, (commits₁.map keep₁).getD i false = (commits₂.map keep₂).getD i false) →
+      S.compact tracker₁ = [p₁] → S.compact tracker₂ = [p₂] →
+      S.slice p₁ keep₁ true = some r₁ → S.slice p₂ keep₂ true = some r₂ →
+      S.shape r₁ = S.shape r₂) ∧
+    (∀ domain proof author revealed,
+      S.Authenticates domain proof author revealed →
+      S.isRedacted proof = true →
+      ∃ batch ∈ signedLog,
+        batch.domain = domain ∧
+        batch.author = author ∧
+        ∀ span ∈ S.hiddenSpans proof, ∃ i, span.1 ≤ i ∧ i < span.1 + span.2 ∧
+          ((∃ c secret, batch.entries[i]? = some (c, secret) ∧
+              ¬ S.CanDerive (S.exposedSecrets proof) secret) ∨
+           (batch.entries.length ≤ i ∧
+              ∃ pad, batch.padding = some pad ∧
+                ¬ S.CanDerive (S.exposedSecrets proof) pad)))
 
 
 /-! ## 4. End-to-End Commit-Graph Forking & Redaction -/

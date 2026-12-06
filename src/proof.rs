@@ -129,18 +129,21 @@ pub struct VerifiedPeak {
 }
 
 impl VerifiedPeak {
-    /// Return the number of written leaves `n = 2^height - unwritten` covered by this verified
-    /// tree (`Some(n)` with `1 <= n <= 2^63` for every valid `VerifiedPeak`).
-    pub fn written_count(&self) -> (out: Option<u64>)
+    /// Return the leaf span `2^height - unwritten` of this verified tree (`Some(s)` with
+    /// `1 <= s <= 2^63` for every valid `VerifiedPeak`).
+    ///
+    /// For a proof that has not been redacted this is the writer's leaf count `n`. A redacted
+    /// proof has `unwritten == 0`, so its span is `2^height`: an upper bound on `n`, not `n`.
+    pub fn leaf_span(&self) -> (out: Option<u64>)
         ensures
             match out {
                 Some(n) => spec_tree_bounds(self.height, self.unwritten)
-                    && n as nat == spec_written_count(self.height, self.unwritten)
+                    && n as nat == spec_leaf_span(self.height, self.unwritten)
                     && n >= 1 && n <= MAX_LEAVES,
                 None => !spec_tree_bounds(self.height, self.unwritten),
             },
     {
-        tree_written_count(self.height, self.unwritten)
+        tree_leaf_span(self.height, self.unwritten)
     }
 }
 
@@ -183,20 +186,21 @@ pub open spec fn spec_tree_bounds(height: u8, unwritten: u64) -> bool {
     height < 64 && (unwritten as nat) < pow2(height as nat)
 }
 
-/// Written leaf count `n = 2^height - unwritten` (meaningful when `spec_tree_bounds`).
-pub open spec fn spec_written_count(height: u8, unwritten: u64) -> nat {
+/// Leaf span `2^height - unwritten` (meaningful when `spec_tree_bounds`).
+pub open spec fn spec_leaf_span(height: u8, unwritten: u64) -> nat {
     (pow2(height as nat) - (unwritten as nat)) as nat
 }
 
-/// Validate tree geometry `(height, unwritten)` and return the written leaf count
-/// `n = 2^height - unwritten` (`1 <= n <= 2^63`).
+/// Validate tree geometry `(height, unwritten)` and return the leaf span
+/// `s = 2^height - unwritten` (`1 <= s <= 2^63`): the leaves partitioned by `run_lengths`. It equals
+/// the writer's leaf count `n` except on redacted proofs, where it is `2^height`.
 ///
 /// Returns `None` if `height >= 64` or `unwritten >= 2^height`.
-pub fn tree_written_count(height: u8, unwritten: u64) -> (out: Option<u64>)
+pub fn tree_leaf_span(height: u8, unwritten: u64) -> (out: Option<u64>)
     ensures
         match out {
             Some(n) => spec_tree_bounds(height, unwritten)
-                && n as nat == spec_written_count(height, unwritten)
+                && n as nat == spec_leaf_span(height, unwritten)
                 && n >= 1 && n <= MAX_LEAVES,
             None => !spec_tree_bounds(height, unwritten),
         },
@@ -220,7 +224,7 @@ pub fn tree_written_count(height: u8, unwritten: u64) -> (out: Option<u64>)
 pub open spec fn spec_is_loose_form<R>(proof: &PeakProof<R>) -> bool {
     &&& spec_tree_bounds(proof.height, proof.unwritten)
     &&& ({
-        let n = spec_written_count(proof.height, proof.unwritten);
+        let n = spec_leaf_span(proof.height, proof.unwritten);
         &&& proof.height as nat == spec_tree_height(n)
         &&& proof.seed_mode == SeedMode::LooseStep
         &&& proof.seeds@.len() == 1
@@ -240,18 +244,21 @@ pub open spec fn spec_is_loose_form<R>(proof: &PeakProof<R>) -> bool {
 }
 
 impl<R> PeakProof<R> {
-    /// Return the written leaf count `n = 2^height - unwritten`, or `None` if `height >= 64` or
-    /// `unwritten >= 2^height`.
-    pub fn written_count(&self) -> (out: Option<u64>)
+    /// Return the leaf span `2^height - unwritten` partitioned by `run_lengths`, or `None` if
+    /// `height >= 64` or `unwritten >= 2^height`.
+    ///
+    /// For a proof that has not been redacted this is the writer's leaf count `n`. A redacted
+    /// proof has `unwritten == 0`, so its span is `2^height`: an upper bound on `n`, not `n`.
+    pub fn leaf_span(&self) -> (out: Option<u64>)
         ensures
             match out {
                 Some(n) => spec_tree_bounds(self.height, self.unwritten)
-                    && n as nat == spec_written_count(self.height, self.unwritten)
+                    && n as nat == spec_leaf_span(self.height, self.unwritten)
                     && n >= 1 && n <= MAX_LEAVES,
                 None => !spec_tree_bounds(self.height, self.unwritten),
             },
     {
-        tree_written_count(self.height, self.unwritten)
+        tree_leaf_span(self.height, self.unwritten)
     }
 
     /// Construct a canonical zero-hash full-tree proof (`SeedMode::Prefix`, `hashes = []`)
@@ -285,7 +292,7 @@ impl<R> PeakProof<R> {
             out.seq_id == seq_id,
             spec_tree_bounds(out.height, out.unwritten),
             out.height as nat == spec_tree_height(n as nat),
-            spec_written_count(out.height, out.unwritten) == n as nat,
+            spec_leaf_span(out.height, out.unwritten) == n as nat,
             !out.first_hidden,
             out.run_lengths@ == seq![n],
             out.seed_mode == SeedMode::Prefix,
@@ -333,7 +340,7 @@ impl<R> PeakProof<R> {
     pub fn is_loose_form(&self) -> (out: bool)
         ensures out == spec_is_loose_form(self),
     {
-        let n = match self.written_count() {
+        let n = match self.leaf_span() {
             Some(n) => n,
             None => return false,
         };
@@ -363,14 +370,14 @@ impl<R> PeakProof<R> {
         ensures
             match out {
                 Some(k) => spec_is_loose_form(self)
-                    && k as nat == spec_written_count(self.height, self.unwritten) - 1,
+                    && k as nat == spec_leaf_span(self.height, self.unwritten) - 1,
                 None => !spec_is_loose_form(self),
             },
     {
         if !self.is_loose_form() {
             return None;
         }
-        match self.written_count() {
+        match self.leaf_span() {
             Some(n) => Some(n - 1),
             None => None,
         }
@@ -404,7 +411,7 @@ impl<R: Copy> PeakProof<R> {
             out.run_lengths@ == self.run_lengths@,
             out.seed_mode == SeedMode::Revealed,
             out.seeds@ == seq![({
-                let n = spec_written_count(self.height, self.unwritten);
+                let n = spec_leaf_span(self.height, self.unwritten);
                 let sb = spec_step_block(n);
                 spec_derive_subseed(
                     sb.height as nat,
@@ -418,7 +425,7 @@ impl<R: Copy> PeakProof<R> {
             out.entries@ == self.entries@,
             out.signature == self.signature,
     {
-        let n = match self.written_count() {
+        let n = match self.leaf_span() {
             Some(n) => n,
             None => {
                 assert(false);

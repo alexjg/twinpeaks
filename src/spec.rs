@@ -6,7 +6,7 @@ use crate::block::{
 use crate::domain::{Domain, spec_hash_leaf, spec_hash_sign, spec_hash_unwritten};
 use crate::ggm::{spec_derive_subseed, spec_stream_block_salts};
 use crate::merkle::spec_feed_blocks;
-use crate::proof::{PeakProof, SeedMode, spec_tree_bounds, spec_written_count};
+use crate::proof::{PeakProof, SeedMode, spec_tree_bounds, spec_leaf_span};
 use crate::trusted::ed25519_boundary::{valid_public_key, valid_signature};
 use crate::types::{Digest, NodeHash, PublicKey, Seed, SequenceId, Signature};
 use vstd::prelude::*;
@@ -78,7 +78,7 @@ pub open spec fn spec_header_valid(proof: AbstractPeakProof) -> bool {
     &&& spec_tree_bounds(proof.height, proof.unwritten)
     &&& (proof.pad is Some <==> proof.unwritten > 0)
     &&& ({
-        let n = spec_written_count(proof.height, proof.unwritten);
+        let n = spec_leaf_span(proof.height, proof.unwritten);
         &&& proof.run_lengths.len() >= 1
         &&& (forall|i: int| 0 <= i < proof.run_lengths.len() ==> proof.run_lengths[i] >= 1)
         &&& spec_sum_runs(proof.run_lengths) == n
@@ -135,7 +135,7 @@ pub open spec fn spec_derive_from_cover(
 
 /// The covering `(blocks, seeds)` pair used when deriving revealed salts under `Prefix` or `LooseStep`.
 pub open spec fn spec_wide_cover(proof: AbstractPeakProof) -> Option<(Seq<Peak>, Seq<Seed>)> {
-    let n = spec_written_count(proof.height, proof.unwritten);
+    let n = spec_leaf_span(proof.height, proof.unwritten);
     match proof.seed_mode {
         SeedMode::Revealed => None,
         SeedMode::Prefix => Some((spec_peaks(n), proof.seeds)),
@@ -270,7 +270,7 @@ pub open spec fn spec_verify_proof(domain: Domain, proof: AbstractPeakProof) -> 
     if !spec_header_valid(proof) {
         None
     } else {
-        let n = spec_written_count(proof.height, proof.unwritten);
+        let n = spec_leaf_span(proof.height, proof.unwritten);
         let wide_cover = spec_wide_cover(proof);
         let init_seeds: Seq<Seed> = match proof.seed_mode {
             SeedMode::Revealed => proof.seeds,

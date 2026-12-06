@@ -323,9 +323,10 @@
 //!
 //! ## Trait / Two-Phase APIs vs. Closure / Budgeted Helpers
 //!
-//! Core protocol logic is formally verified with [Verus](https://github.com/verus-lang/verus).
-//! Alongside the Verus-verified trait and two-phase entry points, closure and cooperative-scheduler
-//! wrappers are provided for everyday Rust callers:
+//! The trait and two-phase entry points are checked with
+//! [Verus](https://github.com/verus-lang/verus); the closure and cooperative-scheduler wrappers
+//! for everyday Rust callers are not. `VERIFICATION.md` in the repository says exactly what is
+//! proved, what is assumed, and how to rerun the checks.
 //!
 //! | Operation | Two-Phase / Trait API | Closure / Scheduler Helper |
 //! | --- | --- | --- |

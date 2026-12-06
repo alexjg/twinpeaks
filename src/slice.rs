@@ -72,9 +72,9 @@ use crate::block::{
 use crate::domain::{hash_leaf, hash_unwritten};
 use crate::ggm::{BlockSaltCursor, derive_subseed};
 use crate::merkle::TrackedMerkleStack;
-use crate::proof::{PeakProof, SeedMode, tree_written_count};
+use crate::proof::{PeakProof, SeedMode, tree_leaf_span};
 #[cfg(verus_keep_ghost)]
-use crate::proof::{spec_tree_bounds, spec_written_count};
+use crate::proof::{spec_tree_bounds, spec_leaf_span};
 #[cfg(verus_keep_ghost)]
 use crate::spec::spec_sum_runs;
 use crate::types::{Error, NodeHash, Seed};
@@ -265,8 +265,8 @@ fn derive_seed_from_cover(cover_seeds: &[(Peak, Seed)], target: Peak) -> (out: O
 ///   overflows the stack.
 /// - [`Error::InvalidPad`] if `proof.pad` is absent while `proof.unwritten > 0`, or present while
 ///   `proof.unwritten == 0`.
-/// - [`Error::CannotPreserveWideSeeds`] if `redact == false` and `proof` is already redacted
-///   (`SeedMode::Revealed`, or `SeedMode::LooseStep` with `n > 1`).
+/// - [`Error::CannotPreserveWideSeeds`] if `redact == false` and `proof` does not carry
+///   prefix seeds (`SeedMode::Revealed`, or `SeedMode::LooseStep` with `n > 1`).
 /// - [`Error::InvalidRuns`], [`Error::InvalidSeeds`], [`Error::InvalidHashes`], or
 ///   [`Error::InvalidEntries`] if `proof`'s structural counts are malformed.
 /// - [`Error::EmptySlice`] if `keep` returns `false` for every revealed leaf in `proof`.
@@ -292,11 +292,11 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
             &&& p.entries@.len() >= 1
             &&& p.run_lengths@.len() >= 1
             &&& spec_tree_bounds(p.height, p.unwritten)
-            &&& spec_sum_runs(p.run_lengths@) == spec_written_count(p.height, p.unwritten)
+            &&& spec_sum_runs(p.run_lengths@) == spec_leaf_span(p.height, p.unwritten)
             &&& forall|i: int| 0 <= i < p.run_lengths@.len() ==> p.run_lengths@[i] >= 1
         }),
 {
-    let n = match tree_written_count(proof.height, proof.unwritten) {
+    let n = match tree_leaf_span(proof.height, proof.unwritten) {
         Some(n) => n,
         None => return Err(Error::InvalidPeak),
     };
@@ -393,7 +393,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
             tracked.valid(),
             run_idx <= proof.run_lengths.len(),
             spec_tree_bounds(proof.height, proof.unwritten),
-            n as nat == spec_written_count(proof.height, proof.unwritten),
+            n as nat == spec_leaf_span(proof.height, proof.unwritten),
             tree_cap as nat == pow2(proof.height as nat),
             (tree_cap as nat) < pow2(64),
             (n as nat) < pow2(64),
@@ -464,7 +464,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                 invariant
                     tracked.valid(),
                     spec_tree_bounds(proof.height, proof.unwritten),
-                    n as nat == spec_written_count(proof.height, proof.unwritten),
+                    n as nat == spec_leaf_span(proof.height, proof.unwritten),
                     tree_cap as nat == pow2(proof.height as nat),
                     out_cap == if redact { tree_cap } else { n },
                     n <= out_cap,
@@ -529,7 +529,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
                     invariant
                         tracked.valid(),
                         cursor.inv(),
-                        n as nat == spec_written_count(proof.height, proof.unwritten),
+                        n as nat == spec_leaf_span(proof.height, proof.unwritten),
                         out_cap == if redact { tree_cap } else { n },
                         n <= out_cap,
                         pos <= leaf_pos,
@@ -687,7 +687,7 @@ pub fn slice_proof<R: Copy, Res: DigestResolver<R>, K: KeepPredicate>(
     while oi < out_run_lengths.len()
         invariant
             oi <= out_run_lengths.len(),
-            out_cap as nat == spec_written_count(proof.height, out_unwritten),
+            out_cap as nat == spec_leaf_span(proof.height, out_unwritten),
             spec_tree_bounds(proof.height, out_unwritten),
             (out_cap as nat) < pow2(64),
             out_done <= out_cap as nat,

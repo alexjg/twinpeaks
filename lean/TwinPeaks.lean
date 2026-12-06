@@ -4,6 +4,7 @@ import TwinPeaks.Impl.GGM
 import TwinPeaks.Impl.Merkle
 import TwinPeaks.Impl.Proof
 import TwinPeaks.Impl.Slicing
+import TwinPeaks.Impl.CountHiding
 import TwinPeaks.Impl.Protocol
 import TwinPeaks.Impl.Refinement
 import TwinPeaks.Impl.Examples

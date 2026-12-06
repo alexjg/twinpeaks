@@ -91,8 +91,9 @@ Disable default features (`default-features = false`) for `#![no_std]` environme
 
 - **Crate guide & API reference:** [`src/lib.rs`](src/lib.rs) (`cargo doc --no-deps`)
 - **Protocol specification:** [`design/spec.md`](design/spec.md)
-- **Lean 4 formal model:** [`lean/`](lean/README.md) (zero `sorry`s, zero custom axioms)
-- **Verus formal verification:** [`verification/verify.sh`](verification/verify.sh) (verified proof obligations over the Rust implementation, SHA-256-pinned primitive trust contracts in [`verification/trusted.json`](verification/trusted.json), exporting `twinpeaks.vir` + `libtwinpeaks.rlib`)
+- **Lean 4 formal model:** [`lean/`](lean/README.md)
+- **Verus proofs over the Rust code:** [`verification/verify.sh`](verification/verify.sh)
+- **What is verified and how to check it:** [`VERIFICATION.md`](VERIFICATION.md)
 
 ## Running Checks
 

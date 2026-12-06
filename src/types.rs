@@ -123,13 +123,14 @@ impl RootSeed {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(verus_keep_ghost), derive(Debug))]
 pub enum Error {
-    /// Author [`PublicKey`] failed Ed25519 point decompression or small-order validation.
+    /// Author [`PublicKey`] failed Ed25519 point decompression. A key that decodes but has small
+    /// order is reported as [`Error::InvalidSignature`] instead.
     InvalidPublicKey,
     /// Tree bounds (`height < 64` and `unwritten < 2^height`), dyadic peak alignment, sequence
     /// capacity (`MAX_LEAVES`), or `PreparedStep` sequence length check failed.
     InvalidPeak,
     /// `run_lengths` was empty, contained a zero-length run, overflowed `u64`, or did not sum to
-    /// the written leaf count `n = 2^height - unwritten`.
+    /// the leaf span `2^height - unwritten`.
     InvalidRuns,
     /// Proof revealed zero leaves, or `entries.len()` did not equal the sum of revealed runs.
     InvalidEntries,
@@ -140,7 +141,7 @@ pub enum Error {
     /// `hashes.len()` did not match the total number of dyadic cover blocks across hidden runs.
     InvalidHashes,
     /// Strict Ed25519 signature verification failed under the supplied [`Domain`](crate::Domain)
-    /// and [`PublicKey`].
+    /// and [`PublicKey`]. Also returned when the public key decodes but has small order.
     InvalidSignature,
     /// Slicing predicate retained zero revealed leaves (`PeakProof` must reveal at least one leaf).
     EmptySlice,
@@ -150,7 +151,7 @@ pub enum Error {
     /// Reserved error for signature count mismatch against prepared peaks.
     SignatureCountMismatch,
     /// Digest count passed to [`reunite_peak`](crate::reunite_peak) did not equal the tree's
-    /// written leaf count `n = 2^height - unwritten`.
+    /// leaf span `2^height - unwritten`.
     InvalidReunificationLength,
     /// [`reunite_peak`](crate::reunite_peak) was called on a proof whose `seed_mode` is not
     /// [`SeedMode::Prefix`](crate::SeedMode::Prefix).
@@ -205,7 +206,7 @@ impl core::fmt::Display for Error {
             Self::InvalidSignature => "invalid Ed25519 signature",
             Self::EmptySlice => "cannot slice peak proof to an empty subset",
             Self::CannotPreserveWideSeeds => {
-                "cannot preserve prefix seeds on an already-redacted proof"
+                "cannot preserve prefix seeds: proof does not carry them"
             }
             Self::SignatureCountMismatch => "signature count does not match prepared peaks",
             Self::InvalidReunificationLength => {

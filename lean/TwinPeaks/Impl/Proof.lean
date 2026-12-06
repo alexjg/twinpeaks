@@ -223,6 +223,52 @@ theorem tilingEval_sound_against_padTree {Domain Digest Hash Seed SeqId PubKey P
         · rcases ihr hev₂ hr₂ idx x hm₂ with ⟨v, hv, hx⟩
           exact ⟨v, List.mem_append_right _ hv, hx⟩
 
+/-- **Block-Level Padded Merkle Extraction:** if an untrusted `TilingEval` reproduces
+    `padTreeHash` of an honest tree, then (under collision resistance) **every** block `(b, x)` of the
+    tiling, at any height, carries the honest `padTreeHash` of the honest subtree at `b`. -/
+theorem tilingEval_blocks_sound_against_padTree {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (hNodeInj : ∀ a₁ b₁ a₂ b₂, ops.hashNode a₁ b₁ = ops.hashNode a₂ b₂ → a₁ = a₂ ∧ b₁ = b₂)
+    (hNodeNeU : ∀ l r s h p, ops.hashNode l r ≠ ops.hashUnwritten s h p)
+    (pad : Seed) (n : Nat)
+    {h P : Nat} (t : DyadicTree (Digest × Seed) h P)
+    {bs : List (Peak × Hash)} {root : Hash}
+    (hev : TilingEval ops.hashNode h P bs root)
+    (hroot : root = padTreeHash ops pad n t) :
+    ∀ b x, (b, x) ∈ bs →
+      ∃ t' : DyadicTree (Digest × Seed) b.h b.p,
+        x = padTreeHash ops pad n t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves t := by
+  induction t generalizing bs root with
+  | leaf p₀ v =>
+    cases hev with
+    | single _ _ _ =>
+      intro b x hmem
+      simp only [List.mem_singleton, Prod.mk.injEq] at hmem
+      rcases hmem with ⟨rfl, rfl⟩
+      exact ⟨.leaf p₀ v, hroot, fun _ he => he⟩
+  | @node h' p' l r ihl ihr =>
+    cases hev with
+    | single _ _ _ =>
+      intro b x hmem
+      simp only [List.mem_singleton, Prod.mk.injEq] at hmem
+      rcases hmem with ⟨rfl, rfl⟩
+      exact ⟨.node l r, hroot, fun _ he => he⟩
+    | @split _ _ _ _ r₁ r₂ hev₁ hev₂ =>
+      by_cases hle : n ≤ p'
+      · have hroot' : ops.hashNode r₁ r₂ = ops.hashUnwritten pad (h' + 1) p' := by
+          simpa [padTreeHash, hle] using hroot
+        exact absurd hroot' (hNodeNeU _ _ _ _ _)
+      · change _ = (if n ≤ p' then ops.hashUnwritten pad (h' + 1) p'
+            else ops.hashNode (padTreeHash ops pad n l) (padTreeHash ops pad n r)) at hroot
+        simp only [hle, ↓reduceIte] at hroot
+        rcases hNodeInj _ _ _ _ hroot with ⟨hr₁, hr₂⟩
+        intro b x hmem
+        rcases List.mem_append.mp hmem with hm₁ | hm₂
+        · rcases ihl hev₁ hr₁ b x hm₁ with ⟨t', hx, hsub⟩
+          exact ⟨t', hx, fun e he => List.mem_append_left _ (hsub e he)⟩
+        · rcases ihr hev₂ hr₂ b x hm₂ with ⟨t', hx, hsub⟩
+          exact ⟨t', hx, fun e he => List.mem_append_right _ (hsub e he)⟩
+
 /-- Every member of a `ValidTiling` is aligned. -/
 theorem validTiling_mem_aligned {pos rem : Nat} {bs : List Peak}
     (ht : ValidTiling pos rem bs) {b : Peak} (hb : b ∈ bs) : b.Aligned := by
@@ -984,10 +1030,10 @@ def EufCma {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
       msg = ops.hashSign st.domain (padTreeHash ops st.pad st.n st.tree)
               st.seqId st.height
 
-/-- **§9.1 Verification Soundness Theorem:**
-    Every accepted `PeakProof` under `domain` authenticates only leaves genuinely present in
-    an honestly signed tree for `(domain, author, seqId, height)` with `idx < st.n`. -/
-theorem verifyProof_sound
+/-- **§9.1 Verification Soundness, Block Form:** `verifyProof_sound`, plus: every block
+    `(b, x)` that `parseRuns` feeds to the Merkle fold (revealed leaves **and** hidden hashes)
+    carries the honest `padTreeHash` of a subtree of the signed tree at `b`. -/
+theorem verifyProof_sound_blocks
     {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
     (hcr : CollisionResistant ops)
@@ -1004,8 +1050,14 @@ theorem verifyProof_sound
       st.seqId = proof.seqId ∧
       st.height = proof.height ∧
       root = padTreeHash ops st.pad st.n st.tree ∧
-      ∀ idx r salt, (idx, r, salt) ∈ revealed →
-        idx < st.n ∧ (idx, (resolve r, salt)) ∈ treeLeaves st.tree := by
+      (∀ idx r salt, (idx, r, salt) ∈ revealed →
+        idx < st.n ∧ (idx, (resolve r, salt)) ∈ treeLeaves st.tree) ∧
+      ∀ wc init parsed, wideCoverForProof proof = some (wc, init) →
+        parseRuns ops resolve wc 0 (expandRuns proof.firstHidden proof.runLengths) init
+          proof.hashes proof.entries = some parsed →
+        ∀ b x, (b, x) ∈ parsed.blocks →
+          ∃ t' : DyadicTree (Digest × Seed) b.h b.p,
+            x = padTreeHash ops st.pad st.n t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves st.tree := by
   unfold verifyProofDetail at hver
   cases hhdr : headerChecksOk ops proof with
   | false => simp [hhdr] at hver
@@ -1073,6 +1125,22 @@ theorem verifyProof_sound
                   rw [← hroot_match, hroot_eq]
                 have hsound := tilingEval_sound_against_padTree ops hcr.node_inj hcr.node_ne_unwritten
                   spad sn stree heval heval_eq
+                have hblocks : ∀ wc init parsed', wideCoverForProof proof = some (wc, init) →
+                    parseRuns ops resolve wc 0 (expandRuns proof.firstHidden proof.runLengths) init
+                      proof.hashes proof.entries = some parsed' →
+                    ∀ b x, (b, x) ∈ parsed'.blocks →
+                      ∃ t' : DyadicTree (Digest × Seed) b.h b.p,
+                        x = padTreeHash ops spad sn t' ∧ ∀ e ∈ treeLeaves t', e ∈ treeLeaves stree := by
+                  intro wc init parsed' hwc' hpr' b x hbx
+                  rw [hwc] at hwc'
+                  simp only [Option.some.injEq, Prod.mk.injEq] at hwc'
+                  rcases hwc' with ⟨rfl, rfl⟩
+                  rw [hpr] at hpr'
+                  simp only [Option.some.injEq] at hpr'
+                  subst hpr'
+                  exact tilingEval_blocks_sound_against_padTree ops hcr.node_inj hcr.node_ne_unwritten
+                    spad sn stree heval heval_eq b x (List.mem_append_left _ hbx)
+                refine ⟨?_, fun wc init parsed' hwc' => hblocks wc init parsed' (hwc.trans hwc')⟩
                 intro idx ref salt hrm
                 have hblkMem : (⟨0, idx⟩, ops.hashLeaf (resolve ref) salt) ∈ allBlocks :=
                   List.mem_append_left _ (hrevMem idx ref salt hrm)
@@ -1083,6 +1151,32 @@ theorem verifyProof_sound
                   exact ⟨hlt_n, hleaf_in⟩
                 · exact absurd hpad_hash (hcr.leaf_ne_unwritten _ _ _ _ _)
               · simp [hcond] at hver
+
+/-- **§9.1 Verification Soundness Theorem:**
+    Every accepted `PeakProof` under `domain` authenticates only leaves genuinely present in
+    an honestly signed tree for `(domain, author, seqId, height)` with `idx < st.n`. -/
+theorem verifyProof_sound
+    {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
+    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
+    (hcr : CollisionResistant ops)
+    (signedTrees : List (SignedTree Domain Digest Hash Seed SeqId PubKey))
+    (heuf : EufCma ops signedTrees)
+    (domain : Domain)
+    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
+    (resolve : DigestRef → Digest)
+    (root : Hash) (revealed : List (Nat × DigestRef × Seed))
+    (hver : verifyProofDetail ops domain proof resolve = some (root, revealed)) :
+    ∃ st ∈ signedTrees,
+      st.domain = domain ∧
+      st.author = proof.author ∧
+      st.seqId = proof.seqId ∧
+      st.height = proof.height ∧
+      root = padTreeHash ops st.pad st.n st.tree ∧
+      ∀ idx r salt, (idx, r, salt) ∈ revealed →
+        idx < st.n ∧ (idx, (resolve r, salt)) ∈ treeLeaves st.tree := by
+  rcases verifyProof_sound_blocks ops hcr signedTrees heuf domain proof resolve root revealed hver with
+    ⟨st, hmem, hdom, hauth, hseq, hh, hroot, hleaves, _⟩
+  exact ⟨st, hmem, hdom, hauth, hseq, hh, hroot, hleaves⟩
 
 /-! ### Completeness of Canonical Full-Tree Proofs (for ANY `n`) (§4.2) -/
 
