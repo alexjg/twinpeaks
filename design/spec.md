@@ -192,6 +192,33 @@ MUST maintain:
   earlier leaf of the sequence is a strict causal ancestor of `c`.
 - **S3 (no duplicates).** A digest appears at most once in a sequence.
 
+A verifier cannot check these rules; they are obligations on the writer, and
+the guarantees of section 9 assume that honest writers keep them. What each
+one is for:
+
+- **S1** is what lets a verifier read "revealed in a proof under key `A`" as
+  "a commit by `A`". Own and adopted leaves look the same in a proof, so an
+  adopted digest by anyone else would be attributed to `A`.
+- **S2** makes forks cut sequences cleanly. Let `D` be an ancestor-closed set
+  of commits and let leaf `j` be an own leaf whose commit is in `D`. Every
+  earlier leaf is an ancestor of that commit, so every leaf `i <= j` is in `D`
+  as well. Two consequences follow:
+  - The part of a sequence kept by a fork is a prefix ending at the last kept
+    own leaf, plus possibly some adopted leaves after it. What is excised is
+    therefore (almost) a suffix, so a redacted proof needs few hidden runs
+    and the excised leaves coalesce with the padding (section 8.1).
+  - A loose proof for an own leaf at index `k` discloses the seed of
+    `step_block(k + 1)`, which covers only leaves `<= k`. Those are all in
+    any fork that keeps leaf `k`, so the loose proof of a kept commit never
+    discloses the salt of a discarded one and can be kept in the fork as is.
+
+  If a writer breaks S2, slicing and verification still work, but a loose
+  proof kept in a fork may disclose salts of discarded leaves.
+- **S3** keeps commits and leaf positions in one-to-one correspondence within
+  a sequence, so that selecting leaves by commit, as forking does, is
+  unambiguous. (For own leaves it already follows from S2, since no commit is
+  its own strict ancestor.)
+
 ### 3.2 GGM salt tree and streaming block derivation
 
 Each sequence has a binary seed tree rooted at height 64, position 0 with seed
@@ -647,35 +674,139 @@ To fork an admitted history to an ancestor-closed commit set `D`:
 
 ## 9. Security and privacy
 
-Under Ed25519 existential unforgeability and the collision resistance, preimage
-resistance, and PRF security of keyed BLAKE3:
+What has been machine-checked about the claims in this section, and under
+which formal assumptions, is set out in [`VERIFICATION.md`](../VERIFICATION.md).
 
-- **Authenticity:** Accepting a `PeakProof` under domain `D` establishes that
-  `author` signed `(root, seq_id, H)` committing to every revealed digest.
-  Distinct domain keys separate `K_LEAF`, `K_NODE`, `K_UNWRITTEN`, `K_PAD`,
-  `K_SIGN(D)`, `K_SEQ`, `K_GGM_L`, and `K_GGM_R`.
-- **Redaction confidentiality & count hiding:** After `redact = true`, every
-  excised leaf is blinded by an independent 128-bit salt whose ancestor seeds
-  are erased, AND `unwritten` is collapsed to `0` and `pad` is dropped, hiding
-  both the excised digests and the exact pre-fork leaf count `n` within
-  `(2^(H-1), 2^H]`. Count hiding rests on the pad being dropped: some blocks
-  of the hidden suffix's cover may lie wholly in `[n, 2^H)`, and their hashes
-  are padding hashes `U(pad_n, h, p)`. Were padding a public function of
-  `(h, p)` (as a static `UNWRITTEN[h]` would be), such a block would be
-  recognisable and would pin `n` to a sub-range; for example, `H = 10`,
-  `n = 600`, kept leaves `0..=520` would expose the padding blocks `(7, 640)`
-  and `(8, 768)`, pinning `n` to `(576, 640]`. Since `pad_n` is a PRF output
-  under the secret `K_root`, never derivable from any disclosed GGM seed, and
-  absent from the redacted proof, padding hashes are indistinguishable from
-  excised-leaf and node hashes. Consequently, with `r` the last kept leaf, the
-  redacted proof has the same shape (`height`, runs, hash and seed counts) for
-  every candidate `n > r` with `tree_height(n) = H`, and its hidden hashes are
-  pseudorandom whichever candidate is the true one. Anyone who holds an
-  unredacted proof for the same signature (which carries `pad_n` and
-  `unwritten`) already knows `n`; redaction does not hide `n` from them.
-- **Warning on unsalted auxiliary host indexes:** Any host Bloom/Fuse filter or
-  database index keyed by unsalted digests MUST be rebuilt solely from `D` on a
-  redacted fork.
+### 9.1 Parties and assumptions
+
+- An **author** holds an Ed25519 signing key. Each of the author's
+  **writers** also holds the root seed `K_root` of its own sequence.
+- **Holders** are everyone else who possesses proofs: peers, storage servers,
+  compactors. They verify, slice, reunite and redact without any secret.
+- The **adversary** may be any holder, sees every proof it is given, and may
+  construct arbitrary proofs.
+
+The guarantees below assume:
+
+- Ed25519 is existentially unforgeable under chosen-message attack, verified
+  strictly (section 2.1).
+- Keyed BLAKE3 is collision resistant under each domain key.
+- The output of keyed BLAKE3 on an input containing a secret, uniformly random
+  128-bit value (a seed, salt or pad) is indistinguishable from random and
+  reveals nothing about that value. The domain keys are public and the secret
+  sits in the message, so this is a random-oracle-style assumption, not the
+  standard keyed-PRF one.
+- Each `K_root` is uniformly random, known only to its writer, and used for one
+  sequence only (section 6.4).
+- Honest writers keep S1–S3 (section 3.1).
+
+### 9.2 Authenticity
+
+If a verifier accepts a proof under domain `D` with author `A`, then `A`
+signed, under `D`, a tree with that `seq_id` and height in which every revealed
+digest is the leaf at the position the proof states. With S1, every revealed
+digest is therefore a commit by `A`.
+
+This rests on Ed25519 unforgeability and on collision resistance of the leaf,
+node, padding and signing hashes, whose distinct keys (`K_LEAF`, `K_NODE`,
+`K_UNWRITTEN`, `K_SIGN(D)`) prevent one kind of hash from being passed off as
+another, and one application's signatures from verifying in another. It does
+not depend on any seed being secret: slicing, reuniting and redacting cannot
+create a proof for a digest the author did not sign.
+
+Authenticity says nothing about:
+
+- **Hidden leaves.** A proof commits to them but tells the verifier nothing
+  about their content.
+- **Freshness.** Every signature a writer ever made stays valid. A proof
+  against an old root is as acceptable as one against the latest.
+- **Equivocation.** A dishonest author can sign two trees with the same
+  `seq_id` and different leaves at the same position. Stateless verification
+  accepts both. A tracker (section 7) notices only that a step does not extend
+  its frontier, and falls back; it does not raise an alarm.
+- **Uniqueness of `seq_id`.** It is 128 bits derived from `K_root`, so honest
+  sequences collide with negligible probability, but a dishonest author can
+  choose it.
+
+### 9.3 Redaction confidentiality
+
+Consider a party that holds a redacted proof and has never held any other
+material covering the excised leaves (step 4 of section 8.3). That party
+cannot test a guess for an excised digest.
+
+Each excised leaf contributes to the proof only through
+`BLAKE3_KEYED(K_LEAF, d_i || salt[i])`, inside a hidden hash. The salt can be
+derived only from a seed on the path from `K_root` to leaf `i`, and a redacted
+proof carries seeds only for blocks made up entirely of revealed leaves.
+Deriving a seed from its sibling or its children would contradict the second
+hashing assumption of section 9.1. Testing a guess therefore requires guessing a 128-bit salt.
+
+- **Strength.** At most 128 bits. Seed derivation binds the block position
+  `(h, p)` but not `seq_id`, so an attacker guessing a seed value can test it
+  against the same position in many sequences at once; the effective level is
+  lower by the logarithm of the number of sequences attacked together.
+- **When it matters.** The salt protects digests an attacker could otherwise
+  guess, such as hashes of predictable content. It adds nothing for a digest
+  the attacker already knows by other means.
+- **Root-seed reuse breaks it.** If a `K_root` is used for two histories that
+  differ at leaf `i`, both digests are blinded by the same `salt[i]`. Revealing
+  one of them reveals the salt of the other. The same applies to the pad.
+  Section 6.4 exists to prevent this.
+
+### 9.4 Count hiding
+
+Consider the same party. From a redacted proof of height `H` it learns that
+the writer's leaf count `n` at the time of the signature satisfied
+`2^(H−1) < n <= 2^H`, and that `n` exceeds the position of the last kept
+leaf. Under the assumptions of section 9.1 the proof gives it no further
+information about `n`.
+
+Redaction sets `unwritten = 0` and drops the pad, so the excised leaves and
+the padding form one hidden suffix. For every candidate `n` of the same height
+that exceeds the last kept leaf, the redacted proof has the same shape:
+height, run lengths, and numbers of hashes and seeds. Its hidden hashes depend
+on `n` only through values blinded by an excised salt or by the dropped pad
+`pad_n`.
+
+The pad is what makes this hold. Some blocks of the hidden suffix's cover can
+lie wholly inside the padding. If the padding hash were a public function of
+`(h, p)`, anyone could recognise those blocks and bound `n`: with `H = 10`,
+`n = 600` and kept leaves `0..=520`, the blocks `(7, 640)` and `(8, 768)` would
+be recognisable, giving `576 < n <= 640`. Because `pad_n` is derived from
+`K_root` under its own key, is different for every `n`, and is not derivable
+from any GGM seed, those hashes look like any other hidden hash.
+
+This holds for trees of minimal height, which is all an honest writer signs.
+
+### 9.5 What a redacted proof still reveals
+
+- The author's key and the `seq_id`. Proofs from the same writer session are
+  linkable, including across forks.
+- The tree height, and so the range of `n` given in section 9.4.
+- The position of every kept leaf, and so the exact number of hidden leaves
+  before the last kept leaf.
+- The signed root and signature, which are identical in every proof derived
+  from the same signature.
+- That it carries no prefix seeds (`seed_mode = Revealed`), which is true of
+  redacted and fallback proofs alike.
+
+Other items kept in the same fork reveal what they reveal. In particular a
+proof from an earlier signature of the same sequence shows a lower bound on
+`n`, never more than the fork already implies.
+
+### 9.6 What is out of scope
+
+- **Parties who saw the unredacted material.** Redaction cannot recall
+  anything. A holder of an unredacted proof for the same signature knows the
+  excised digests' salts, `unwritten`, and the pad, and so can test guesses and
+  knows `n`. Step 4 of section 8.3 is the only defence.
+- **Indexes outside the proof.** Any host Bloom or fuse filter, or database
+  index, keyed by unsalted digests MUST be rebuilt from the kept commits alone
+  on a redacted fork, or it leaks the discarded digests by itself.
+- **Detecting equivocation, establishing freshness, or ordering sequences
+  against each other.** These belong to the embedding.
+- **Memory hygiene of holders.** Seeds inside proofs and trackers are ordinary
+  data. Only a writer's `K_root` is a long-lived secret.
 
 ---
 
