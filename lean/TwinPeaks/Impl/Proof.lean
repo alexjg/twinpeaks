@@ -10,24 +10,6 @@ import TwinPeaks.Impl.Merkle
 
 namespace TwinPeaks
 
-/-- Abstract cryptographic operations (§2), including the blinded padding-block hash
-    `hashUnwritten pad h p = U(pad, h, p)`, the per-signature padding pad
-    `hashPad K_root n = pad_n`, and application `Domain` separation on `hashSign` (binding
-    `(domain, root, seqId, height)` without binding `n`). -/
-structure CryptoOps (Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type) where
-  hashLeaf      : Digest → Seed → SeqId → Hash
-  hashNode      : Hash → Hash → Hash
-  hashUnwritten : Seed → Nat → Nat → Hash
-  hashPad       : Seed → Nat → Seed
-  hashSign      : Domain → Hash → SeqId → Nat → Hash
-  hashSeq       : Seed → SeqId
-  ggmLeft       : Seed → SeqId → Nat → Nat → Seed
-  ggmRight      : Seed → SeqId → Nat → Nat → Seed
-  pubOf         : PrivKey → PubKey
-  validPub      : PubKey → Bool
-  sign          : PrivKey → Hash → Sig
-  verify        : PubKey → Hash → Sig → Bool
-
 /-- Standard correctness of `sign` / `verify` for valid keypairs. -/
 structure LawfulCrypto {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) : Prop where
@@ -281,54 +263,16 @@ theorem validTiling_mem_aligned {pos rem : Nat} {bs : List Peak}
     · exact hal
     · exact ih hrest
 
-/-- How GGM blinding seeds are carried in a `PeakProof` (§4.1). -/
-inductive SeedMode where
-  | revealed
-  | prefix
-  | looseStep
-  deriving DecidableEq, Repr
-
-/-- Logical plain-Merkle-tree `PeakProof` (§4.1). `pad` carries the per-signature padding pad
-    and must be present iff `unwritten > 0`. -/
-structure PeakProof (PubKey SeqId Seed Hash DigestRef Sig : Type) where
-  author      : PubKey
-  seqId       : SeqId
-  height      : Nat
-  unwritten   : Nat
-  pad         : Option Seed
-  firstHidden : Bool
-  runLengths  : List Nat
-  seedMode    : SeedMode
-  seeds       : List Seed
-  hashes      : List Hash
-  entries     : List DigestRef
-  signature   : Sig
-  deriving Repr
-
 /-- The proof-level padding pad for a tree with `unwritten` padding leaves: `none` when there is
     no padding (§4.1). -/
 def mkPad {Seed : Type} (unwritten : Nat) (pad : Seed) : Option Seed :=
   if unwritten = 0 then none else some pad
-
-/-- Expand `(firstHidden, runLengths)` into alternating `(isHidden, length)` runs. -/
-def expandRuns : Bool → List Nat → List (Bool × Nat)
-  | _, [] => []
-  | isHid, c :: cs => (isHid, c) :: expandRuns (!isHid) cs
-
-def sumLengths : List Nat → Nat
-  | [] => 0
-  | c :: cs => c + sumLengths cs
 
 theorem sumLengths_expandRuns (isHid : Bool) (ls : List Nat) :
     (expandRuns isHid ls).foldr (fun rc acc => rc.2 + acc) 0 = sumLengths ls := by
   induction ls generalizing isHid with
   | nil => rfl
   | cons c cs ih => simp [expandRuns, sumLengths, ih (!isHid)]
-
-/-- Pair consecutive leaf indices `pos, pos + 1, ...` with values into height-0 peaks. -/
-def unitBlocks {α : Type} (pos : Nat) : List α → List (Peak × α)
-  | [] => []
-  | x :: xs => (⟨0, pos⟩, x) :: unitBlocks (pos + 1) xs
 
 theorem unitBlocks_length {α : Type} (pos : Nat) (xs : List α) :
     (unitBlocks pos xs).length = xs.length := by
@@ -366,13 +310,6 @@ theorem unitBlocks_mem_iff {α : Type} (pos : Nat) (xs : List α) (b : Peak) (v 
         rw [ih (pos + 1)]
         refine ⟨j, by omega, ?_, rfl⟩
         simp [Nat.add_assoc, Nat.add_comm 1 j]
-
-/-- Look up an ancestor `(anc, sAnc)` in `coverSeeds` containing `target` and derive `seed(target)`. -/
-def deriveFromCover {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
-    (coverSeeds : List (Peak × Seed)) (target : Peak) : Option Seed :=
-  match coverSeeds.find? (fun bs => decide (target.h ≤ bs.1.h ∧ bs.1.p ≤ target.p ∧ target.endExcl ≤ bs.1.endExcl)) with
-  | some (anc, sAnc) => some (deriveSubseed ggmLeft ggmRight sid anc.h anc.p sAnc target.h target.p)
-  | none => none
 
 theorem deriveFromCover_some_of_mem {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (coverSeeds : List (Peak × Seed)) (target anc : Peak) (sAnc : Seed)
@@ -420,13 +357,6 @@ theorem deriveFromCover_eq_root {Seed SeqId : Type} (ggmLeft ggmRight : Seed →
   have hroot_al : (Peak.mk 64 0).Aligned := Nat.dvd_zero _
   rw [deriveSubseed_trans ggmLeft ggmRight sid ⟨64, 0⟩ anc' target rootSeed
       hroot_al hal' hle' hanc_le64 hsub' hroot_sub]
-
-/-- Stream salts across a list of `(Peak, Seed)` pairs. -/
-def expandBlockSeeds {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId) :
-    List (Peak × Seed) → List Seed
-  | [] => []
-  | (b, s) :: rest =>
-    streamBlockSalts ggmLeft ggmRight sid b.h b.p s ++ expandBlockSeeds ggmLeft ggmRight sid rest
 
 theorem expandBlockSeeds_length {Seed SeqId : Type}
     (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
@@ -481,14 +411,6 @@ theorem expandBlockSeeds_getElem {Seed SeqId : Type}
         simp only [hlenHead]
         exact hget'
 
-/-- Map an `Option`-returning function across a list. -/
-def mapOption {α β : Type} (f : α → Option β) : List α → Option (List β)
-  | [] => some []
-  | x :: xs =>
-    match f x, mapOption f xs with
-    | some y, some ys => some (y :: ys)
-    | _, _ => none
-
 theorem mapOption_length {α β : Type} (f : α → Option β) (xs : List α) (ys : List β)
     (h : mapOption f xs = some ys) : ys.length = xs.length := by
   induction xs generalizing ys with
@@ -523,20 +445,6 @@ theorem mapOption_getElem {α β : Type} (f : α → Option β) (xs : List α) (
         | zero => exact hfx
         | succ j => exact ih ys' hrest j (Nat.lt_of_succ_lt_succ hi)
 
-/-- Derive (under `wideCover = some cov`) or consume (under `wideCover = none`) block seeds for
-    a revealed run's cover blocks `bs`. -/
-def obtainBlockSeeds {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
-    (wideCover : Option (List (Peak × Seed)))
-    (bs : List Peak) (seeds : List Seed) : Option (List Seed × List Seed) :=
-  match wideCover with
-  | some cov =>
-    match mapOption (deriveFromCover ggmLeft ggmRight sid cov) bs with
-    | some bSeeds => some (bSeeds, seeds)
-    | none => none
-  | none =>
-    if seeds.length < bs.length then none
-    else some (seeds.take bs.length, seeds.drop bs.length)
-
 theorem obtainBlockSeeds_length {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
     (wideCover : Option (List (Peak × Seed)))
     (bs : List Peak) (seeds bSeeds remSeeds : List Seed)
@@ -557,76 +465,6 @@ theorem obtainBlockSeeds_length {Seed SeqId : Type} (ggmLeft ggmRight : Seed →
     · simp only [hlt, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at h
       rw [← h.1, List.length_take]
       omega
-
-/-- State threaded left-to-right across runs during §5 verification. -/
-structure ParseResult (Hash DigestRef Seed : Type) where
-  blocks        : List (Peak × Hash)
-  revealed      : List (Nat × DigestRef × Seed)
-  revealedCover : List (Peak × Seed)
-  remSeeds      : List Seed
-  remHashes     : List Hash
-  remEntries    : List DigestRef
-
-/-- Parse and hash all runs over `[0, n)` left-to-right (§5 Step 5). -/
-def parseRuns {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig) (sid : SeqId)
-    (resolve : DigestRef → Digest)
-    (wideCover : Option (List (Peak × Seed)))
-    (pos : Nat) :
-    List (Bool × Nat) → List Seed → List Hash → List DigestRef →
-      Option (ParseResult Hash DigestRef Seed)
-  | [], seeds, hashes, entries =>
-    some ⟨[], [], [], seeds, hashes, entries⟩
-  | (true, c) :: rest, seeds, hashes, entries =>
-    let bs := cover pos c
-    if hashes.length < bs.length then none
-    else
-      let curHashes := hashes.take bs.length
-      let remHashes := hashes.drop bs.length
-      let curBlocks := bs.zip curHashes
-      match parseRuns ops sid resolve wideCover (pos + c) rest seeds remHashes entries with
-      | none => none
-      | some tail =>
-        some { tail with blocks := curBlocks ++ tail.blocks }
-  | (false, c) :: rest, seeds, hashes, entries =>
-    let bs := cover pos c
-    match obtainBlockSeeds ops.ggmLeft ops.ggmRight sid wideCover bs seeds with
-    | none => none
-    | some (bSeeds, remSeeds) =>
-      if entries.length < c then none
-      else
-        let curEntries := entries.take c
-        let remEntries := entries.drop c
-        let curCov := bs.zip bSeeds
-        let salts := expandBlockSeeds ops.ggmLeft ops.ggmRight sid curCov
-        let pairs := curEntries.zip salts
-        let leafHashes := pairs.map (fun rs => ops.hashLeaf (resolve rs.1) rs.2 sid)
-        let curBlocks := unitBlocks pos leafHashes
-        let curRevealed := (unitBlocks pos pairs).map (fun x => (x.1.p, x.2.1, x.2.2))
-        match parseRuns ops sid resolve wideCover (pos + c) rest remSeeds hashes remEntries with
-        | none => none
-        | some tail =>
-          some {
-            tail with
-            blocks := curBlocks ++ tail.blocks
-            revealed := curRevealed ++ tail.revealed
-            revealedCover := curCov ++ tail.revealedCover
-          }
-
-/-- Steps 1–3 of §5 Stateless Verification (public key, tree bounds, minimal height
-    `height = treeHeight n`, run sum = `n`, and the padding pad present iff `unwritten > 0`). -/
-def headerChecksOk {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig) : Bool :=
-  ops.validPub proof.author &&
-  decide (proof.height < 64) &&
-  decide (proof.unwritten < 2 ^ proof.height) &&
-  (proof.height == treeHeight (2 ^ proof.height - proof.unwritten)) &&
-  !proof.runLengths.isEmpty &&
-  proof.runLengths.all (fun c => decide (1 ≤ c)) &&
-  (sumLengths proof.runLengths == 2 ^ proof.height - proof.unwritten) &&
-  !proof.entries.isEmpty &&
-  (proof.pad.isSome == (proof.unwritten != 0))
 
 theorem headerChecksOk_unpack {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
     (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
@@ -664,39 +502,6 @@ theorem headerChecksOk_pad {Domain Digest Hash Seed SeqId PubKey PrivKey Sig Dig
   unfold headerChecksOk at h
   simp only [Bool.and_eq_true, beq_iff_eq] at h
   exact h.2
-
-/-- Validate `seedMode` and build `(wideCover, initSeeds)` (§5 Step 4). -/
-def wideCoverForProof {PubKey SeqId Seed Hash DigestRef Sig : Type}
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig) :
-    Option (Option (List (Peak × Seed)) × List Seed) :=
-  let n := 2 ^ proof.height - proof.unwritten
-  match proof.seedMode with
-  | .revealed => some (none, proof.seeds)
-  | .prefix =>
-    let pks := peaks n
-    if proof.seeds.length == pks.length then
-      some (some (pks.zip proof.seeds), [])
-    else none
-  | .looseStep =>
-    match proof.seeds with
-    | [sStep] =>
-      if proof.entries.length == 1 &&
-         (if n == 1 then
-            !proof.firstHidden && proof.runLengths == [1] && proof.hashes.isEmpty
-          else
-            proof.firstHidden && proof.runLengths == [n - 1, 1]) then
-        some (some [(stepBlock n, sStep)], [])
-      else none
-    | _ => none
-
-/-- Implicit unwritten tail blocks: each block `(h, p)` of `cover(n, unwritten)` paired with its
-    blinded padding hash `U(pad, h, p)` (§5 Step 7); empty without a pad. -/
-def unwrittenBlocks {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (pad : Option Seed) (n unwritten : Nat) : List (Peak × Hash) :=
-  match pad with
-  | some s => (cover n unwritten).map (fun b => (b, ops.hashUnwritten s b.h b.p))
-  | none => []
 
 theorem cover_zero (n : Nat) : cover n 0 = [] := by
   rw [cover.eq_def]; simp
@@ -800,47 +605,6 @@ theorem feedBlocks_honest_root {Domain Digest Hash Seed SeqId PubKey PrivKey Sig
         exact cover_block_maximal n (2 ^ H - n) hb' big hbig_al hbig_lo (by omega) hsub)
   rw [hroot]
   rfl
-
-/-- Exact §5 Stateless Verification of a `PeakProof` under `domain`, returning `(root, revealed)`. -/
-def verifyProofDetail {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (domain : Domain)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (resolve : DigestRef → Digest) :
-    Option (Hash × List (Nat × DigestRef × Seed)) :=
-  if !headerChecksOk ops proof then none
-  else
-    match wideCoverForProof proof with
-    | none => none
-    | some (wideCover, initSeeds) =>
-      let n := 2 ^ proof.height - proof.unwritten
-      let runs := expandRuns proof.firstHidden proof.runLengths
-      match parseRuns ops proof.seqId resolve wideCover 0 runs initSeeds proof.hashes proof.entries with
-      | none => none
-      | some parsed =>
-        if !parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty then
-          none
-        else
-          let allBlocks := parsed.blocks ++ unwrittenBlocks ops proof.pad n proof.unwritten
-          let finalStack := feedBlocks ops.hashNode []
-            (allBlocks.map fun bh => (bh.1.h, bh.2))
-          match finalStack with
-          | [(topH, root)] =>
-            if topH == proof.height &&
-               ops.verify proof.author
-                 (ops.hashSign domain root proof.seqId proof.height)
-                 proof.signature then
-              some (root, parsed.revealed)
-            else none
-          | _ => none
-
-/-- Boolean §5 stateless verifier under `domain`. -/
-def verifyProof {Domain Digest Hash Seed SeqId PubKey PrivKey Sig DigestRef : Type}
-    (ops : CryptoOps Domain Digest Hash Seed SeqId PubKey PrivKey Sig)
-    (domain : Domain)
-    (proof : PeakProof PubKey SeqId Seed Hash DigestRef Sig)
-    (resolve : DigestRef → Digest) : Bool :=
-  (verifyProofDetail ops domain proof resolve).isSome
 
 /-! ### Core Lemmas on `parseRuns` -/
 

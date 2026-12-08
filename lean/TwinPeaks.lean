@@ -1,4 +1,5 @@
 import TwinPeaks.Spec
+import TwinPeaks.Impl.Verifier
 import TwinPeaks.Impl.Blocks
 import TwinPeaks.Impl.GGM
 import TwinPeaks.Impl.Merkle
@@ -8,3 +9,5 @@ import TwinPeaks.Impl.CountHiding
 import TwinPeaks.Impl.Protocol
 import TwinPeaks.Impl.Refinement
 import TwinPeaks.Impl.Examples
+import TwinPeaks.Impl.VerusSpec
+import TwinPeaks.Impl.VerusSpecProofs

@@ -23,11 +23,12 @@ use crate::frontier_tracker::verus_proofs::{
 use crate::frontier_tracker::{FallbackReason, FrontierTracker, StepOutcome};
 use crate::frontier_writer::verus_proofs::{spec_ext_split, spec_root_seeds};
 use crate::frontier_writer::{PreparedStep, spec_step_accepted};
-use crate::proof::{PeakProof, spec_is_loose_form, spec_leaf_span};
+use crate::block::{pow2, pow2_64_eq};
+use crate::proof::{PeakProof, SeedMode, spec_is_loose_form, spec_leaf_span};
 use crate::slice::{KeepPredicate, redact_proof, slice_proof, spec_keep_pair};
 use crate::spec::{
-    abstract_peak_proof, spec_proof_revealed_pairs, spec_revealed_total, spec_sum_runs,
-    spec_verify_proof, spec_verify_resolved,
+    abstract_peak_proof, spec_proof_revealed_pairs, spec_revealed_pairs, spec_revealed_total,
+    spec_sum_runs, spec_verify_proof, spec_verify_resolved,
 };
 use crate::tracker::Tracker;
 use crate::trusted::ed25519_boundary::{valid_public_key, valid_signature};
@@ -341,6 +342,328 @@ pub fn full_proof_then_slice<K: KeepPredicate<Digest>>(writer: &Writer, keep: &K
         Err(e) => return Err(e),
     };
     Ok(verified.root())
+}
+
+/// The layout of a proof: its height, unwritten count, pad presence, first-run kind, run lengths,
+/// seed mode, and the lengths of `seeds` and `hashes`. It leaves out the author, the sequence ID,
+/// the signature, and the contents of `pad`, `seeds`, `hashes` and `entries`. Mirrors
+/// `ProofShape` of the Lean model.
+pub struct ProofShape {
+    pub height: u8,
+    pub unwritten: u64,
+    pub has_pad: bool,
+    pub first_hidden: bool,
+    pub run_lengths: Seq<u64>,
+    pub seed_mode: SeedMode,
+    pub num_seeds: nat,
+    pub num_hashes: nat,
+}
+
+/// The layout of `proof`.
+pub open spec fn spec_proof_shape<R>(proof: &PeakProof<R>) -> ProofShape {
+    ProofShape {
+        height: proof.height,
+        unwritten: proof.unwritten,
+        has_pad: proof.pad is Some,
+        first_hidden: proof.first_hidden,
+        run_lengths: proof.run_lengths@,
+        seed_mode: proof.seed_mode,
+        num_seeds: proof.seeds@.len(),
+        num_hashes: proof.hashes@.len(),
+    }
+}
+
+/// The leaf indices of a list of revealed `(leaf_index, entry)` pairs, in order.
+pub open spec fn spec_pair_indices<R>(pairs: Seq<(u64, R)>) -> Seq<u64> {
+    Seq::new(pairs.len(), |j: int| pairs[j].0)
+}
+
+/// The first revealed pairs of positive runs laid out from `pos`: a leading revealed run reveals
+/// its leaves `pos, pos + 1, ..`; after a leading hidden run, the next run (if any) reveals the
+/// leaf just past it. No revealed leaf lies before `pos`, nor in a leading hidden run.
+proof fn lemma_pairs_head<R>(pos: nat, h: bool, runs: Seq<u64>, entries: Seq<R>)
+    requires
+        runs.len() >= 1,
+        pos + spec_sum_runs(runs) < pow2(64),
+        forall|i: int| 0 <= i < runs.len() ==> runs[i] >= 1,
+    ensures
+        !h ==> spec_revealed_pairs(pos, h, runs, entries).len() >= runs[0] as nat
+            && forall|j: int| 0 <= j < runs[0] as nat
+                ==> (#[trigger] spec_revealed_pairs(pos, h, runs, entries)[j]).0 as nat == pos + j,
+        h && runs.len() == 1 ==> spec_revealed_pairs(pos, h, runs, entries).len() == 0,
+        h && runs.len() >= 2 ==> spec_revealed_pairs(pos, h, runs, entries).len() >= 1
+            && spec_revealed_pairs(pos, h, runs, entries)[0].0 as nat == pos + runs[0] as nat,
+        forall|j: int| 0 <= j < spec_revealed_pairs(pos, h, runs, entries).len()
+            ==> (#[trigger] spec_revealed_pairs(pos, h, runs, entries)[j]).0 as nat
+                >= pos + (if h { runs[0] as nat } else { 0 }),
+    decreases runs.len(),
+{
+    let c = runs[0] as nat;
+    let tail = runs.skip(1);
+    let pairs = spec_revealed_pairs(pos, h, runs, entries);
+    pow2_64_eq();
+    assert(spec_sum_runs(runs) == c + spec_sum_runs(tail));
+    assert forall|i: int| 0 <= i < tail.len() implies tail[i] >= 1 by {
+        assert(tail[i] == runs[i + 1]);
+    }
+    if h {
+        assert(pairs == spec_revealed_pairs(pos + c, false, tail, entries));
+        if runs.len() == 1 {
+            assert(tail.len() == 0);
+        } else {
+            assert(tail[0] == runs[1]);
+            lemma_pairs_head(pos + c, false, tail, entries);
+            assert(pairs[0].0 as nat == pos + c + 0);
+        }
+    } else {
+        let hp = Seq::new(c, |i: int| ((pos + i) as u64, entries[i]));
+        let tp = spec_revealed_pairs(pos + c, true, tail, entries.skip(c as int));
+        assert(pairs == hp + tp);
+        if tail.len() == 0 {
+            assert(tp.len() == 0);
+        } else {
+            lemma_pairs_head(pos + c, true, tail, entries.skip(c as int));
+        }
+        assert forall|j: int| 0 <= j < pairs.len() implies (#[trigger] pairs[j]).0 as nat >= pos by {
+            if j < c {
+                assert(pairs[j] == hp[j]);
+            } else {
+                assert(pairs[j] == tp[j - c]);
+            }
+        }
+    }
+}
+
+/// Positive alternating runs with a fixed total are determined by the leaf indices they reveal:
+/// two run lists laid out from the same position with the same sum, whose revealed pairs have the
+/// same leaf indices (whatever their entries), are equal, and so is the kind of their first run.
+pub proof fn lemma_runs_determined<R1, R2>(
+    pos: nat,
+    h1: bool,
+    runs1: Seq<u64>,
+    entries1: Seq<R1>,
+    h2: bool,
+    runs2: Seq<u64>,
+    entries2: Seq<R2>,
+)
+    requires
+        pos + spec_sum_runs(runs1) < pow2(64),
+        spec_sum_runs(runs1) == spec_sum_runs(runs2),
+        forall|i: int| 0 <= i < runs1.len() ==> runs1[i] >= 1,
+        forall|i: int| 0 <= i < runs2.len() ==> runs2[i] >= 1,
+        spec_pair_indices(spec_revealed_pairs(pos, h1, runs1, entries1))
+            == spec_pair_indices(spec_revealed_pairs(pos, h2, runs2, entries2)),
+    ensures
+        runs1 == runs2,
+        runs1.len() >= 1 ==> h1 == h2,
+    decreases runs1.len(),
+{
+    let p1 = spec_revealed_pairs(pos, h1, runs1, entries1);
+    let p2 = spec_revealed_pairs(pos, h2, runs2, entries2);
+    let i1 = spec_pair_indices(p1);
+    let i2 = spec_pair_indices(p2);
+    assert(p1.len() == i1.len() && p2.len() == i2.len());
+    assert forall|j: int| 0 <= j < p1.len() implies (#[trigger] p1[j]).0 == p2[j].0 by {
+        assert(i1[j] == p1[j].0 && i2[j] == p2[j].0);
+    }
+    if runs1.len() == 0 {
+        if runs2.len() > 0 {
+            assert(runs2[0] >= 1);
+            assert(false);
+        }
+        assert(runs1 =~= runs2);
+    } else {
+        assert(runs1[0] >= 1);
+        if runs2.len() == 0 {
+            assert(false);
+        }
+        let c1 = runs1[0] as nat;
+        let c2 = runs2[0] as nat;
+        let t1 = runs1.skip(1);
+        let t2 = runs2.skip(1);
+        assert(runs2[0] >= 1);
+        assert(spec_sum_runs(runs1) == c1 + spec_sum_runs(t1));
+        assert(spec_sum_runs(runs2) == c2 + spec_sum_runs(t2));
+        assert forall|i: int| 0 <= i < t1.len() implies t1[i] >= 1 by {
+            assert(t1[i] == runs1[i + 1]);
+        }
+        assert forall|i: int| 0 <= i < t2.len() implies t2[i] >= 1 by {
+            assert(t2[i] == runs2[i + 1]);
+        }
+        pow2_64_eq();
+        lemma_pairs_head(pos, h1, runs1, entries1);
+        lemma_pairs_head(pos, h2, runs2, entries2);
+        if h1 != h2 {
+            // The revealed side reveals leaf `pos`; the hidden side reveals nothing below
+            // `pos + c`.
+            assert(p1.len() >= 1);
+            assert(p1[0].0 == p2[0].0);
+            assert(false);
+        }
+        if h1 {
+            assert(p1 == spec_revealed_pairs(pos + c1, false, t1, entries1));
+            assert(p2 == spec_revealed_pairs(pos + c2, false, t2, entries2));
+            if t1.len() == 0 {
+                if t2.len() > 0 {
+                    assert(false);
+                }
+                assert(spec_sum_runs(t1) == 0 && spec_sum_runs(t2) == 0);
+            } else {
+                if t2.len() == 0 {
+                    assert(false);
+                }
+                assert(p1[0].0 == p2[0].0);
+            }
+            assert(c1 == c2);
+            lemma_runs_determined(pos + c1, false, t1, entries1, false, t2, entries2);
+        } else {
+            let e1 = entries1.skip(c1 as int);
+            let e2 = entries2.skip(c2 as int);
+            let hp1 = Seq::new(c1, |i: int| ((pos + i) as u64, entries1[i]));
+            let hp2 = Seq::new(c2, |i: int| ((pos + i) as u64, entries2[i]));
+            let tp1 = spec_revealed_pairs(pos + c1, true, t1, e1);
+            let tp2 = spec_revealed_pairs(pos + c2, true, t2, e2);
+            assert(p1 == hp1 + tp1);
+            assert(p2 == hp2 + tp2);
+            if c1 < c2 {
+                // Leaf `pos + c1` is revealed by the second list; the first reveals nothing in
+                // its hidden run starting there.
+                assert(p2[c1 as int].0 as nat == pos + c1);
+                assert(p1.len() > c1);
+                assert(p1[c1 as int] == tp1[0]);
+                assert(t1.len() > 0);
+                assert(t1[0] >= 1);
+                lemma_pairs_head(pos + c1, true, t1, e1);
+                assert(false);
+            }
+            if c2 < c1 {
+                assert(p1[c2 as int].0 as nat == pos + c2);
+                assert(p2.len() > c2);
+                assert(p2[c2 as int] == tp2[0]);
+                assert(t2.len() > 0);
+                assert(t2[0] >= 1);
+                lemma_pairs_head(pos + c2, true, t2, e2);
+                assert(false);
+            }
+            assert(tp1.len() == tp2.len());
+            assert forall|j: int| 0 <= j < tp1.len() implies (#[trigger] tp1[j]).0 == tp2[j].0 by {
+                assert(p1[c1 + j] == tp1[j]);
+                assert(p2[c1 + j] == tp2[j]);
+            }
+            assert(spec_pair_indices(tp1) =~= spec_pair_indices(tp2));
+            lemma_runs_determined(pos + c1, true, t1, e1, true, t2, e2);
+        }
+        assert(runs1.len() == t1.len() + 1 && runs2.len() == t2.len() + 1);
+        assert forall|i: int| 0 <= i < runs1.len() implies runs1[i] == runs2[i] by {
+            if i > 0 {
+                assert(t1[i - 1] == runs1[i] && t2[i - 1] == runs2[i]);
+            }
+        }
+        assert(runs1 =~= runs2);
+    }
+}
+
+/// Count hiding, shape half: the layout of a well-formed proof is determined by its height, its
+/// unwritten count, its seed mode and the leaf positions it reveals. Two well-formed proofs that
+/// agree on those four (whatever their authors, sequence IDs, entries, entry types, seeds, hashes
+/// and signatures) have the same [`ProofShape`]: the same pad presence, first-run kind, run
+/// lengths, seed count and hash count.
+///
+/// Two outputs of `redact_proof` have `seed_mode == Revealed` and `unwritten == 0`, so their
+/// layout is a function of the input's height and the kept leaf positions only; see
+/// [`redact_two_same_shape`].
+pub proof fn lemma_redact_shape_determined<R1, R2>(r1: &PeakProof<R1>, r2: &PeakProof<R2>)
+    requires
+        crate::slice::spec_slice_well_formed(r1),
+        crate::slice::spec_slice_well_formed(r2),
+        r1.height == r2.height,
+        r1.unwritten == r2.unwritten,
+        r1.seed_mode == r2.seed_mode,
+        spec_pair_indices(spec_proof_revealed_pairs(r1))
+            == spec_pair_indices(spec_proof_revealed_pairs(r2)),
+    ensures
+        spec_proof_shape(r1) == spec_proof_shape(r2),
+        r1.first_hidden == r2.first_hidden,
+        r1.run_lengths@ == r2.run_lengths@,
+        r1.seeds@.len() == r2.seeds@.len(),
+        r1.hashes@.len() == r2.hashes@.len(),
+        (r1.pad is Some) == (r2.pad is Some),
+{
+    crate::block::verus_proofs::pow2_strict_mono(r1.height as nat, 64);
+    lemma_runs_determined(
+        0, r1.first_hidden, r1.run_lengths@, r1.entries@, r2.first_hidden, r2.run_lengths@, r2.entries@,
+    );
+}
+
+/// Count hiding, shape half, for [`redact_proof`]: two proofs of the same height, each accepted
+/// by the specification under some domain (with its own resolver), redacted with keep predicates
+/// that keep the same non-empty set of leaf positions, both give `Ok`, and the two results have
+/// the same layout ([`spec_proof_shape`]): the same height, `unwritten == 0`, no pad, seed mode
+/// `Revealed`, the same first-run kind, run lengths, seed count and hash count. Nothing is assumed
+/// about the inputs' leaf counts, unwritten counts, seed modes, authors, sequence IDs, entries or
+/// entry types, so the layout of a redacted proof depends on its input only through the height
+/// and the kept positions. Each result is the one `redact_proof` returns: it reveals the kept
+/// pairs of its input.
+pub fn redact_two_same_shape<
+    R1: Copy,
+    R2: Copy,
+    Res1: DigestResolver<R1>,
+    Res2: DigestResolver<R2>,
+    K1: KeepPredicate<R1>,
+    K2: KeepPredicate<R2>,
+>(
+    p1: &PeakProof<R1>,
+    resolver1: &Res1,
+    keep1: &K1,
+    p2: &PeakProof<R2>,
+    resolver2: &Res2,
+    keep2: &K2,
+) -> (out: Result<(PeakProof<R1>, PeakProof<R2>), Error>)
+    requires
+        exists|domain: Domain| spec_verify_resolved(domain, p1, resolved_digests(p1.entries@, resolver1)) is Some,
+        exists|domain: Domain| spec_verify_resolved(domain, p2, resolved_digests(p2.entries@, resolver2)) is Some,
+        p1.height == p2.height,
+        spec_pair_indices(spec_proof_revealed_pairs(p1).filter(spec_keep_pair(keep1)))
+            == spec_pair_indices(spec_proof_revealed_pairs(p2).filter(spec_keep_pair(keep2))),
+        spec_proof_revealed_pairs(p1).filter(spec_keep_pair(keep1)).len() > 0,
+    ensures
+        out is Ok,
+        ({
+            let (r1, r2) = out->Ok_0;
+            &&& spec_proof_revealed_pairs(&r1) == spec_proof_revealed_pairs(p1).filter(spec_keep_pair(keep1))
+            &&& spec_proof_revealed_pairs(&r2) == spec_proof_revealed_pairs(p2).filter(spec_keep_pair(keep2))
+            &&& spec_proof_shape(&r1) == spec_proof_shape(&r2)
+            &&& r1.height == p1.height
+            &&& r1.unwritten == 0
+            &&& r1.pad is None
+            &&& r1.seed_mode == SeedMode::Revealed
+            &&& r1.first_hidden == r2.first_hidden
+            &&& r1.run_lengths@ == r2.run_lengths@
+            &&& r1.seeds@.len() == r2.seeds@.len()
+            &&& r1.hashes@.len() == r2.hashes@.len()
+        }),
+{
+    proof {
+        let f1 = spec_proof_revealed_pairs(p1).filter(spec_keep_pair(keep1));
+        let f2 = spec_proof_revealed_pairs(p2).filter(spec_keep_pair(keep2));
+        assert(spec_pair_indices(f1).len() == f1.len() && spec_pair_indices(f2).len() == f2.len());
+    }
+    let r1 = match redact_proof(p1, resolver1, keep1) {
+        Ok(r) => r,
+        Err(e) => return Err(e),
+    };
+    let r2 = match redact_proof(p2, resolver2, keep2) {
+        Ok(r) => r,
+        Err(e) => return Err(e),
+    };
+    proof {
+        let d1 = choose|domain: Domain| spec_verify_resolved(domain, p1, resolved_digests(p1.entries@, resolver1)) is Some;
+        let d2 = choose|domain: Domain| spec_verify_resolved(domain, p2, resolved_digests(p2.entries@, resolver2)) is Some;
+        crate::slice::verus_proofs::lemma_accepted_well_formed(d1, &r1, resolver1);
+        crate::slice::verus_proofs::lemma_accepted_well_formed(d2, &r2, resolver2);
+        lemma_redact_shape_determined(&r1, &r2);
+    }
+    Ok((r1, r2))
 }
 
 /// Reuniting, writer to verifier: the writer's full proof, sliced with [`slice_proof`] to the

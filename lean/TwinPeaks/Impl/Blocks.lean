@@ -2,39 +2,20 @@
   Dyadic peaks/blocks, greedy minimal aligned covers (`cover`), `peaks`,
   and the dyadic splitting / maximality theorems (§1, §3.2).
 -/
+import TwinPeaks.Impl.Verifier
 
 namespace TwinPeaks
 
-/-- An aligned dyadic interval `[p, p + 2^h)` (a "peak" or aligned block). -/
-structure Peak where
-  h : Nat
-  p : Nat
-  deriving DecidableEq, Repr
-
 namespace Peak
-
-def size (b : Peak) : Nat := 2 ^ b.h
-
-def endExcl (b : Peak) : Nat := b.p + b.size
 
 def Aligned (b : Peak) : Prop := b.size ∣ b.p
 
 def ContainsIndex (b : Peak) (i : Nat) : Prop := b.p ≤ i ∧ i < b.endExcl
 
-def SubsetOf (sub anc : Peak) : Prop :=
-  anc.p ≤ sub.p ∧ sub.endExcl ≤ anc.endExcl
-
 theorem size_pos (b : Peak) : 0 < b.size :=
   Nat.two_pow_pos b.h
 
 end Peak
-
-/-- Largest `h` such that `2^h ∣ pos` and `2^h ≤ rem` (for `rem ≥ 1`). -/
-def stepHeight (pos rem : Nat) : Nat :=
-  if rem < 2 then 0
-  else if pos % 2 == 0 then 1 + stepHeight (pos / 2) (rem / 2)
-  else 0
-termination_by rem
 
 theorem stepHeight_pow_le (pos rem : Nat) (hrem : 0 < rem) :
     2 ^ stepHeight pos rem ≤ rem := by
@@ -85,19 +66,6 @@ theorem stepHeight_maximal (pos rem k : Nat) (hrem : 0 < rem)
       have ih := stepHeight_maximal (pos / 2) (rem / 2) k' (by omega) hdvd' hle'
       omega
 termination_by rem
-
-/-- Minimal aligned dyadic cover of `[pos, pos + rem)` (§3.2). -/
-def cover (pos rem : Nat) : List Peak :=
-  if rem = 0 then []
-  else
-    let h := stepHeight pos rem
-    ⟨h, pos⟩ :: cover (pos + 2 ^ h) (rem - 2 ^ h)
-termination_by rem
-decreasing_by
-  exact Nat.sub_lt (by omega) (Nat.two_pow_pos _)
-
-/-- Active peaks after `n` leaves: `peaks(n) = cover(0, n)` (§1, §3.4). -/
-def peaks (n : Nat) : List Peak := cover 0 n
 
 /-- `bs` is a sequence of aligned dyadic blocks tiling `[pos, pos + rem)` left-to-right. -/
 inductive ValidTiling : Nat → Nat → List Peak → Prop where
@@ -584,12 +552,6 @@ theorem peaks_length_le_log2 (n : Nat) (hn : n ≠ 0) :
       have hlen := hdec.length_le
       omega
 
-/-- Smallest tree height `H` such that `n ≤ 2 ^ H` (for `n ≥ 1`; `0` for `n ≤ 1`). -/
-def treeHeight (n : Nat) : Nat :=
-  if n ≤ 1 then 0 else 1 + treeHeight ((n + 1) / 2)
-termination_by n
-decreasing_by omega
-
 theorem treeHeight_le_pow2 (n : Nat) (hn : 1 ≤ n) : n ≤ 2 ^ treeHeight n := by
   induction n using Nat.strongRecOn with
   | _ n ih =>
@@ -635,11 +597,6 @@ theorem treeHeight_pow2 (h : Nat) : treeHeight (2 ^ h) = h := by
     have hdiv : (2 ^ (k + 1) + 1) / 2 = 2 ^ k := by rw [Nat.pow_succ]; omega
     rw [hdiv, ih]
     omega
-
-/-- Newly completed aligned dyadic block ending at `n`: `(ctz(n), n - 2^ctz(n))` (for `n ≥ 1`). -/
-def stepBlock (n : Nat) : Peak :=
-  let h := stepHeight n n
-  ⟨h, n - 2 ^ h⟩
 
 theorem stepBlock_aligned (n : Nat) (hn : 1 ≤ n) : (stepBlock n).Aligned := by
   dsimp [stepBlock, Peak.Aligned, Peak.size]

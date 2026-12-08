@@ -17,6 +17,8 @@ fi
 
 python3 "$root/verification/check_trusted.py"
 python3 "$root/verification/check_correspondence.py"
+python3 "$root/verification/extract_transcription.py" --check
+python3 "$root/verification/extract_contracts.py" --check
 
 echo "Verifying twinpeaks pure core with --no-cheating"
 "$verus_bin" --crate-type lib --edition 2024 --no-cheating --triggers-mode silent \

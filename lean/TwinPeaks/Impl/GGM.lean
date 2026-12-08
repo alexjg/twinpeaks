@@ -6,29 +6,6 @@ import TwinPeaks.Impl.Blocks
 
 namespace TwinPeaks
 
-/-- Top-down `O(hAnc - hSub)` GGM sub-block seed derivation (§3.2 `derive_subseed`). Every
-    child step binds the sequence ID `sid` (`seed || seq_id || BE1(child_h) || BE8(child_p)`). -/
-def deriveSubseed {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId)
-    (hAnc pAnc : Nat) (sAnc : Seed) (hSub pSub : Nat) : Seed :=
-  if hAnc ≤ hSub then sAnc
-  else
-    let c := hAnc - 1
-    let mid := pAnc + 2 ^ c
-    if pSub < mid then
-      deriveSubseed ggmLeft ggmRight sid c pAnc (ggmLeft sAnc sid c pAnc) hSub pSub
-    else
-      deriveSubseed ggmLeft ggmRight sid c mid (ggmRight sAnc sid c mid) hSub pSub
-termination_by hAnc - hSub
-
-/-- Stream all `2^h` leaf salts of block `(h, p)` left-to-right (§3.2, §5). -/
-def streamBlockSalts {Seed SeqId : Type} (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId) :
-    Nat → Nat → Seed → List Seed
-  | 0, _, s => [s]
-  | c + 1, p, s =>
-    let mid := p + 2 ^ c
-    streamBlockSalts ggmLeft ggmRight sid c p (ggmLeft s sid c p) ++
-      streamBlockSalts ggmLeft ggmRight sid c mid (ggmRight s sid c mid)
-
 theorem streamBlockSalts_length {Seed SeqId : Type}
     (ggmLeft ggmRight : Seed → SeqId → Nat → Nat → Seed) (sid : SeqId) (h p : Nat) (s : Seed) :
     (streamBlockSalts ggmLeft ggmRight sid h p s).length = 2 ^ h := by

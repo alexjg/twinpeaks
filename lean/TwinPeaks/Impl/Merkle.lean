@@ -82,25 +82,6 @@ theorem treeLeaves_unique_idx {L : Type} {h p : Nat} (t : DyadicTree L h p)
 
 /-! ### The §5 `push_and_merge` Stack Machine -/
 
-/-- `push_and_merge` (`design/spec.md` §3.5), with the same branch structure as the Verus
-    `spec_push_and_merge`: merge only while the top has the incoming height and that height is
-    `< 63` (a merge never produces a node above height 63); otherwise push. -/
-def pushAndMerge {Hash : Type} (hashNode : Hash → Hash → Hash)
-    (stack : List (Nat × Hash)) (h : Nat) (x : Hash) : List (Nat × Hash) :=
-  match stack with
-  | [] => [(h, x)]
-  | (topH, left) :: rest =>
-    if topH == h && h < 63 then
-      pushAndMerge hashNode rest (h + 1) (hashNode left x)
-    else
-      (h, x) :: stack
-
-/-- Feed a sequence of `(height, hash)` blocks left-to-right into `pushAndMerge`. -/
-def feedBlocks {Hash : Type} (hashNode : Hash → Hash → Hash)
-    (stack : List (Nat × Hash)) : List (Nat × Hash) → List (Nat × Hash)
-  | [] => stack
-  | (h, x) :: bs => feedBlocks hashNode (pushAndMerge hashNode stack h x) bs
-
 theorem feedBlocks_append {Hash : Type} (hashNode : Hash → Hash → Hash)
     (stack : List (Nat × Hash)) (bs₁ bs₂ : List (Nat × Hash)) :
     feedBlocks hashNode stack (bs₁ ++ bs₂) =
