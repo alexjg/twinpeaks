@@ -2,7 +2,7 @@
   description = "twinpeaks: compact dyadic Merkle + GGM blinded signatures";
 
   inputs = {
-    nixpkgs.url = "nixpkgs/nixos-26.05";
+    nixpkgs.url = "nixpkgs/nixos-26.11";
     nixos-unstable.url = "nixpkgs/nixos-unstable-small";
 
     flake-utils.url = "github:numtide/flake-utils";
