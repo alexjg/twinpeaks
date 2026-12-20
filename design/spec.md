@@ -858,6 +858,11 @@ hashing assumption of section 9.1. Testing a guess therefore requires guessing a
   one of them reveals the salt of the other. The same applies to the pad.
   Section 6.4 exists to prevent this.
 
+_Cross-fork secrecy_ extends this from one proof to all of them. Holding every
+redacted witness for one branch of a fork reveals nothing about the digests of
+the other branch beyond its shape, even when digests are guessable. The
+argument is in [`cross-fork-secrecy.md`](cross-fork-secrecy.md).
+
 ### 9.4 Count hiding
 
 Consider the same party. From a redacted proof of height `H` it learns that

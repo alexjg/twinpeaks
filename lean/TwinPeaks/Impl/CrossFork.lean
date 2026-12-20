@@ -14,6 +14,15 @@
      GGM node of an aligned block whose leaves are *all* revealed by it.
   2. `crossFork_salt_not_derivable`: the union of the seeds of *all* `A`
      witnesses (any number, any sessions) derives no salt of any leaf outside `A`.
+  3. `crossFork_secrecy`: symbolic static equivalence. No equality test over the
+     witnesses changes when `B`'s contents are relabelled.
+  4. `crossFork_relabelled_world`: the relabelled frame is exactly the frame of
+     honest `A` witnesses in the world where `B` holds relabelled contents, and
+     `crossFork_worlds_indistinguishable` states the two-world form.
+  5. `CrossForkExample.crossFork_nonvacuous`: a kernel-checked instance of every
+     hypothesis, with a hidden `B` leaf.
+
+  `design/cross-fork-secrecy.md` lifts this to a random-oracle bound.
 -/
 import TwinPeaks.Impl.Refinement
 
@@ -27,6 +36,7 @@ def SymSeed.rootId : SymSeed → Nat
   | .left s _ _  => s.rootId
   | .right s _ _ => s.rootId
 
+/-- GGM derivation never leaves its session: a descendant seed has the same root as its ancestor. -/
 theorem IsSeedDescendant.rootId_eq {a b : SymSeed} (h : IsSeedDescendant a b) :
     b.rootId = a.rootId := by
   induction h with
@@ -34,10 +44,12 @@ theorem IsSeedDescendant.rootId_eq {a b : SymSeed} (h : IsSeedDescendant a b) :
   | stepL _ _ _ ih => exact ih
   | stepR _ _ _ ih => exact ih
 
+/-- `deriveSubseed` stays inside the session of the seed it starts from. -/
 theorem deriveSubseed_rootId (hAnc pAnc : Nat) (sAnc : SymSeed) (hSub pSub : Nat) :
     (deriveSubseed SymSeed.left SymSeed.right hAnc pAnc sAnc hSub pSub).rootId = sAnc.rootId :=
   (deriveSubseed_isDescendant hAnc pAnc sAnc hSub pSub).rootId_eq
 
+/-- Every leaf of a dyadic subtree at `(h, p)` has an index in `[p, p + 2^h)`. -/
 theorem treeLeaves_bounds {L : Type} {h p : Nat} (t : DyadicTree L h p) :
     ∀ x ∈ treeLeaves t, p ≤ x.1 ∧ x.1 < p + 2 ^ h := by
   induction t with
@@ -319,6 +331,7 @@ inductive SeedRecipe where
   | left (r : SeedRecipe) (h p : Nat)
   | right (r : SeedRecipe) (h p : Nat)
 
+/-- Run a seed recipe against the attacker's seeds `K`. Fails on an index outside `K`. -/
 def SeedRecipe.eval (K : List SymSeed) : SeedRecipe → Option SymSeed
   | .known i     => K[i]?
   | .left r h p  => (r.eval K).map (SymSeed.left · h p)
@@ -335,6 +348,8 @@ inductive Recipe (Digest : Type) where
   | signMsg (domain : Nat) (root : Recipe Digest) (seqId height : Nat)
   | msgOf (r : Recipe Digest)
 
+/-- Run a term recipe against the attacker's seeds `K` and the frame `φ`. `msgOf` opens a
+  signature to its message, since Ed25519 signatures do not hide what they sign. -/
 def Recipe.eval {Digest : Type} (K : List SymSeed) (φ : List (Msg Digest)) :
     Recipe Digest → Option (Msg Digest)
   | .frame i            => φ[i]?
@@ -361,6 +376,8 @@ def Msg.rename {Digest : Type} (secret : SymSeed → Prop) [DecidablePred secret
   | .sig pk m            => .sig pk (m.rename secret π)
   | m                    => m
 
+/-- Soundness of the seed attacker: any seed a `SeedRecipe` computes from `K` is
+  `DerivableFrom K`. -/
 theorem SeedRecipe.eval_derivable (K : List SymSeed) :
     ∀ (r : SeedRecipe) s, r.eval K = some s → DerivableFrom K s
   | .known i, s, h => DerivableFrom.base (List.mem_of_getElem? h)
@@ -373,6 +390,7 @@ theorem SeedRecipe.eval_derivable (K : List SymSeed) :
     rcases h with ⟨s', hs', rfl⟩
     exact DerivableFrom.right hh p (r.eval_derivable K s' hs')
 
+/-- Renaming the contents of secret-salted leaves by an injective `π` is injective on terms. -/
 theorem Msg.rename_injective {Digest : Type} (secret : SymSeed → Prop) [DecidablePred secret]
     (π : Digest → Digest) (hπ : ∀ a b, π a = π b → a = b) :
     ∀ m₁ m₂ : Msg Digest, m₁.rename secret π = m₂.rename secret π → m₁ = m₂ := by
@@ -512,6 +530,8 @@ def msgOps (Commit : Type) [DecidableEq Commit] (signed : Nat → Msg Commit →
   sign sk m         := .sig sk m
   verify pk m σ     := σ == .sig pk m && signed pk m
 
+/-- The symbolic hash operations are collision resistant: hashes are free constructors, so equal
+  outputs have equal inputs. -/
 theorem msgOps_collisionResistant (Commit : Type) [DecidableEq Commit]
     (signed : Nat → Msg Commit → Bool) :
     CollisionResistant (msgOps Commit signed) where
@@ -581,20 +601,579 @@ theorem crossFork_secrecy {Commit : Type} [DecidableEq Commit]
     (msgOps_collisionResistant Commit _) signedTrees (msgOps_eufCma signedTrees) session hhonest hconsistent hheight
     inFork domain witnesses hwit st hst j c s hleaf hout hder
 
-/-! ## 6. Non-vacuity check
+/-! ## 6. The relabelled world
+
+`crossFork_secrecy` compares `φ` with `φ.map rename`. This section shows `φ.map rename` is not an
+arbitrary term list: it is exactly the frame of the `A` witnesses in the world `W'` whose branch
+`B` holds `π`-relabelled contents (signed by the same writers). So the attacker cannot tell `W`
+from `W'` (`crossFork_worlds_indistinguishable`). -/
+
+/-- Map a function over the leaves of a dyadic tree, keeping its height and position. -/
+def DyadicTree.map {L L' : Type} (f : L → L') : {h p : Nat} → DyadicTree L h p → DyadicTree L' h p
+  | 0, _, .leaf p v => .leaf p (f v)
+  | _ + 1, _, .node l r => .node (DyadicTree.map f l) (DyadicTree.map f r)
+
+/-- Mapping a function over a tree's leaves maps it over `treeLeaves`, and leaves the indices
+  unchanged. -/
+theorem treeLeaves_map {L L' : Type} (f : L → L') {h p : Nat} (t : DyadicTree L h p) :
+    treeLeaves (DyadicTree.map f t) = (treeLeaves t).map (Prod.map id f) := by
+  induction t with
+  | leaf p v => rfl
+  | node l r ihl ihr => simp [DyadicTree.map, treeLeaves, ihl, ihr]
+
+/-- Replace the digest of a written leaf by `π d` when its salt is `secret`. Salts and
+  unwritten leaves are unchanged. -/
+def TreeLeaf.relabel {Commit : Type} (secret : SymSeed → Prop) [DecidablePred secret]
+    (π : Commit → Commit) : TreeLeaf Commit SymSeed → TreeLeaf Commit SymSeed
+  | .written d s => .written (if secret s then π d else d) s
+  | .unwritten   => .unwritten
+
+/-- Hashing a relabelled tree gives the renamed hash of the original tree. Relabelling the contents
+  commutes with `treeHash`. -/
+theorem treeHash_relabel {Commit : Type} (secret : SymSeed → Prop) [DecidablePred secret]
+    (π : Commit → Commit) {h p : Nat} (t : DyadicTree (TreeLeaf Commit SymSeed) h p) :
+    treeHash symLeafHash Msg.node (DyadicTree.map (TreeLeaf.relabel secret π) t) =
+      (treeHash symLeafHash Msg.node t).rename secret π := by
+  induction t with
+  | leaf p v =>
+    cases v with
+    | written d s =>
+      by_cases hs : secret s <;>
+        simp [DyadicTree.map, treeHash, TreeLeaf.relabel, symLeafHash, Msg.rename, hs]
+    | unwritten => rfl
+  | node l r ihl ihr => simp [DyadicTree.map, treeHash, Msg.rename, ihl, ihr]
+
+/-- The same signed tree with every secret-salted leaf relabelled by `π`. Domain, author,
+  sequence, length and height are unchanged. This is the tree an honest writer would
+  have built in the relabelled world `W'`. -/
+def SignedTree.relabel {Commit : Type} (secret : SymSeed → Prop) [DecidablePred secret]
+    (π : Commit → Commit) (st : SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat) :
+    SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat where
+  domain := st.domain
+  author := st.author
+  seqId  := st.seqId
+  n      := st.n
+  height := st.height
+  tree   := DyadicTree.map (TreeLeaf.relabel secret π) st.tree
+  hn_le  := st.hn_le
+  honest_unwritten := by
+    intro idx v hv hn
+    rw [treeLeaves_map, List.mem_map] at hv
+    rcases hv with ⟨⟨i, w⟩, hw, heq⟩
+    simp only [Prod.map, id, Prod.mk.injEq] at heq
+    obtain ⟨rfl, rfl⟩ := heq
+    rw [st.honest_unwritten _ _ hw hn]; rfl
+
+/-- Rename the hash terms and the signature of a proof. The shape, the seeds and the
+  revealed digests are unchanged. -/
+def PeakProof.rename {Commit : Type} (secret : SymSeed → Prop) [DecidablePred secret]
+    (π : Commit → Commit) (p : PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)) :
+    PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit) :=
+  { p with hashes := p.hashes.map (Msg.rename secret π), signature := p.signature.rename secret π }
+
+/-- The frame of renamed witnesses is the renamed frame of the original witnesses. -/
+theorem witnessFrame_rename {Commit : Type} (secret : SymSeed → Prop) [DecidablePred secret]
+    (π : Commit → Commit) (ws : List (PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit))) :
+    witnessFrame (ws.map (PeakProof.rename secret π)) = (witnessFrame ws).map (Msg.rename secret π) := by
+  simp only [witnessFrame, List.flatMap_map, List.map_flatMap, List.map_append, List.map_map]
+  congr 1
+
+/-- An injective renaming preserves equality tests between terms. -/
+theorem rename_beq {Digest : Type} [DecidableEq Digest] (secret : SymSeed → Prop) [DecidablePred secret]
+    (π : Digest → Digest) (hπ : ∀ a b, π a = π b → a = b) (a b : Msg Digest) :
+    (a.rename secret π == b.rename secret π) = (a == b) := by
+  by_cases h : a = b
+  · simp [h]
+  · have : a.rename secret π ≠ b.rename secret π := fun he => h (Msg.rename_injective secret π hπ _ _ he)
+    rw [beq_false_of_ne this, beq_false_of_ne h]
+
+section RelabelledWorld
+
+variable {Commit : Type} (secret : SymSeed → Prop) [DecidablePred secret]
+    (π : Commit → Commit)
+
+/-- Renaming commutes with one step of the stack-based Merkle fold. -/
+theorem pushAndMerge_rename (stack : List (Nat × Msg Commit)) (h : Nat) (x : Msg Commit) :
+    pushAndMerge Msg.node (stack.map (Prod.map id (Msg.rename secret π))) h (x.rename secret π) =
+      (pushAndMerge Msg.node stack h x).map (Prod.map id (Msg.rename secret π)) := by
+  induction stack generalizing h x with
+  | nil => rfl
+  | cons e rest ih =>
+    obtain ⟨topH, left⟩ := e
+    by_cases hh : topH = h
+    · subst hh
+      simp only [List.map_cons, Prod.map, id, pushAndMerge, beq_self_eq_true, ↓reduceIte]
+      rw [← ih]; rfl
+    · have : (topH == h) = false := by simpa using hh
+      simp [pushAndMerge, this]
+
+/-- Renaming commutes with folding a list of blocks into the Merkle stack. -/
+theorem feedBlocks_rename (stack xs : List (Nat × Msg Commit)) :
+    feedBlocks Msg.node (stack.map (Prod.map id (Msg.rename secret π)))
+        (xs.map (Prod.map id (Msg.rename secret π))) =
+      (feedBlocks Msg.node stack xs).map (Prod.map id (Msg.rename secret π)) := by
+  induction xs generalizing stack with
+  | nil => rfl
+  | cons e rest ih =>
+    obtain ⟨h, x⟩ := e
+    simp only [List.map_cons, Prod.map, id, feedBlocks]
+    rw [← ih, ← pushAndMerge_rename]
+
+/-- Unwritten-padding hashes contain no salt, so renaming leaves them unchanged. -/
+theorem unwrittenHash_rename [DecidableEq Commit] (sg : Nat → Msg Commit → Bool) (h : Nat) :
+    (unwrittenHash (msgOps Commit sg) h).rename secret π = unwrittenHash (msgOps Commit sg) h := by
+  induction h with
+  | zero => rfl
+  | succ c ih => simp only [unwrittenHash, msgOps, Msg.rename] at ih ⊢; simp [ih]
+
+/-- Unwritten-padding hashes do not depend on the signing predicate. -/
+theorem unwrittenHash_signed [DecidableEq Commit] (sg sg' : Nat → Msg Commit → Bool) (h : Nat) :
+    unwrittenHash (msgOps Commit sg) h = unwrittenHash (msgOps Commit sg') h := by
+  induction h with
+  | zero => rfl
+  | succ c ih => simp only [unwrittenHash, msgOps] at ih ⊢; rw [ih]
+
+/-- A renamed message is honestly signed in the relabelled world exactly when the original message
+  is honestly signed in the original world. -/
+theorem honestSigned_relabel [DecidableEq Commit] (hπ : ∀ a b, π a = π b → a = b)
+    (signedTrees : List (SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat)) (pk : Nat) (m : Msg Commit) :
+    honestSigned (signedTrees.map (SignedTree.relabel secret π)) pk (m.rename secret π) =
+      honestSigned signedTrees pk m := by
+  simp only [honestSigned, List.any_map]
+  congr 1; funext st
+  simp only [Function.comp, SignedTree.relabel, treeHash_relabel]
+  have : (Msg.signMsg st.domain ((treeHash symLeafHash Msg.node st.tree).rename secret π) st.seqId st.height)
+      = (Msg.signMsg st.domain (treeHash symLeafHash Msg.node st.tree) st.seqId st.height).rename secret π := rfl
+  rw [this, rename_beq secret π hπ]
+
+
+/-- A set of seeds closed under GGM children (e.g. everything derivable from a key set). -/
+structure SeedClosed (P : SymSeed → Prop) : Prop where
+  left  : ∀ s h p, P s → P (.left s h p)
+  right : ∀ s h p, P s → P (.right s h p)
+
+/-- A set closed under GGM children contains every descendant of each of its seeds. -/
+theorem SeedClosed.descendant {P : SymSeed → Prop} (hP : SeedClosed P) {a b : SymSeed}
+    (hd : IsSeedDescendant a b) (ha : P a) : P b := by
+  induction hd with
+  | refl => exact ha
+  | stepL h p _ ih => exact hP.left _ h p ih
+  | stepR h p _ ih => exact hP.right _ h p ih
+
+/-- The salts streamed out of a block seed stay inside any child-closed set that holds the block
+  seed. -/
+theorem streamBlockSalts_closed {P : SymSeed → Prop} (hP : SeedClosed P) :
+    ∀ h p s, P s → ∀ x ∈ streamBlockSalts SymSeed.left SymSeed.right h p s, P x
+  | 0, _, s, hs, x, hx => by simp [streamBlockSalts] at hx; exact hx ▸ hs
+  | c + 1, p, s, hs, x, hx => by
+    simp only [streamBlockSalts, List.mem_append] at hx
+    rcases hx with hx | hx
+    · exact streamBlockSalts_closed hP c p _ (hP.left s c p hs) x hx
+    · exact streamBlockSalts_closed hP c _ _ (hP.right s c _ hs) x hx
+
+/-- Expanding a cover of block seeds gives only salts inside any child-closed set that holds the
+  cover's seeds. -/
+theorem expandBlockSeeds_closed {P : SymSeed → Prop} (hP : SeedClosed P) :
+    ∀ cov : List (Peak × SymSeed), (∀ y ∈ cov, P y.2) →
+      ∀ x ∈ expandBlockSeeds SymSeed.left SymSeed.right cov, P x
+  | [], _, x, hx => by simp [expandBlockSeeds] at hx
+  | (b, s) :: rest, hcov, x, hx => by
+    simp only [expandBlockSeeds, List.mem_append] at hx
+    rcases hx with hx | hx
+    · exact streamBlockSalts_closed hP b.h b.p s (hcov _ (List.mem_cons_self ..)) x hx
+    · exact expandBlockSeeds_closed hP rest (fun y hy => hcov y (List.mem_cons_of_mem _ hy)) x hx
+
+/-- If every successful `f` output satisfies `Q`, then so does every element of a successful
+  `mapOption f`. -/
+theorem mapOption_closed {α β : Type} (f : α → Option β) (Q : β → Prop)
+    (hf : ∀ a b, f a = some b → Q b) :
+    ∀ xs ys, mapOption f xs = some ys → ∀ y ∈ ys, Q y
+  | [], ys, h, y, hy => by simp [mapOption] at h; subst h; cases hy
+  | x :: xs, ys, h, y, hy => by
+    simp only [mapOption] at h
+    split at h
+    · rename_i y₀ ys₀ hx hxs
+      injection h with h; subst h
+      rcases List.mem_cons.mp hy with rfl | hy
+      · exact hf _ _ hx
+      · exact mapOption_closed f Q hf xs ys₀ hxs y hy
+    · cases h
+
+/-- Both the block seeds that `obtainBlockSeeds` returns and the seeds it leaves over stay inside a
+  child-closed set that holds its inputs. -/
+theorem obtainBlockSeeds_closed {P : SymSeed → Prop} (hP : SeedClosed P)
+    (wc : Option (List (Peak × SymSeed))) (hwc : ∀ cov, wc = some cov → ∀ y ∈ cov, P y.2)
+    (bs : List Peak) (seeds : List SymSeed) (hseeds : ∀ s ∈ seeds, P s)
+    (bSeeds rem : List SymSeed)
+    (h : obtainBlockSeeds SymSeed.left SymSeed.right wc bs seeds = some (bSeeds, rem)) :
+    (∀ s ∈ bSeeds, P s) ∧ (∀ s ∈ rem, P s) := by
+  unfold obtainBlockSeeds at h
+  cases wc with
+  | some cov =>
+    simp only at h
+    split at h
+    · rename_i ys hys
+      injection h with h; injection h with h₁ h₂; subst h₁; subst h₂
+      refine ⟨mapOption_closed _ P ?_ bs ys hys, hseeds⟩
+      intro t s hs
+      unfold deriveFromCover at hs
+      split at hs
+      · rename_i anc sAnc hfind
+        injection hs with hs; subst hs
+        exact hP.descendant (deriveSubseed_isDescendant _ _ _ _ _)
+          (hwc cov rfl _ (List.mem_of_find?_eq_some hfind))
+      · cases hs
+    · cases h
+  | none =>
+    simp only at h
+    split at h
+    · cases h
+    · injection h with h; injection h with h₁ h₂; subst h₁; subst h₂
+      exact ⟨fun s hs => hseeds s (List.mem_of_mem_take hs),
+        fun s hs => hseeds s (List.mem_of_mem_drop hs)⟩
+
+/-- Mapping over the payloads commutes with `unitBlocks`. -/
+theorem unitBlocks_map {α β : Type} (f : α → β) :
+    ∀ (pos : Nat) (xs : List α),
+      (unitBlocks pos xs).map (Prod.map id f) = unitBlocks pos (xs.map f)
+  | _, [] => rfl
+  | pos, x :: xs => by simp [unitBlocks, unitBlocks_map f (pos + 1) xs]
+
+
+/-- Rename the block hashes and the leftover hashes of a run-parsing result. -/
+def ParseResult.rename (r : ParseResult (Msg Commit) Commit SymSeed) :
+    ParseResult (Msg Commit) Commit SymSeed :=
+  { r with blocks := r.blocks.map (Prod.map id (Msg.rename secret π)),
+           remHashes := r.remHashes.map (Msg.rename secret π) }
+
+/-- Run parsing is natural in the renaming: parsing renamed hashes in the relabelled world gives the
+  renamed parse of the original. The seeds must lie in a child-closed set that holds no secret
+  salt. -/
+theorem parseRuns_rename [DecidableEq Commit] (sg sg' : Nat → Msg Commit → Bool)
+    {P : SymSeed → Prop} (hP : SeedClosed P) (hPs : ∀ s, P s → ¬ secret s)
+    (wc : Option (List (Peak × SymSeed))) (hwc : ∀ cov, wc = some cov → ∀ y ∈ cov, P y.2) :
+    ∀ runs pos seeds hashes entries, (∀ s ∈ seeds, P s) →
+      parseRuns (msgOps Commit sg') id wc pos runs seeds (hashes.map (Msg.rename secret π)) entries =
+        (parseRuns (msgOps Commit sg) id wc pos runs seeds hashes entries).map
+          (ParseResult.rename secret π)
+  | [], pos, seeds, hashes, entries, _ => rfl
+  | (true, c) :: rest, pos, seeds, hashes, entries, hs => by
+    simp only [parseRuns, List.length_map]
+    split
+    · rfl
+    · rw [← List.map_drop, parseRuns_rename sg sg' hP hPs wc hwc rest (pos + c) seeds _ entries hs]
+      cases parseRuns (msgOps Commit sg) id wc (pos + c) rest seeds
+          (hashes.drop (cover pos c).length) entries with
+      | none => rfl
+      | some tail => simp [ParseResult.rename, ← List.map_take, List.zip_map_right]
+  | (false, c) :: rest, pos, seeds, hashes, entries, hs => by
+    simp only [parseRuns, msgOps]
+    cases hob : obtainBlockSeeds SymSeed.left SymSeed.right wc (cover pos c) seeds with
+    | none => rfl
+    | some bp =>
+      obtain ⟨bSeeds, rem⟩ := bp
+      obtain ⟨hbS, hrem⟩ := obtainBlockSeeds_closed hP wc hwc _ seeds hs bSeeds rem hob
+      simp only
+      split
+      · rfl
+      · have ih := parseRuns_rename sg sg' hP hPs wc hwc rest (pos + c) rem hashes (entries.drop c) hrem
+        simp only [msgOps] at ih
+        rw [ih]
+        cases parseRuns _ id wc (pos + c) rest rem hashes (entries.drop c) with
+        | none => rfl
+        | some tail =>
+          simp only [Option.map_some, ParseResult.rename, List.map_append, unitBlocks_map, List.map_map]
+          have hfix : ∀ rs ∈ (entries.take c).zip
+              (expandBlockSeeds SymSeed.left SymSeed.right ((cover pos c).zip bSeeds)),
+              (Msg.leaf (id rs.1) rs.2 : Msg Commit).rename secret π = Msg.leaf (id rs.1) rs.2 := by
+            intro rs hrs
+            have hsalt := expandBlockSeeds_closed hP _
+              (fun y hy => hbS _ (List.of_mem_zip hy).2) _ (List.of_mem_zip hrs).2
+            simp [Msg.rename, hPs _ hsalt]
+          have hmap : List.map (Msg.rename secret π ∘ fun rs => Msg.leaf (id rs.1) rs.2)
+              ((entries.take c).zip
+                (expandBlockSeeds SymSeed.left SymSeed.right ((cover pos c).zip bSeeds))) =
+              List.map (fun rs => (Msg.leaf (id rs.1) rs.2 : Msg Commit))
+              ((entries.take c).zip
+                (expandBlockSeeds SymSeed.left SymSeed.right ((cover pos c).zip bSeeds))) :=
+            List.map_congr_left hfix
+          rw [hmap]
+
+
+/-- The wide cover depends only on the proof's shape and seeds, so renaming leaves it unchanged. -/
+theorem wideCoverForProof_rename
+    (p : PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)) :
+    wideCoverForProof (PeakProof.rename secret π p) = wideCoverForProof p := by
+  unfold wideCoverForProof
+  simp [PeakProof.rename]
+
+/-- The cover and initial seeds that `wideCoverForProof` returns stay inside any set that holds the
+  proof's seeds. -/
+theorem wideCoverForProof_closed {P : SymSeed → Prop}
+    (p : PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)) (hseeds : ∀ s ∈ p.seeds, P s)
+    (wc : Option (List (Peak × SymSeed))) (init : List SymSeed)
+    (h : wideCoverForProof p = some (wc, init)) :
+    (∀ cov, wc = some cov → ∀ y ∈ cov, P y.2) ∧ ∀ s ∈ init, P s := by
+  unfold wideCoverForProof at h
+  dsimp only at h
+  cases hm : p.seedMode with
+  | revealed =>
+    simp only [hm, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact ⟨fun _ hc => (by cases hc), hseeds⟩
+  | «prefix» =>
+    simp only [hm, Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨_, rfl, rfl⟩ := h
+    refine ⟨fun cov hc y hy => ?_, fun _ hc => by cases hc⟩
+    simp only [Option.some.injEq] at hc; subst hc
+    exact hseeds _ (List.of_mem_zip hy).2
+  | looseStep =>
+    simp only [hm] at h
+    split at h
+    · rename_i sStep hss
+      simp only [Option.ite_none_right_eq_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨_, rfl, rfl⟩ := h
+      refine ⟨fun cov hc y hy => ?_, fun _ hc => by cases hc⟩
+      simp only [Option.some.injEq] at hc; subst hc
+      rw [List.mem_singleton.mp hy]
+      exact hseeds _ (by rw [hss]; exact List.mem_singleton_self _)
+    · cases h
+
+/-- Verification is natural in the renaming. Verifying the renamed proof in the relabelled world
+  gives the renamed result of verifying the original proof. This holds when `π` is injective, the
+  signing predicates agree up to renaming, and the proof's seeds lie in a child-closed set that
+  holds no secret salt. -/
+theorem verifyProofDetail_rename [DecidableEq Commit] (hπ : ∀ a b, π a = π b → a = b)
+    (sg sg' : Nat → Msg Commit → Bool) (hsg : ∀ pk m, sg' pk (m.rename secret π) = sg pk m)
+    {P : SymSeed → Prop} (hP : SeedClosed P) (hPs : ∀ s, P s → ¬ secret s)
+    (domain : Nat) (p : PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit))
+    (hseeds : ∀ s ∈ p.seeds, P s) :
+    verifyProofDetail (msgOps Commit sg') domain (PeakProof.rename secret π p) id =
+      (verifyProofDetail (msgOps Commit sg) domain p id).map (Prod.map (Msg.rename secret π) id) := by
+  unfold verifyProofDetail
+  have hhdr : headerChecksOk (msgOps Commit sg') (PeakProof.rename secret π p) =
+      headerChecksOk (msgOps Commit sg) p := rfl
+  rw [hhdr, wideCoverForProof_rename]
+  cases headerChecksOk (msgOps Commit sg) p with
+  | false => rfl
+  | true =>
+    simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    cases hwc : wideCoverForProof p with
+    | none => rfl
+    | some wi =>
+      obtain ⟨wc, init⟩ := wi
+      obtain ⟨hwcP, hinit⟩ := wideCoverForProof_closed p hseeds wc init hwc
+      simp only
+      have hpr := parseRuns_rename secret π sg sg' hP hPs wc hwcP
+        (expandRuns p.firstHidden p.runLengths) 0 init p.hashes p.entries hinit
+      simp only [PeakProof.rename] at hpr ⊢
+      rw [hpr]
+      cases parseRuns (msgOps Commit sg) id wc 0 (expandRuns p.firstHidden p.runLengths) init
+          p.hashes p.entries with
+      | none => rfl
+      | some parsed =>
+        simp only [Option.map_some, ParseResult.rename, List.isEmpty_map]
+        have huw : unwrittenBlocks (msgOps Commit sg') (2 ^ p.height - p.unwritten) p.unwritten =
+            (unwrittenBlocks (msgOps Commit sg) (2 ^ p.height - p.unwritten) p.unwritten).map
+              (Prod.map id (Msg.rename secret π)) := by
+          unfold unwrittenBlocks
+          simp only [List.map_map]
+          congr 1; funext b
+          simp [unwrittenHash_rename, unwrittenHash_signed sg' sg]
+        have hfeed : feedBlocks (msgOps Commit sg').hashNode []
+              (List.map (fun bh => (bh.fst.h, bh.snd))
+                (List.map (Prod.map id (Msg.rename secret π)) parsed.blocks ++
+                  unwrittenBlocks (msgOps Commit sg') (2 ^ p.height - p.unwritten) p.unwritten)) =
+            (feedBlocks (msgOps Commit sg).hashNode []
+              (List.map (fun bh => (bh.fst.h, bh.snd))
+                (parsed.blocks ++ unwrittenBlocks (msgOps Commit sg) (2 ^ p.height - p.unwritten)
+                  p.unwritten))).map (Prod.map id (Msg.rename secret π)) := by
+          rw [huw, ← List.map_append, List.map_map]
+          have hc : ((fun bh : Peak × Msg Commit => (bh.fst.h, bh.snd)) ∘ Prod.map id (Msg.rename secret π)) =
+              (Prod.map id (Msg.rename secret π) ∘ fun bh : Peak × Msg Commit => (bh.fst.h, bh.snd)) := rfl
+          rw [hc, ← List.map_map]
+          exact feedBlocks_rename secret π [] _
+        rw [hfeed]
+        split
+        · rfl
+        · generalize feedBlocks (msgOps Commit sg).hashNode [] _ = fs
+          match fs with
+          | [] => rfl
+          | _ :: _ :: _ => rfl
+          | [(topH, root)] =>
+            simp only [List.map_cons, List.map_nil, Prod.map, id, msgOps]
+            have hsig : (Msg.sig p.author ((Msg.signMsg domain root p.seqId p.height).rename secret π)) =
+                (Msg.sig p.author (Msg.signMsg domain root p.seqId p.height)).rename secret π := rfl
+            have hmsg : (Msg.signMsg domain (root.rename secret π) p.seqId p.height) =
+                (Msg.signMsg domain root p.seqId p.height).rename secret π := rfl
+            simp only [hmsg, hsig, rename_beq secret π hπ, hsg]
+            by_cases hC : (topH == p.height &&
+                (p.signature == Msg.sig p.author (Msg.signMsg domain root p.seqId p.height) &&
+                  sg p.author (Msg.signMsg domain root p.seqId p.height))) = true
+            · simp only [hC, ↓reduceIte, Option.map_some, Prod.map, id]
+            · simp only [hC, Bool.false_eq_true, ↓reduceIte, Option.map_none]
+
+
+/-- A leaf salt determines its session root and its index. -/
+theorem leafSalt_injective {k₁ k₂ j₁ j₂ : Nat} (hj₁ : j₁ < 2 ^ 64) (hj₂ : j₂ < 2 ^ 64)
+    (h : deriveSubseed SymSeed.left SymSeed.right 64 0 (.root k₁) 0 j₁ =
+      deriveSubseed SymSeed.left SymSeed.right 64 0 (.root k₂) 0 j₂) :
+    k₁ = k₂ ∧ j₁ = j₂ := by
+  refine ⟨?_, ?_⟩
+  · have := congrArg SymSeed.rootId h
+    rwa [deriveSubseed_rootId, deriveSubseed_rootId] at this
+  · have outer : ∀ k j, j < 2 ^ 64 →
+        (deriveSubseed SymSeed.left SymSeed.right 64 0 (.root k) 0 j).outerBlock = some ⟨0, j⟩ :=
+      fun k j hj => (deriveSubseed_sym_depth_outer ⟨64, 0⟩ ⟨0, j⟩ (.root k)
+        (Nat.dvd_zero _) (Nat.one_dvd _) (by dsimp only; omega)
+        (by dsimp [Peak.SubsetOf, Peak.endExcl, Peak.size]; omega)).2
+    have := congrArg SymSeed.outerBlock h
+    rw [outer k₁ j₁ hj₁, outer k₂ j₂ hj₂] at this
+    injection this with this
+    injection this
+
+/-- Relabel the contents of every leaf outside branch `A`. -/
+def TreeLeaf.relabelBranch {Commit : Type} (inFork : Commit → Bool) (π : Commit → Commit) :
+    TreeLeaf Commit SymSeed → TreeLeaf Commit SymSeed
+  | .written c s => .written (if inFork c then c else π c) s
+  | .unwritten   => .unwritten
+
+
+/-- Relabelling the secret-salted leaves is exactly relabelling the contents of branch `B`:
+    every leaf outside `A` gets `π`, every leaf in `A` is unchanged, salts are unchanged. -/
+theorem relabel_eq_relabelBranch [DecidableEq Commit]
+    (signedTrees : List (SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat))
+    (session : SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat → Nat)
+    (hhonest : ∀ st ∈ signedTrees, ∀ idx d s, (idx, TreeLeaf.written d s) ∈ treeLeaves st.tree →
+        s = deriveSubseed SymSeed.left SymSeed.right 64 0 (.root (session st)) 0 idx)
+    (hconsistent : ∀ st₁ ∈ signedTrees, ∀ st₂ ∈ signedTrees, session st₁ = session st₂ →
+        ∀ idx c₁ s₁ c₂ s₂, (idx, TreeLeaf.written c₁ s₁) ∈ treeLeaves st₁.tree →
+          (idx, TreeLeaf.written c₂ s₂) ∈ treeLeaves st₂.tree → c₁ = c₂)
+    (hheight : ∀ st ∈ signedTrees, st.height ≤ 64)
+    (inFork : Commit → Bool) [DecidablePred (OutsideSalt signedTrees inFork)] :
+    ∀ st ∈ signedTrees,
+      treeLeaves (SignedTree.relabel (OutsideSalt signedTrees inFork) π st).tree =
+        (treeLeaves st.tree).map (Prod.map id (TreeLeaf.relabelBranch inFork π)) := by
+  have hbound : ∀ st ∈ signedTrees, ∀ j v, (j, v) ∈ treeLeaves st.tree → j < 2 ^ 64 := by
+    intro st hst j v hv
+    have hb := (treeLeaves_bounds st.tree _ hv).2
+    have := Nat.pow_le_pow_right (by omega : 1 ≤ 2) (hheight st hst)
+    dsimp at hb; omega
+  intro st hst
+  simp only [SignedTree.relabel]
+  rw [treeLeaves_map]
+  apply List.map_congr_left
+  rintro ⟨j, v⟩ hv
+  cases v with
+  | unwritten => rfl
+  | written c s =>
+    cases hc : inFork c with
+    | false =>
+      have hs : OutsideSalt signedTrees inFork s := ⟨st, hst, j, c, hv, hc⟩
+      simp [Prod.map, TreeLeaf.relabel, TreeLeaf.relabelBranch, hs, hc]
+    | true =>
+      have hs : ¬ OutsideSalt signedTrees inFork s := by
+        rintro ⟨st₂, hst₂, j₂, c₂, hv₂, hc₂⟩
+        obtain ⟨hk, rfl⟩ := leafSalt_injective (hbound st hst _ _ hv) (hbound st₂ hst₂ _ _ hv₂)
+          ((hhonest st hst j c s hv).symm.trans (hhonest st₂ hst₂ _ c₂ s hv₂))
+        have := hconsistent st hst st₂ hst₂ hk j c s c₂ s hv hv₂
+        subst this
+        simp [hc] at hc₂
+      simp [Prod.map, TreeLeaf.relabel, TreeLeaf.relabelBranch, hs, hc]
+
+/-- **The relabelled world.** Take the world `W` of `crossFork_secrecy` and build `W'` by
+    relabelling the contents of every leaf outside `A` by `π`, with the honest writers signing
+    the relabelled trees. Then:
+    1. `W'` differs from `W` only in `B`'s contents (salts, `A` and the shape are unchanged);
+    2. each `A` witness of `W`, with its hashes and signature relabelled, verifies in `W'` and
+       reveals exactly the same `A` leaves;
+    3. the frame of those relabelled witnesses is exactly `φ.map rename`. -/
+theorem crossFork_relabelled_world [DecidableEq Commit]
+    (signedTrees : List (SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat))
+    (session : SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat → Nat)
+    (hhonest : ∀ st ∈ signedTrees, ∀ idx d s, (idx, TreeLeaf.written d s) ∈ treeLeaves st.tree →
+        s = deriveSubseed SymSeed.left SymSeed.right 64 0 (.root (session st)) 0 idx)
+    (hconsistent : ∀ st₁ ∈ signedTrees, ∀ st₂ ∈ signedTrees, session st₁ = session st₂ →
+        ∀ idx c₁ s₁ c₂ s₂, (idx, TreeLeaf.written c₁ s₁) ∈ treeLeaves st₁.tree →
+          (idx, TreeLeaf.written c₂ s₂) ∈ treeLeaves st₂.tree → c₁ = c₂)
+    (hheight : ∀ st ∈ signedTrees, st.height ≤ 64)
+    (inFork : Commit → Bool) (domain : Nat)
+    (witnesses : List (PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)))
+    (hwit : ∀ p ∈ witnesses, p.seedMode = .revealed ∧
+        ∃ root rev, verifyProofDetail (msgOps Commit (honestSigned signedTrees)) domain p id =
+          some (root, rev) ∧ ∀ t ∈ rev, inFork t.2.1 = true)
+    [DecidablePred (OutsideSalt signedTrees inFork)]
+    (hπ : ∀ a b, π a = π b → a = b) :
+    let secret := OutsideSalt signedTrees inFork
+    let world' := signedTrees.map (SignedTree.relabel secret π)
+    (∀ st ∈ signedTrees, treeLeaves (SignedTree.relabel secret π st).tree =
+        (treeLeaves st.tree).map (Prod.map id (TreeLeaf.relabelBranch inFork π))) ∧
+    (∀ p ∈ witnesses,
+        verifyProofDetail (msgOps Commit (honestSigned world')) domain (PeakProof.rename secret π p) id =
+          (verifyProofDetail (msgOps Commit (honestSigned signedTrees)) domain p id).map
+            (Prod.map (Msg.rename secret π) id)) ∧
+    witnessFrame (witnesses.map (PeakProof.rename secret π)) =
+      (witnessFrame witnesses).map (Msg.rename secret π) := by
+  intro secret world'
+  refine ⟨relabel_eq_relabelBranch π signedTrees session hhonest hconsistent hheight inFork,
+    fun p hp => ?_, witnessFrame_rename secret π witnesses⟩
+  let K := witnesses.flatMap (·.seeds)
+  have hK : ∀ s, DerivableFrom K s → ¬ secret s := by
+    rintro s hder ⟨st, hst, j, c, hleaf, hout⟩
+    exact crossFork_salt_not_derivable (msgOps Commit (honestSigned signedTrees)) rfl rfl
+      (msgOps_collisionResistant Commit _) signedTrees (msgOps_eufCma signedTrees) session hhonest
+      hconsistent hheight inFork domain witnesses hwit st hst j c s hleaf hout hder
+  exact verifyProofDetail_rename secret π hπ _ _ (honestSigned_relabel secret π hπ signedTrees)
+    ⟨fun _ h p => DerivableFrom.left h p, fun _ h p => DerivableFrom.right h p⟩ hK domain p
+    (fun s hs => DerivableFrom.base (List.mem_flatMap.mpr ⟨p, hp, hs⟩))
+
+/-- **Cross-fork secrecy, two-world form.** The attacker's view in `W` (the `A` witnesses) and
+    its view in the relabelled world `W'` (the same witnesses as `W'`'s writers would produce
+    them, see `crossFork_relabelled_world`) pass exactly the same equality tests. -/
+theorem crossFork_worlds_indistinguishable [DecidableEq Commit]
+    (signedTrees : List (SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat))
+    (session : SignedTree Nat Commit (Msg Commit) SymSeed Nat Nat → Nat)
+    (hhonest : ∀ st ∈ signedTrees, ∀ idx d s, (idx, TreeLeaf.written d s) ∈ treeLeaves st.tree →
+        s = deriveSubseed SymSeed.left SymSeed.right 64 0 (.root (session st)) 0 idx)
+    (hconsistent : ∀ st₁ ∈ signedTrees, ∀ st₂ ∈ signedTrees, session st₁ = session st₂ →
+        ∀ idx c₁ s₁ c₂ s₂, (idx, TreeLeaf.written c₁ s₁) ∈ treeLeaves st₁.tree →
+          (idx, TreeLeaf.written c₂ s₂) ∈ treeLeaves st₂.tree → c₁ = c₂)
+    (hheight : ∀ st ∈ signedTrees, st.height ≤ 64)
+    (inFork : Commit → Bool) (domain : Nat)
+    (witnesses : List (PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)))
+    (hwit : ∀ p ∈ witnesses, p.seedMode = .revealed ∧
+        ∃ root rev, verifyProofDetail (msgOps Commit (honestSigned signedTrees)) domain p id =
+          some (root, rev) ∧ ∀ t ∈ rev, inFork t.2.1 = true)
+    [DecidablePred (OutsideSalt signedTrees inFork)]
+    (hπ : ∀ a b, π a = π b → a = b) (R₁ R₂ : Recipe Commit) :
+    let K := witnesses.flatMap (·.seeds)
+    let φ  := witnessFrame witnesses
+    let φ' := witnessFrame (witnesses.map (PeakProof.rename (OutsideSalt signedTrees inFork) π))
+    R₁.eval K φ = R₂.eval K φ ↔ R₁.eval K φ' = R₂.eval K φ' := by
+  intro K φ φ'
+  simp only [φ', witnessFrame_rename]
+  exact crossFork_secrecy signedTrees session hhonest hconsistent hheight inFork domain witnesses
+    hwit π hπ R₁ R₂
+
+end RelabelledWorld
+
+/-! ## 7. Non-vacuity check
 
 One session writes `10` (branch `A`) then `20` (branch `B`). The redacted `A` witness verifies
 under `msgOps`/`honestSigned`, carries only `A`'s seed, and exposes `B` only as the salted leaf
-hash `H(20 ‖ salt₁)`. (`#guard` runs the compiled evaluator: the kernel cannot reduce the
-well-founded `deriveSubseed` fast enough for `decide`.) -/
+hash `H(20 ‖ salt₁)`. Everything here is kernel-checked: `unseal` lets the kernel unfold the
+well-founded `deriveSubseed`. -/
 
 namespace CrossForkExample
 
+/-- Salt `i` of the example session, derived from root seed `7` as an honest writer would. -/
 def salt (i : Nat) : SymSeed := deriveSubseed SymSeed.left SymSeed.right 64 0 (.root 7) 0 i
 
+/-- A two-leaf tree: digest `10` at index `0` (branch `A`) and `20` at index `1` (branch `B`). -/
 def tree : DyadicTree (TreeLeaf Nat SymSeed) 1 0 :=
   buildSequenceTree (fun i => (if i = 0 then 10 else 20, salt i)) 2 1
 
+/-- The example tree, signed by author `1` in domain `0`. -/
 def st : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat where
   domain := 0
   author := 1
@@ -608,6 +1187,8 @@ def st : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat where
     simp [tree, buildSequenceTree, buildTree, treeLeaves] at h
     omega
 
+/-- The redacted witness for leaf `0`. It carries only `salt 0`, and `B`'s leaf appears only as
+  its salted hash. -/
 def witnessA : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat) where
   author      := 1
   seqId       := 0
@@ -621,10 +1202,71 @@ def witnessA : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat) where
   entries     := [10]
   signature   := .sig 1 (.signMsg 0 (.node (.leaf 10 (salt 0)) (.leaf 20 (salt 1))) 0 1)
 
-#guard ((verifyProofDetail (msgOps Nat (honestSigned [st])) 0 witnessA id).map
-  (·.2.map (·.2.1))) == some [10]
-#guard treeLeaves tree == [(0, .written 10 (salt 0)), (1, .written 20 (salt 1))]
-#guard !witnessA.seeds.contains (salt 1)
+/-- Branch `A` is the commit with digest `10`. -/
+def inForkA (c : Nat) : Bool := c == 10
+
+/-- The example tree has two written leaves: digest `10` at index `0` and digest `20` at
+  index `1`. -/
+theorem tree_leaves : treeLeaves tree = [(0, .written 10 (salt 0)), (1, .written 20 (salt 1))] := rfl
+
+unseal deriveSubseed in
+/-- The redacted witness for leaf `0` verifies and reveals only that leaf. Checked by kernel
+  evaluation. -/
+theorem witnessA_verifies :
+    verifyProofDetail (msgOps Nat (honestSigned [st])) 0 witnessA id =
+      some (.node (.leaf 10 (salt 0)) (.leaf 20 (salt 1)), [(0, 10, salt 0)]) := by
+  decide +kernel
+
+/-- The example's salts come from session root `7`, as the honest-writer hypothesis requires. -/
+theorem hhonest : ∀ st' ∈ [st], ∀ idx d s, (idx, TreeLeaf.written d s) ∈ treeLeaves st'.tree →
+    s = deriveSubseed SymSeed.left SymSeed.right 64 0 (.root ((fun _ => 7) st')) 0 idx := by
+  intro st' hst' idx d s h
+  rw [List.mem_singleton.mp hst'] at h
+  change (idx, TreeLeaf.written d s) ∈ treeLeaves tree at h
+  rw [tree_leaves] at h
+  simp only [List.mem_cons, Prod.mk.injEq, TreeLeaf.written.injEq, List.not_mem_nil, or_false] at h
+  rcases h with ⟨rfl, -, rfl⟩ | ⟨rfl, -, rfl⟩ <;> rfl
+
+/-- The example satisfies the same-sequence consistency hypothesis: trees of one session agree on
+  every digest. -/
+theorem hconsistent : ∀ st₁ ∈ [st], ∀ st₂ ∈ [st], (fun _ => 7) st₁ = (fun _ => 7) st₂ →
+    ∀ idx c₁ s₁ c₂ s₂, (idx, TreeLeaf.written c₁ s₁) ∈ treeLeaves st₁.tree →
+      (idx, TreeLeaf.written c₂ s₂) ∈ treeLeaves st₂.tree → c₁ = c₂ := by
+  intro st₁ h₁ st₂ h₂ _ idx c₁ s₁ c₂ s₂ m₁ m₂
+  rw [List.mem_singleton.mp h₁] at m₁
+  rw [List.mem_singleton.mp h₂] at m₂
+  change _ ∈ treeLeaves tree at m₁ m₂
+  rw [tree_leaves] at m₁ m₂
+  simp only [List.mem_cons, Prod.mk.injEq, TreeLeaf.written.injEq, List.not_mem_nil, or_false] at m₁ m₂
+  omega
+
+/-- **Non-vacuity, kernel-checked.** The concrete fork satisfies every hypothesis of
+    `crossFork_secrecy`, has a leaf outside `A`, and that leaf's salt stays underivable. -/
+theorem crossFork_nonvacuous :
+    (∀ st' ∈ [st], st'.height ≤ 64) ∧
+    (∀ p ∈ [witnessA], p.seedMode = .revealed ∧
+      ∃ root rev, verifyProofDetail (msgOps Nat (honestSigned [st])) 0 p id = some (root, rev) ∧
+        ∀ t ∈ rev, inForkA t.2.1 = true) ∧
+    OutsideSalt [st] inForkA (salt 1) ∧
+    ¬ DerivableFrom witnessA.seeds (salt 1) := by
+  have hheight : ∀ st' ∈ [st], st'.height ≤ 64 := by
+    intro st' h; rw [List.mem_singleton.mp h]; decide
+  have hwit : ∀ p ∈ [witnessA], p.seedMode = .revealed ∧
+      ∃ root rev, verifyProofDetail (msgOps Nat (honestSigned [st])) 0 p id = some (root, rev) ∧
+        ∀ t ∈ rev, inForkA t.2.1 = true := by
+    intro p hp
+    rw [List.mem_singleton.mp hp]
+    refine ⟨rfl, _, _, witnessA_verifies, ?_⟩
+    intro t ht; rw [List.mem_singleton.mp ht]; rfl
+  have hout : OutsideSalt [st] inForkA (salt 1) :=
+    ⟨st, List.mem_singleton_self _, 1, 20, by
+      change _ ∈ treeLeaves tree; rw [tree_leaves]; simp, rfl⟩
+  refine ⟨hheight, hwit, hout, ?_⟩
+  have := crossFork_salt_not_derivable (msgOps Nat (honestSigned [st])) rfl rfl
+    (msgOps_collisionResistant Nat _) [st] (msgOps_eufCma [st]) (fun _ => 7) hhonest hconsistent
+    hheight inForkA 0 [witnessA] hwit st (List.mem_singleton_self _) 1 20 (salt 1)
+    (by change _ ∈ treeLeaves tree; rw [tree_leaves]; simp) rfl
+  simpa using this
 
 end CrossForkExample
 
