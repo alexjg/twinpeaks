@@ -21,6 +21,10 @@
      `crossFork_worlds_indistinguishable` states the two-world form.
   5. `CrossForkExample.crossFork_nonvacuous`: a kernel-checked instance of every
      hypothesis, with a hidden `B` leaf.
+  6. `CountLeak.forks_same_header` / `CountLeak.forks_padding`: why the shape
+     must be public. Redacted fork proofs leak the pre-fork leaf count `n`,
+     because all-padding blocks hash to the public `UNWRITTEN[h]`.
+     TODO(count-hiding): see `design/cross-fork-secrecy.md`.
 
   `design/cross-fork-secrecy.md` lifts this to a random-oracle bound.
 -/
@@ -1269,5 +1273,58 @@ theorem crossFork_nonvacuous :
   simpa using this
 
 end CrossForkExample
+
+/-! ## 8. Known leak: the pre-fork leaf count
+
+TODO(count-hiding). A redacted fork proof does *not* hide the pre-fork leaf count `n`. The
+hidden run `[r, 2^H)` is emitted as one hash per aligned block. A block that is all padding
+hashes to the public constant `UNWRITTEN[h]`, so anyone can tell which hidden blocks are
+empty. `n` stays hidden only within the block that holds the boundary between written leaves
+and padding.
+
+The example forks height-3 trees to their first five leaves. For `n ∈ {5, 6, 7, 8}` the
+redacted proofs have the same header, but `n = 5` and `n = 6` are each identified exactly.
+This is why CFS treats `B`'s shape as public. `design/cross-fork-secrecy.md` sketches the
+planned fix (fixed height plus per-tree chaff for padding blocks). -/
+
+namespace CountLeak
+
+/-- Symbolic operations that accept every signature: slicing never checks it. -/
+abbrev ops := msgOps Nat (fun _ _ => true)
+
+/-- The GGM seed of block `b` in a session with root seed `7`. -/
+def seedAt (b : Peak) : SymSeed := deriveSubseed SymSeed.left SymSeed.right 64 0 (.root 7) b.h b.p
+
+/-- An honest `Prefix` proof of an `n`-leaf sequence with digests `1, …, n`. -/
+def full (n : Nat) : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat) :=
+  mkFullTreeProof 1 0 n ((cover 0 n).map seedAt) ((List.range n).map (· + 1)) (.digest 0)
+
+/-- Fork the `n`-leaf sequence to its first five leaves, redacting. -/
+def fork (n : Nat) := sliceProof ops (full n) id (· < 5) true
+
+/-- The shape a redacted fork proof shows: height, `unwritten`, first-run kind, run lengths. -/
+def forkHeader (n : Nat) : Option (Nat × Nat × Bool × List Nat) :=
+  (fork n).map fun (p, _) => (p.height, p.unwritten, p.firstHidden, p.runLengths)
+
+/-- For each hidden hash of the fork proof, whether it equals a public `UNWRITTEN[h]`. -/
+def forkPadding (n : Nat) : Option (List Bool) :=
+  (fork n).map fun (p, _) => p.hashes.map fun x => (List.range 4).any (x == unwrittenHash ops ·)
+
+unseal deriveSubseed in
+/-- The four fork proofs for `n ∈ {5, 6, 7, 8}` have the same header: `unwritten = 0` does
+  hide `n` from the header. -/
+theorem forks_same_header :
+    [5, 6, 7, 8].map forkHeader = List.replicate 4 (some (3, 0, false, [5, 3])) := by
+  decide +kernel
+
+unseal deriveSubseed in
+/-- The hidden hashes still give `n` away: comparing them with the public padding constants
+  identifies `n = 5` and `n = 6` exactly, and leaves only `{7, 8}` ambiguous. -/
+theorem forks_padding :
+    [5, 6, 7, 8].map forkPadding =
+      [some [true, true], some [false, true], some [false, false], some [false, false]] := by
+  decide +kernel
+
+end CountLeak
 
 end TwinPeaks.Impl
