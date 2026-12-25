@@ -191,7 +191,7 @@ theorem partitionRevealedRun_spec {DigestRef : Type} (keep : Nat → Bool) (pos 
     cases hk : keep pos with
     | false =>
       simp only [hk, Bool.false_eq_true, ↓reduceIte, segTotal, unitBlocks,
-        List.filter_cons, List.map_cons, List.length_cons]
+        List.filter_cons]
       refine ⟨by omega, ?_, ?_, hkept⟩
       · intro s hs
         simp only [List.mem_cons] at hs
@@ -208,7 +208,7 @@ theorem partitionRevealedRun_spec {DigestRef : Type} (keep : Nat → Bool) (pos 
           rw [hadd]; exact hkind j (by omega)
     | true =>
       simp only [hk, ↓reduceIte, segTotal, unitBlocks,
-        List.filter_cons, List.map_cons, List.length_cons]
+        List.filter_cons, List.map_cons]
       refine ⟨by omega, ?_, ?_, congrArg (r :: ·) hkept⟩
       · intro s hs
         simp only [List.mem_cons] at hs
@@ -663,7 +663,7 @@ private theorem pairwise_filter_range {α β : Type}
     have hnil : xs.filter (fun t => decide (x ≤ t.1 ∧ t.1 < x + 0)) = [] := by
       rw [List.filter_eq_nil_iff]
       intro t _; simp
-    exact ⟨by simp [hnil], (by intro _ hi; cases hi)⟩
+    exact ⟨by simp, (by intro _ hi; cases hi)⟩
   | succ c' ih =>
     rcases hall 0 (by omega) with ⟨a0, b0, hm0⟩
     simp only [Nat.add_zero] at hm0
@@ -943,7 +943,7 @@ theorem partitionInputRuns_of_parseRuns
                   have hsaltsLen' : salts.length = c := hsaltsLen
                   have hi_s : i < salts.length := by omega
                   have hi_e : i < (entries.take c).length := by omega
-                  refine ⟨(entries.take c)[i]'hi_e, salts[i]'hi_s, rfl, ?_, (by simpa using hk)⟩
+                  refine ⟨(entries.take c)[i]'hi_e, salts[i]'hi_s, rfl, ?_, (by simp)⟩
                   apply List.mem_append_left
                   rw [List.mem_map]
                   refine ⟨(⟨0, pos + i⟩, ((entries.take c)[i]'hi_e, salts[i]'hi_s)), ?_, rfl⟩
@@ -1324,7 +1324,7 @@ private theorem emitOutputRuns_and_parseRuns
                 cases h : segKindAt (pos + c) hd.1 (expandRuns true rest) with
                 | none => rfl
                 | some v => have := segKindAt_bounds (pos + c) hd.1 _ v h; omega
-              simp only [hsk_hd, hin, and_self, decide_true, hsk_tl, List.cons_append]
+              simp only [hsk_hd, hin, and_self, decide_true, hsk_tl]
               exact congrArg (hd :: ·) ihp
             · have hdec_f : decide (pos ≤ hd.1 ∧ hd.1 < pos + c) = false := decide_eq_false hin
               have hsk_eq : segKindAt pos hd.1 (expandRuns false (c :: rest)) =
@@ -1473,27 +1473,27 @@ theorem sliceProof_empty
   unfold verifyProofDetail at hver
   unfold sliceProof
   cases hhdr : headerChecksOk ops proof with
-  | false => simp [hhdr]
+  | false => simp
   | true =>
     simp only [hhdr, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at hver ⊢
     rcases headerChecksOk_unpack ops proof hhdr with ⟨_, _, _, _, hpos_rl, _, _⟩
     by_cases hskip : (!redact && !(match proof.seedMode with
         | .prefix => true | .looseStep => 2 ^ proof.height - proof.unwritten == 1 | .revealed => false)) = true
     · simp only [hskip, ↓reduceIte]
-    · simp only [hskip, ↓reduceIte]
+    · simp only [hskip]
       cases hwc : wideCoverForProof proof with
-      | none => simp [hwc]
+      | none => simp
       | some wcPair =>
         rcases wcPair with ⟨wideCover, initSeeds⟩
         simp only [hwc] at hver ⊢
         cases hpr : parseRuns ops proof.seqId resolve wideCover 0
             (expandRuns proof.firstHidden proof.runLengths) initSeeds proof.hashes proof.entries with
-        | none => simp [hpr]
+        | none => simp
         | some parsed =>
           simp only [hpr] at hver ⊢
           by_cases hrem : (!parsed.remSeeds.isEmpty || !parsed.remHashes.isEmpty || !parsed.remEntries.isEmpty) = true
           · simp [hrem] at hver
-          · simp only [hrem, ↓reduceIte] at hver ⊢
+          · simp only [hrem] at hver ⊢
             have hremE : parsed.remEntries = [] := by
               simp only [Bool.or_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff] at hrem
               exact Classical.byContradiction fun hne => hrem (Or.inr hne)
@@ -1513,7 +1513,7 @@ theorem sliceProof_empty
                   · simp only [hc, ↓reduceIte] at hver
                     injection hver with hpair
                     exact congrArg Prod.snd hpair
-                  · simp only [hc, ↓reduceIte] at hver; cases hver
+                  · simp only [hc] at hver; cases hver
             rcases partitionInputRuns_of_parseRuns ops proof.seqId resolve wideCover keep 0
                 proof.firstHidden proof.runLengths initSeeds proof.hashes proof.entries parsed
                 hpos_rl hpr hremE with ⟨segs0, outE, hpart, _, _, hout_eq, _, _, _, _⟩
@@ -1594,7 +1594,7 @@ theorem sliceProof_verifies
               dsimp only at hver
               by_cases hcond : (topH == proof.height &&
                   ops.verify proof.author (ops.hashSign domain r proof.seqId proof.height) proof.signature) = true
-              · simp only [hcond, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hver
+              · simp only [hcond, ↓reduceIte] at hver
                 rcases hver with ⟨rfl, rfl⟩
                 simp only [Bool.and_eq_true, beq_iff_eq] at hcond
                 rcases hcond with ⟨rfl, hsig_ok⟩
@@ -1722,7 +1722,7 @@ theorem sliceProof_verifies
                     by_cases hlen_s : (proof.seeds.length == (peaks n).length) = true
                     · simp only [n, hlen_s, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hwc
                       exact ⟨hwc.1.symm, beq_iff_eq.mp hlen_s⟩
-                    · simp only [n, hlen_s, ↓reduceIte] at hwc; cases hwc
+                    · simp only [n, hlen_s] at hwc; cases hwc
                   · unfold wideCoverForProof at hwc
                     rw [hls] at hwc
                     cases hss : proof.seeds with
@@ -1742,8 +1742,8 @@ theorem sliceProof_verifies
                             have hp1 : peaks 1 = [⟨0, 0⟩] := peaks_pow2 0
                             have hs1 : stepBlock 1 = ⟨0, 0⟩ := by unfold stepBlock; rw [stepHeight.eq_def]; simp
                             rw [hp1, hs1]
-                          rw [hpk1, ← hwc.1]; simp [hss, n, List.zip_cons_cons]
-                        · simp only [n, hcs, ↓reduceIte] at hwc; cases hwc
+                          rw [hpk1, ← hwc.1]; simp [n, List.zip_cons_cons]
+                        · simp only [n, hcs] at hwc; cases hwc
                 -- Now establish `hwc_salt` for `redact = false`: every `b ⊆ anc ∈ parsed.revealedCover`
                 -- inside `[0, n)` derives the exact same salt from `(peaks n).zip proof.seeds`!
                 have hwc_salt : ∀ wc, wideCoverOut = some wc →

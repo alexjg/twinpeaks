@@ -378,7 +378,7 @@ private theorem peaks_succ_decomp (k : Nat) :
       rcases iht (fun b hb => hns b (List.mem_cons_of_mem _ hb)) with ⟨heqR, hkeptR, hvtR⟩
       rcases hns b0 (List.mem_cons_self ..) with hleft | hright
       · have hnotR : ¬ (sb.p ≤ b0.p) := by have := b0.size_pos; dsimp [Peak.endExcl] at hleft; omega
-        simp only [List.filter_cons, hleft, decide_true, hnotR, decide_false, List.cons_append]
+        simp only [List.filter_cons, hleft, decide_true, hnotR, decide_false]
         refine ⟨congrArg (b0 :: ·) heqR, ?_, fun h1 h2 => ?_⟩
         · intro b hb
           rcases List.mem_cons.mp hb with rfl | h
@@ -400,7 +400,7 @@ private theorem peaks_succ_decomp (k : Nat) :
           rw [List.filter_eq_nil_iff]; intro b hb; simp [(hall_R b hb).1]
         have hmerg_all : rest0.filter (fun b => decide (sb.p ≤ b.p)) = rest0 := by
           rw [List.filter_eq_self]; intro b hb; simp [(hall_R b hb).2]
-        simp only [List.filter_cons, hnotL, decide_false, hright, decide_true, hkept_nil, hmerg_all, List.nil_append]
+        simp only [List.filter_cons, hnotL, decide_false, hright, decide_true, hkept_nil, hmerg_all]
         refine ⟨rfl, (by intro _ h; cases h), fun h1 h2 => ?_⟩
         have heq_p : sb.p = p1 := by omega
         subst heq_p
@@ -606,7 +606,7 @@ private theorem pairwise_mem_sublist {Commit Seed : Type} (n : Nat)
       · -- `y = (x.1, (x.2.1, x.2.2))`!
         rw [← hxy]
         simp only [List.filterMap_cons, List.map_cons, leafWrittenEntry, hx_lt, ↓reduceIte]
-        apply List.Sublist.cons₂
+        apply List.Sublist.cons_cons
         rcases List.pairwise_cons.mp hpx with ⟨hxrel, hpx_tl⟩
         apply ihy xtl hpx_tl
         intro t ht
@@ -857,7 +857,7 @@ theorem twinPeaks_unforgeable
                     by_cases hc : (hd.1 == proof.height &&
                         ops.verify proof.author (ops.hashSign domain hd.2 proof.seqId proof.height) proof.signature) = true
                     · simp only [hc, ↓reduceIte] at hver; injection hver with hp; exact congrArg Prod.snd hp
-                    · simp only [hc, ↓reduceIte] at hver; cases hver
+                    · simp only [hc] at hver; cases hver
               intro hnil; rw [hrev_eq, hnil] at hme; exact he_ne hme.symm
     have hrev_pw : rev.Pairwise (fun a b => a.1 < b.1) := by
       unfold verifyProofDetail at hver
@@ -892,7 +892,7 @@ theorem twinPeaks_unforgeable
                     rw [← hrev_eq]
                     exact (parseRuns_revealed_spec ops proof.seqId id wcP.1 0 (expandRuns proof.firstHidden proof.runLengths)
                       wcP.2 proof.hashes proof.entries parsed hpr).2.1
-                  · simp only [hc, ↓reduceIte] at hver; cases hver
+                  · simp only [hc] at hver; cases hver
     refine ⟨by intro h; exact hrev_ne (List.map_eq_nil_iff.mp h),
       signedTreeToBatch st, List.mem_map.mpr ⟨st, hst_mem, rfl⟩, hdom, hauth_st, ?_⟩
     exact pairwise_mem_sublist st.n rev (treeLeaves st.tree) hrev_pw (treeLeaves_pairwise st.tree).1
@@ -1179,7 +1179,7 @@ theorem twinPeaks_in_order_compacts (hlawful : LawfulCrypto ops) :
           change (match feedBlocks ops.hashNode [] (mergedF.map (fun e => (e.peak.h, e.root)) ++ [(0, ops.hashLeaf c saltK (ops.hashSeq seed))]) with
             | _ => _) = _
           rw [hfold_sb]
-          simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+          dsimp only
           have hproof_h : proof.height = h := by simp [proof, stepRes, writerSignStep, mkLooseTreeProof, h, n, k]
           have hproof_uw : proof.unwritten = 2 ^ h - n := by simp [proof, stepRes, writerSignStep, mkLooseTreeProof, h, n, k]
           have hproof_pad : proof.pad = mkPad (2 ^ h - n) pad := by
@@ -1445,7 +1445,7 @@ theorem twinPeaks_compact_single :
                         · simp only [hc, ↓reduceIte] at hv; injection hv with hp
                           have hrev_eq : parsed.revealed = rev := congrArg Prod.snd hp
                           rw [← hrev_eq]; exact h1
-                        · simp only [hc, ↓reduceIte] at hv; cases hv
+                        · simp only [hc] at hv; cases hv
           simp [fp, mkFullTreeProof, hme]
       refine ⟨?_, ?_, fun _ => rfl⟩
       · have hcons := Spec.Scheme.AuthenticatesAll.cons hauth_fp Spec.Scheme.AuthenticatesAll.nil
@@ -1505,7 +1505,7 @@ theorem twinPeaks_slice_empty :
                     rw [← hrev_eq]
                     exact ⟨extractIndexedEntries_eq_parseRuns ops proof.seqId wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr,
                            (parseRuns_revealed_spec ops proof.seqId id wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr).2.1⟩
-                  · simp only [hc, ↓reduceIte] at hver; cases hver
+                  · simp only [hc] at hver; cases hver
     let keepIdx := fun idx => match (extractIndexedEntries 0 (expandRuns proof.firstHidden proof.runLengths) proof.entries).find? (fun p => p.1 == idx) with
       | some (_, c) => keep c | none => false
     have hfilt_eq : rev.filter (fun t => keepIdx t.1) = [] := by
@@ -1575,7 +1575,7 @@ theorem twinPeaks_slice_complete :
                     rw [← hrev_eq]
                     exact ⟨extractIndexedEntries_eq_parseRuns ops proof.seqId wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr,
                            (parseRuns_revealed_spec ops proof.seqId id wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr).2.1⟩
-                  · simp only [hc, ↓reduceIte] at hver; cases hver
+                  · simp only [hc] at hver; cases hver
     let keepIdx := fun idx => match (extractIndexedEntries 0 (expandRuns proof.firstHidden proof.runLengths) proof.entries).find? (fun p => p.1 == idx) with
       | some (_, c) => keep c | none => false
     have hcongr : rev.filter (fun t => keepIdx t.1) = rev.filter (fun t => keep t.2.1) := by
@@ -1758,7 +1758,7 @@ theorem twinPeaks_boundary_split_reunites :
                         have hrev_eq : parsed.revealed = rev := congrArg Prod.snd hp
                         rw [← hrev_eq]
                         have := congrArg List.length hme; rw [List.length_map, he1] at this; exact this
-                      · simp only [hc, ↓reduceIte] at hver; cases hver
+                      · simp only [hc] at hver; cases hver
         cases hrev_case : rev with
         | nil => rw [hrev_case] at hlen1; simp at hlen1
         | cons t tl =>
@@ -1802,11 +1802,11 @@ theorem twinPeaks_boundary_split_reunites :
                                 have hrev_eq : parsed.revealed = [t] := congrArg Prod.snd hp
                                 have h1 := extractIndexedEntries_eq_parseRuns ops proof.seqId wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr
                                 rw [hrev_eq] at h1; exact h1
-                              · simp only [hcd, ↓reduceIte] at hver; cases hver
+                              · simp only [hcd] at hver; cases hver
                 let keepIdx := fun idx => match (extractIndexedEntries 0 (expandRuns proof.firstHidden proof.runLengths) proof.entries).find? (fun p => p.1 == idx) with
                   | some (_, c) => !inLeft c | none => false
                 have hki_nil : [t].filter (fun x => keepIdx x.1) = [] := by
-                  simp [keepIdx, hidx1, List.find?, hc]
+                  simp [keepIdx, hidx1, hc]
                 change (sliceProof ops proof id keepIdx false).map Prod.fst = none
                 rw [sliceProof_empty ops domain proof id keepIdx _ root [t] hver hki_nil]; rfl
               rw [hnone] at hright; cases hright
@@ -1845,11 +1845,11 @@ theorem twinPeaks_boundary_split_reunites :
                                 have hrev_eq : parsed.revealed = [t] := congrArg Prod.snd hp
                                 have h1 := extractIndexedEntries_eq_parseRuns ops proof.seqId wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr
                                 rw [hrev_eq] at h1; exact h1
-                              · simp only [hcd, ↓reduceIte] at hver; cases hver
+                              · simp only [hcd] at hver; cases hver
                 let keepIdx := fun idx => match (extractIndexedEntries 0 (expandRuns proof.firstHidden proof.runLengths) proof.entries).find? (fun p => p.1 == idx) with
                   | some (_, c) => inLeft c | none => false
                 have hki_nil : [t].filter (fun x => keepIdx x.1) = [] := by
-                  simp [keepIdx, hidx1, List.find?, hc]
+                  simp [keepIdx, hidx1, hc]
                 change (sliceProof ops proof id keepIdx false).map Prod.fst = none
                 rw [sliceProof_empty ops domain proof id keepIdx _ root [t] hver hki_nil]; rfl
               rw [hnone] at hleft; cases hleft
@@ -1896,7 +1896,7 @@ theorem twinPeaks_boundary_split_reunites :
                     by_cases hcd : (hd.1 == proof.height &&
                         ops.verify proof.author (ops.hashSign domain hd.2 proof.seqId proof.height) proof.signature) = true
                     · simp only [hcd, ↓reduceIte] at hver; injection hver with hp; exact congrArg Prod.snd hp
-                    · simp only [hcd, ↓reduceIte] at hver; cases hver
+                    · simp only [hcd] at hver; cases hver
               have hme := parseRuns_revealed_entries ops proof.seqId id wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr hremE
               rw [hrev_eq, hcomm_eq] at hme
               have hpw := (parseRuns_revealed_spec ops proof.seqId id wcP.1 0 _ wcP.2 proof.hashes proof.entries parsed hpr).2.1
@@ -2027,7 +2027,7 @@ theorem twinPeaks_boundary_split_reunites :
               rw [hfm, hfh, hfu, hfsd] at hwc
               by_cases hlp : (proof.seeds.length == (peaks n).length) = true
               · simp only [n, hlp, ↓reduceIte, Option.some.injEq] at hwc; exact hwc.symm
-              · simp only [n, hlp, ↓reduceIte] at hwc; cases hwc
+              · simp only [n, hlp] at hwc; cases hwc
             rw [hwc, hwc_eq] at hvs; dsimp only at hvs
             cases hpr : parseRuns ops proof.seqId id (some ((peaks n).zip proof.seeds)) 0
                 (expandRuns sl'.firstHidden sl'.runLengths) [] sl'.hashes sl'.entries with
@@ -2050,7 +2050,7 @@ theorem twinPeaks_boundary_split_reunites :
                         ops.verify sl'.author (ops.hashSign domain hd.2 proof.seqId sl'.height) sl'.signature) = true
                     · simp only [hcd, ↓reduceIte] at hvs; injection hvs with hp
                       exact ⟨parsed, rfl, (congrArg Prod.snd hp).trans hcongr⟩
-                    · simp only [hcd, ↓reduceIte] at hvs; cases hvs
+                    · simp only [hcd] at hvs; cases hvs
     rcases hslice_info inLeft leftProof hleft with ⟨hLa, hLs, hLh, hLu, hLm, hLsd, hLsig, hLpad, rL, hprL, hrevL⟩
     rcases hslice_info (fun c => !inLeft c) rightProof hright with ⟨hRa, hRs, hRh, hRu, hRm, hRsd, hRsig, hRpad, rR, hprR, hrevR⟩
     have hreun : reuniteSlices ops leftProof rightProof = some proof := by
@@ -2074,8 +2074,8 @@ theorem twinPeaks_boundary_split_reunites :
         have hin_comb : (i, commits[i]'(by omega), s) ∈ combined := by
           dsimp only [combined]; rw [hrevL, hrevR, List.mem_append, List.mem_filter, List.mem_filter]
           cases hc : inLeft (commits[i]'(by omega)) with
-          | true => exact Or.inl ⟨hms, by simpa using hc⟩
-          | false => exact Or.inr ⟨hms, by simp [hc]⟩
+          | true => exact Or.inl ⟨hms, by simp⟩
+          | false => exact Or.inr ⟨hms, by simp⟩
         have hsub_rev : ∀ t ∈ combined, t ∈ rev := by
           intro t ht; dsimp only [combined] at ht; rw [hrevL, hrevR, List.mem_append] at ht
           rcases ht with h1 | h2
@@ -2594,7 +2594,7 @@ theorem twinPeaks_redaction_confidential {Domain Commit Hash SeqId PubKey PrivKe
                     by_cases hc : (hd.1 == proof.height &&
                         ops.verify proof.author (ops.hashSign domain hd.2 proof.seqId proof.height) proof.signature) = true
                     · simp only [hc, ↓reduceIte] at hver; injection hver with hp; exact congrArg Prod.snd hp
-                    · simp only [hc, ↓reduceIte] at hver; cases hver
+                    · simp only [hc] at hver; cases hver
               have hcov_sp := (parseRuns_revealed_spec ops proof.seqId id none 0 (expandRuns proof.firstHidden proof.runLengths)
                 proof.seeds proof.hashes proof.entries parsed hpr).2.2
               intro s hs
@@ -2645,7 +2645,7 @@ theorem twinPeaks_redaction_confidential {Domain Commit Hash SeqId PubKey PrivKe
                   intro p₀ x₁ x₂ h0
                   rw [deriveSubseed.eq_def (hAnc := c' + 1), deriveSubseed.eq_def (hAnc := c' + 1)] at h0
                   have hlt : p₀ < p₀ + 2 ^ c' := by have := Nat.two_pow_pos c'; omega
-                  simp only [Nat.not_succ_le_zero, ↓reduceIte, Nat.add_sub_cancel, hlt] at h0
+                  simp only [↓reduceIte, Nat.add_sub_cancel, hlt] at h0
                   have hleft_eq := ihd p₀ _ _ h0
                   injection hleft_eq
               have hs_canon := hder_inj b.h b.p s (deriveSubseed SymSeed.left SymSeed.right proof.seqId 64 0 rootSeed b.h b.p)
