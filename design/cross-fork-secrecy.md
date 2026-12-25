@@ -1,6 +1,6 @@
 # Cross-fork secrecy
 
-A peer that holds every redacted witness for one branch `A` of a forked
+A peer that holds every fork witness for one branch `A` of a forked
 history learns nothing about the _contents_ of the other branch `B`. Commit
 contents often have low entropy (short text edits, small counters), so we
 assume the adversary can enumerate every candidate digest. The 128-bit leaf
@@ -31,12 +31,16 @@ adversary `𝒜`.
 2. The challenger flips a bit `b`. For each sequence it samples a fresh
    uniform `K_root` (§3.1). It builds every tree with `B`'s leaves set by `Bᵇ`
    and signs each root.
-3. `𝒜` adaptively asks for redacted witnesses (§8.3 step 3) for sets of leaves
-   inside `A`. It also gets every `seq_id` and verifying key.
+3. `𝒜` adaptively asks for fork witnesses for sets of leaves inside `A`. It also
+   gets every `seq_id` and verifying key. A fork witness is one of:
+   - a redacted proof (§8.3 step 3);
+   - an unredacted proof kept verbatim (§8.3 step 1), if every leaf in its
+     `[0, n)` is inside `A`, hidden leaves included.
 4. `𝒜` outputs a guess `b'`. Its advantage is `|Pr[b' = b] − 1/2|`.
 
 Writers are honest and never leak `K_root` (§6.4). `𝒜` is passive: it chooses
-the history and the queries, but it never corrupts a writer.
+the history and the queries, but it never corrupts a writer. Verbatim witnesses
+carry the seeds their writer produced.
 
 ## Symbolic result (Lean)
 
@@ -44,15 +48,17 @@ The model treats hashes as free constructors and GGM children as free terms.
 Signatures verify only on messages that an honest writer signed. Under that
 model, EUF-CMA is _proved_ (`msgOps_eufCma`), not assumed.
 
-| Theorem                                 | Statement                                                                                                                                                                                                                                                    |
-|-----------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| `redacted_seeds_structure`              | Each seed in a redacted witness is the GGM node of an aligned block, and the witness reveals every leaf of that block.                                                                                                                                       |
-| `crossFork_salt_not_derivable`          | The seeds of _all_ `A` witnesses, from any number of sequences, derive no salt of any leaf outside `A`.                                                                                                                                                      |
-| `crossFork_secrecy`                     | Every equality test the adversary can compute from the witnesses has the same outcome when the contents of every leaf outside `A` are relabelled by any injective `π`.                                                                                       |
-| `crossFork_relabelled_world`            | The relabelled frame is exactly the frame of honest `A` witnesses in the world `W'` where `B` holds the `π`-relabelled contents. `W'` differs from `W` only in `B`'s contents, and each relabelled witness verifies in `W'` and reveals the same `A` leaves. |
-| `crossFork_worlds_indistinguishable`    | The adversary's views in `W` and `W'` pass exactly the same equality tests.                                                                                                                                                                                  |
-| `CrossForkExample.crossFork_nonvacuous` | A concrete fork satisfies every hypothesis and has a hidden `B` leaf. Checked by the kernel.                                                                                                                                                                 |
-| `CountLeak.forks_padding`               | Counterexample to hiding the count: redacted forks with the same header still reveal `n`. Checked by the kernel. See the TODO below.                                                                                                                         |
+| Theorem                                        | Statement                                                                                                                                                                                                                                                    |
+|------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `redacted_seeds_structure`                     | Each seed in a redacted witness is the GGM node of an aligned block, and the witness reveals every leaf of that block.                                                                                                                                       |
+| `VerbatimInside.seedInside`                    | Each seed in a verbatim `Prefix` or `LooseStep` witness is the GGM node of an aligned block of written `A` leaves.                                                                                                                                           |
+| `crossFork_salt_not_derivable`                 | The seeds of _all_ `A` witnesses, redacted or verbatim, from any number of sequences, derive no salt of any leaf outside `A`.                                                                                                                                |
+| `crossFork_secrecy`                            | Every equality test the adversary can compute from the witnesses has the same outcome when the contents of every leaf outside `A` are relabelled by any injective `π`.                                                                                       |
+| `crossFork_relabelled_world`                   | The relabelled frame is exactly the frame of honest `A` witnesses in the world `W'` where `B` holds the `π`-relabelled contents. `W'` differs from `W` only in `B`'s contents, and each relabelled witness verifies in `W'` and reveals the same `A` leaves. |
+| `crossFork_worlds_indistinguishable`           | The adversary's views in `W` and `W'` pass exactly the same equality tests.                                                                                                                                                                                  |
+| `CrossForkExample.crossFork_nonvacuous`        | A concrete fork with one witness of each seed mode satisfies every hypothesis and has a hidden `B` leaf. Checked by the kernel.                                                                                                                              |
+| `CrossForkExample.prefix_seed_unauthenticated` | Counterexample: without the honest-seeds hypothesis below, a verifying `Prefix` witness can carry a `B` salt. Checked by the kernel.                                                                                                                         |
+| `CountLeak.forks_padding`                      | Counterexample to hiding the count: redacted forks with the same header still reveal `n`. Checked by the kernel. See the TODO below.                                                                                                                         |
 
 All theorems depend only on `propext`, `Classical.choice` and `Quot.sound`. The `CountLeak` theorems need only `propext` and `Quot.sound`.
 
@@ -63,6 +69,10 @@ The honest-writer hypotheses are:
 - Trees of the same sequence agree on the digest at every index. A sequence is
   append-only, so its trees are prefixes of each other.
 - Every height is at most 64.
+- A verbatim witness carries its writer's own cover seeds. Verification cannot
+  check this: a `Prefix` proof may hide a whole cover block, and then nothing
+  binds that block's seed. The seeds of redacted witnesses need no such
+  hypothesis, because each one derives a revealed leaf's salt.
 
 ## Computational argument
 
@@ -275,22 +285,17 @@ are statically equivalent.
   sequence is exposed. This protocol has no post-compromise healing. In
   practice the writer's device also holds `B`'s commits in plaintext, so the
   salts matter only after `B` is discarded. §6.3 drops the old `K_root` only
-  when the next own digest is written, so a key can stay in memory after a
-  fork. TODO: zeroize, at fork time, every writer whose sequence has leaves
-  outside `D`.
+  when the next own digest is written, so §8.3 also requires a fork to retire
+  every writer whose sequence has leaves outside `D`, and to erase its `K_root`.
 - **The standard model.** A proof without random oracles would need a secret
   value in the _key_ position. One option is `BLAKE3_KEYED(seed, tag || BE1(c)
   || BE8(p))` for the GGM children, which turns the GGM theorem into a PRF
   reduction. The leaf hash would also need to hide its digest without a random
   oracle, for example by keying the leaf hash with the salt. That is a change
   to the wire format, so it is listed here but not proposed.
-- **Proofs that are not redacted.** The Lean theorems assume
-  `seed_mode = Revealed`, as §8.3 step 3 produces. There are two other cases:
-  - An unredacted proof that reaches into `B` breaks CFS outright: its
-    `cover(0, n)` seeds derive every salt. §8.3 forbids sharing one.
-  - §8.3 step 1 keeps a proof verbatim when its whole sequence lies inside
-    `D`. CFS should still hold. TODO: prove it by extending
-    `redacted_seeds_structure` to `Prefix` and `LooseStep` seeds. The
-    relabelling half already covers those modes.
+- **Unredacted proofs that reach into `B`.** These break CFS outright: their
+  `cover(0, n)` seeds derive every salt. §8.3 forbids sharing one. A proof
+  reaches into `B` if _any_ leaf in its `[0, n)` is in `B`, even when every leaf
+  it reveals is in `A`.
 - **Side channels.** Proof sizes, timing and host indexes (§9) are out of
   scope.

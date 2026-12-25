@@ -12,15 +12,18 @@
 
   1. `redacted_seeds_structure`: every seed carried by a redacted witness is the
      GGM node of an aligned block whose leaves are *all* revealed by it.
+     `VerbatimInside.seedInside` is the counterpart for witnesses kept verbatim.
   2. `crossFork_salt_not_derivable`: the union of the seeds of *all* `A`
-     witnesses (any number, any sessions) derives no salt of any leaf outside `A`.
+     witnesses (`ForkWitness`: redacted or verbatim, any number, any sessions)
+     derives no salt of any leaf outside `A`.
   3. `crossFork_secrecy`: symbolic static equivalence. No equality test over the
      witnesses changes when `B`'s contents are relabelled.
   4. `crossFork_relabelled_world`: the relabelled frame is exactly the frame of
      honest `A` witnesses in the world where `B` holds relabelled contents, and
      `crossFork_worlds_indistinguishable` states the two-world form.
   5. `CrossForkExample.crossFork_nonvacuous`: a kernel-checked instance of every
-     hypothesis, with a hidden `B` leaf.
+     hypothesis and every seed mode, with a hidden `B` leaf.
+     `prefix_seed_unauthenticated` shows why verbatim seeds must be assumed honest.
   6. `CountLeak.forks_same_header` / `CountLeak.forks_padding`: why the shape
      must be public. Redacted fork proofs leak the pre-fork leaf count `n`,
      because all-padding blocks hash to the public `UNWRITTEN[h]`.
@@ -235,12 +238,124 @@ theorem redacted_seeds_structure {Domain Commit Hash SeqId PubKey PrivKey Sig : 
         exact ⟨b, hbh64, hbal, hbe64, hcovers,
           hder_inj b.h b.p s _ (hs_eq_target.trans htrans_bp.symm)⟩
 
-/-! ## 3. Cross-fork salt secrecy -/
+/-! ## 3. Witnesses a fork may keep -/
+
+section ForkWitness
+
+variable {Domain Commit Hash SeqId PubKey PrivKey Sig : Type}
+
+/-- Blocks whose GGM seeds an unredacted proof of `n` leaves carries (spec §4.1): `cover(0, n)`
+    for `Prefix`, `step_block(n)` for `LooseStep`. -/
+def unredactedCover (p : PeakProof PubKey SeqId SymSeed Hash Commit Sig) : List Peak :=
+  let n := 2 ^ p.height - p.unwritten
+  match p.seedMode with
+  | .revealed  => []
+  | .prefix    => peaks n
+  | .looseStep => [stepBlock n]
+
+/-- `p` may be kept *verbatim* by a fork to branch `A` (spec §8.3 step 1): it lies wholly inside
+    `A`. `st` is the tree it was cut from and `rootSeed` that tree's session root.
+
+    - `seeds_honest` is a real assumption. Verification never looks at a cover seed whose block
+      reveals no leaf, so a verifying `Prefix` proof can carry any seed there
+      (`CrossForkExample.prefix_seed_unauthenticated`).
+    - `inside` covers the hidden leaves too, because the cover seeds derive their salts. -/
+structure VerbatimInside (rootSeed : SymSeed) (inFork : Commit → Bool)
+    (st : SignedTree Domain Commit Hash SymSeed SeqId PubKey)
+    (p : PeakProof PubKey SeqId SymSeed Hash Commit Sig) : Prop where
+  seeds_honest : p.seeds = (unredactedCover p).map fun b =>
+    deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed b.h b.p
+  inside : ∀ i < 2 ^ p.height - p.unwritten,
+    ∃ c salt, (i, TreeLeaf.written c salt) ∈ treeLeaves st.tree ∧ inFork c = true
+
+/-- A witness that a fork to branch `A` may hand out (spec §8.3): it verifies, it reveals only
+    commits of `A`, and it is either redacted or wholly inside `A`. -/
+def ForkWitness (ops : CryptoOps Domain Commit Hash SymSeed SeqId PubKey PrivKey Sig)
+    (signedTrees : List (SignedTree Domain Commit Hash SymSeed SeqId PubKey))
+    (session : SignedTree Domain Commit Hash SymSeed SeqId PubKey → Nat)
+    (inFork : Commit → Bool) (domain : Domain)
+    (p : PeakProof PubKey SeqId SymSeed Hash Commit Sig) : Prop :=
+  (∃ root rev, verifyProofDetail ops domain p id = some (root, rev) ∧
+    ∀ t ∈ rev, inFork t.2.1 = true) ∧
+  (p.seedMode = .revealed ∨
+    ∃ st ∈ signedTrees, VerbatimInside (.root (session st)) inFork st p)
+
+/-- `s` is the honest GGM node of an aligned block of `st`, and every leaf of that block is a
+    written leaf of branch `A`. -/
+def SeedInside (rootSeed : SymSeed) (inFork : Commit → Bool)
+    (st : SignedTree Domain Commit Hash SymSeed SeqId PubKey) (s : SymSeed) : Prop :=
+  ∃ b : Peak, b.Aligned ∧ b.endExcl ≤ 2 ^ 64 ∧
+    (∀ i, b.ContainsIndex i →
+      ∃ c salt, (i, TreeLeaf.written c salt) ∈ treeLeaves st.tree ∧ inFork c = true) ∧
+    s = deriveSubseed SymSeed.left SymSeed.right 64 0 rootSeed b.h b.p
+
+/-- Every block of an unredacted proof's cover is aligned and stays inside `[0, n)`. -/
+theorem unredactedCover_bounds (p : PeakProof PubKey SeqId SymSeed Hash Commit Sig)
+    (hn : 1 ≤ 2 ^ p.height - p.unwritten) :
+    ∀ b ∈ unredactedCover p, b.Aligned ∧ b.endExcl ≤ 2 ^ p.height - p.unwritten := by
+  intro b hb
+  unfold unredactedCover at hb
+  dsimp only at hb
+  split at hb
+  · cases hb
+  · have := (cover_validTiling 0 _).mem_bounds hb
+    exact ⟨this.1, by omega⟩
+  · rw [List.mem_singleton.mp hb]
+    exact ⟨stepBlock_aligned _ hn, Nat.le_of_eq (stepBlock_endExcl _ hn)⟩
+
+/-- Every seed of a witness wholly inside `A` covers only written leaves of `A`. -/
+theorem VerbatimInside.seedInside {rootSeed : SymSeed} {inFork : Commit → Bool}
+    {st : SignedTree Domain Commit Hash SymSeed SeqId PubKey}
+    {p : PeakProof PubKey SeqId SymSeed Hash Commit Sig}
+    (h : VerbatimInside rootSeed inFork st p) (hh : p.height < 64)
+    (huw : p.unwritten < 2 ^ p.height) :
+    ∀ s ∈ p.seeds, SeedInside rootSeed inFork st s := by
+  intro s hs
+  rw [h.seeds_honest] at hs
+  rcases List.mem_map.mp hs with ⟨b, hb, rfl⟩
+  rcases unredactedCover_bounds p (by omega) b hb with ⟨hal, hend⟩
+  have hpow : 2 ^ p.height ≤ 2 ^ 64 := Nat.pow_le_pow_right (by omega) (by omega)
+  exact ⟨b, hal, by omega, fun i hi => h.inside i (Nat.lt_of_lt_of_le hi.2 hend), rfl⟩
+
+/-- Every seed of a fork witness, redacted or verbatim, covers only written leaves of `A` in some
+    honestly signed tree. -/
+theorem ForkWitness.seedInside
+    {ops : CryptoOps Domain Commit Hash SymSeed SeqId PubKey PrivKey Sig}
+    (hggmL : ops.ggmLeft = SymSeed.left) (hggmR : ops.ggmRight = SymSeed.right)
+    (hcr : CollisionResistant ops)
+    {signedTrees : List (SignedTree Domain Commit Hash SymSeed SeqId PubKey)}
+    (heuf : EufCma ops signedTrees)
+    {session : SignedTree Domain Commit Hash SymSeed SeqId PubKey → Nat}
+    (hhonest : ∀ st ∈ signedTrees, ∀ idx d s, (idx, TreeLeaf.written d s) ∈ treeLeaves st.tree →
+        s = deriveSubseed ops.ggmLeft ops.ggmRight 64 0 (.root (session st)) 0 idx)
+    {inFork : Commit → Bool} {domain : Domain}
+    {p : PeakProof PubKey SeqId SymSeed Hash Commit Sig}
+    (hw : ForkWitness ops signedTrees session inFork domain p) :
+    ∀ s ∈ p.seeds, ∃ st ∈ signedTrees, SeedInside (.root (session st)) inFork st s := by
+  intro s hs
+  rcases hw with ⟨⟨root, rev, hver, hrevA⟩, hrm | ⟨st, hst, hin⟩⟩
+  · rcases verifyProof_sound ops hcr signedTrees heuf domain p id root rev hver with
+      ⟨st, hst, _, _, _, _, _, hrev_in⟩
+    rcases redacted_seeds_structure ops hggmL hggmR domain p root rev hver hrm st
+        (.root (session st)) (hhonest st hst) hrev_in s hs with ⟨b, _, hal, hend, hcov, rfl⟩
+    refine ⟨st, hst, b, hal, hend, fun i hi => ?_, rfl⟩
+    rcases hcov i hi with ⟨r, salt, hmem⟩
+    exact ⟨r, salt, (hrev_in i r salt hmem).2, hrevA _ hmem⟩
+  · have hhdr : headerChecksOk ops p = true := by
+      cases h : headerChecksOk ops p with
+      | true => rfl
+      | false => simp [verifyProofDetail, h] at hver
+    rcases headerChecksOk_unpack ops p hhdr with ⟨_, hh, huw, _⟩
+    exact ⟨st, hst, hin.seedInside hh huw s hs⟩
+
+end ForkWitness
+
+/-! ## 4. Cross-fork salt secrecy -/
 
 /-- **Cross-Fork Salt Secrecy.**
-    Let `witnesses` be *any* collection of verifying redacted proofs whose revealed commits all
-    lie in branch `A` (`inFork`). Then the union of *all* their seeds derives the salt of **no**
-    written leaf outside `A`, in any honestly signed tree, in any session.
+    Let `witnesses` be *any* collection of fork witnesses for branch `A` (`inFork`), redacted or
+    kept verbatim. Then the union of *all* their seeds derives the salt of **no** written leaf
+    outside `A`, in any honestly signed tree, in any session.
 
     Assumptions on the honest writer:
     - `hhonest`: each tree's salts come from its session root `SymSeed.root (session st)`;
@@ -263,21 +378,15 @@ theorem crossFork_salt_not_derivable {Domain Commit Hash SeqId PubKey PrivKey Si
     (hheight : ∀ st ∈ signedTrees, st.height ≤ 64)
     (inFork : Commit → Bool) (domain : Domain)
     (witnesses : List (PeakProof PubKey SeqId SymSeed Hash Commit Sig))
-    (hwit : ∀ p ∈ witnesses, p.seedMode = .revealed ∧
-        ∃ root rev, verifyProofDetail ops domain p id = some (root, rev) ∧
-          ∀ t ∈ rev, inFork t.2.1 = true) :
+    (hwit : ∀ p ∈ witnesses, ForkWitness ops signedTrees session inFork domain p) :
     ∀ st ∈ signedTrees, ∀ j c s, (j, TreeLeaf.written c s) ∈ treeLeaves st.tree →
       inFork c = false → ¬ DerivableFrom (witnesses.flatMap (·.seeds)) s := by
   intro st hst j c s hleaf hout hder
   rw [derivableFrom_iff_descendant] at hder
   rcases hder with ⟨s', hs'_mem, hdesc⟩
   rcases List.mem_flatMap.mp hs'_mem with ⟨p, hp, hs'p⟩
-  rcases hwit p hp with ⟨hrm, root, rev, hver, hrevA⟩
-  rcases verifyProof_sound ops hcr signedTrees heuf domain p id root rev hver with
-    ⟨stp, hstp, _, _, _, _, _, hrev_in⟩
-  rcases redacted_seeds_structure ops hggmL hggmR domain p root rev hver hrm stp
-      (.root (session stp)) (hhonest stp hstp) hrev_in s' hs'p with
-    ⟨b, _, hbal, hbe64, hcov, rfl⟩
+  rcases (hwit p hp).seedInside hggmL hggmR hcr heuf hhonest s' hs'p with
+    ⟨stp, hstp, b, hbal, hbe64, hcov, rfl⟩
   have hs_eq := hhonest st hst j c s hleaf
   rw [hggmL, hggmR] at hs_eq
   subst hs_eq
@@ -286,9 +395,8 @@ theorem crossFork_salt_not_derivable {Domain Commit Hash SeqId PubKey PrivKey Si
     rw [deriveSubseed_rootId, deriveSubseed_rootId] at this
     simpa [SymSeed.rootId] using this
   by_cases hbj : b.ContainsIndex j
-  · rcases hcov j hbj with ⟨r, salt, hmem⟩
-    have hc_eq := hconsistent st hst stp hstp hsess j c _ r salt hleaf (hrev_in j r salt hmem).2
-    have hin := hrevA _ hmem
+  · rcases hcov j hbj with ⟨r, salt, hmem, hin⟩
+    have hc_eq := hconsistent st hst stp hstp hsess j c _ r salt hleaf hmem
     subst hc_eq
     simp [hout] at hin
   · have hj64 : j < 2 ^ 64 := by
@@ -304,7 +412,7 @@ theorem crossFork_salt_not_derivable {Domain Commit Hash SeqId PubKey PrivKey Si
       (fun b' hb' => by rw [List.mem_singleton.mp hb']; exact hbj)
       (by rw [derivableFrom_iff_descendant]; exact ⟨_, List.mem_cons_self .., hdesc⟩)
 
-/-! ## 4. Offline guessing attacks
+/-! ## 5. Offline guessing attacks
 
 Low-entropy contents mean the attacker can enumerate candidate digests. A guess for a `B` leaf
 can be *checked* only by rebuilding a term that contains it and comparing. We model this as
@@ -504,7 +612,7 @@ theorem guessing_indistinguishable {Digest : Type} (secret : SymSeed → Prop)
     cases h₁ : R₁.eval K φ <;> cases h₂ : R₂.eval K φ <;> rw [h₁, h₂] at h <;> simp at h
     all_goals first | rfl | exact congrArg some (Msg.rename_injective secret π hπ _ _ h)
 
-/-! ## 5. End-to-end: Twin Peaks over symbolic hashes -/
+/-! ## 6. End-to-end: Twin Peaks over symbolic hashes -/
 
 /-- Symbolic hash of a tree leaf. -/
 def symLeafHash {Commit : Type} : TreeLeaf Commit SymSeed → Msg Commit
@@ -570,7 +678,7 @@ def OutsideSalt {Commit : Type} (signedTrees : List (SignedTree Nat Commit (Msg 
   ∃ st ∈ signedTrees, ∃ j c, (j, TreeLeaf.written c s) ∈ treeLeaves st.tree ∧ inFork c = false
 
 /-- **Cross-Fork Secrecy.**
-    A peer holding *all* the redacted witnesses for branch `A` (any number, from any sessions),
+    A peer holding *all* the fork witnesses for branch `A` (any number, from any sessions),
     and able to guess every possible commit digest, cannot test a single guess about branch
     `B`: every equality check it can compute from the witnesses has the same outcome when the
     contents of every leaf outside `A` are relabelled by any injective `π`.
@@ -587,9 +695,8 @@ theorem crossFork_secrecy {Commit : Type} [DecidableEq Commit]
     (hheight : ∀ st ∈ signedTrees, st.height ≤ 64)
     (inFork : Commit → Bool) (domain : Nat)
     (witnesses : List (PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)))
-    (hwit : ∀ p ∈ witnesses, p.seedMode = .revealed ∧
-        ∃ root rev, verifyProofDetail (msgOps Commit (honestSigned signedTrees)) domain p id = some (root, rev) ∧
-          ∀ t ∈ rev, inFork t.2.1 = true)
+    (hwit : ∀ p ∈ witnesses,
+        ForkWitness (msgOps Commit (honestSigned signedTrees)) signedTrees session inFork domain p)
     [DecidablePred (OutsideSalt signedTrees inFork)]
     (π : Commit → Commit) (hπ : ∀ a b, π a = π b → a = b)
     (R₁ R₂ : Recipe Commit) :
@@ -605,7 +712,7 @@ theorem crossFork_secrecy {Commit : Type} [DecidableEq Commit]
     (msgOps_collisionResistant Commit _) signedTrees (msgOps_eufCma signedTrees) session hhonest hconsistent hheight
     inFork domain witnesses hwit st hst j c s hleaf hout hder
 
-/-! ## 6. The relabelled world
+/-! ## 7. The relabelled world
 
 `crossFork_secrecy` compares `φ` with `φ.map rename`. This section shows `φ.map rename` is not an
 arbitrary term list: it is exactly the frame of the `A` witnesses in the world `W'` whose branch
@@ -1103,9 +1210,8 @@ theorem crossFork_relabelled_world [DecidableEq Commit]
     (hheight : ∀ st ∈ signedTrees, st.height ≤ 64)
     (inFork : Commit → Bool) (domain : Nat)
     (witnesses : List (PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)))
-    (hwit : ∀ p ∈ witnesses, p.seedMode = .revealed ∧
-        ∃ root rev, verifyProofDetail (msgOps Commit (honestSigned signedTrees)) domain p id =
-          some (root, rev) ∧ ∀ t ∈ rev, inFork t.2.1 = true)
+    (hwit : ∀ p ∈ witnesses,
+        ForkWitness (msgOps Commit (honestSigned signedTrees)) signedTrees session inFork domain p)
     [DecidablePred (OutsideSalt signedTrees inFork)]
     (hπ : ∀ a b, π a = π b → a = b) :
     let secret := OutsideSalt signedTrees inFork
@@ -1145,9 +1251,8 @@ theorem crossFork_worlds_indistinguishable [DecidableEq Commit]
     (hheight : ∀ st ∈ signedTrees, st.height ≤ 64)
     (inFork : Commit → Bool) (domain : Nat)
     (witnesses : List (PeakProof Nat Nat SymSeed (Msg Commit) Commit (Msg Commit)))
-    (hwit : ∀ p ∈ witnesses, p.seedMode = .revealed ∧
-        ∃ root rev, verifyProofDetail (msgOps Commit (honestSigned signedTrees)) domain p id =
-          some (root, rev) ∧ ∀ t ∈ rev, inFork t.2.1 = true)
+    (hwit : ∀ p ∈ witnesses,
+        ForkWitness (msgOps Commit (honestSigned signedTrees)) signedTrees session inFork domain p)
     [DecidablePred (OutsideSalt signedTrees inFork)]
     (hπ : ∀ a b, π a = π b → a = b) (R₁ R₂ : Recipe Commit) :
     let K := witnesses.flatMap (·.seeds)
@@ -1161,120 +1266,225 @@ theorem crossFork_worlds_indistinguishable [DecidableEq Commit]
 
 end RelabelledWorld
 
-/-! ## 7. Non-vacuity check
+/-! ## 8. Non-vacuity check
 
-One session writes `10` (branch `A`) then `20` (branch `B`). The redacted `A` witness verifies
-under `msgOps`/`honestSigned`, carries only `A`'s seed, and exposes `B` only as the salted leaf
-hash `H(20 ‖ salt₁)`. Everything here is kernel-checked: `unseal` lets the kernel unfold the
-well-founded `deriveSubseed`. -/
+Session `7` writes `10` (branch `A`) then `20` (branch `B`). Session `8` writes `11`, `12`, `13`,
+all in branch `A`. The fork hands out one witness of each seed mode:
+
+- `witnessA` (`Revealed`) is cut from session `7` and shows `B` only as `H(20 ‖ salt₁)`;
+- `witnessLoose` (`LooseStep`) and `witnessSlice` (`Prefix`) are kept verbatim from session `8`.
+  Each has a hidden leaf whose salt its seeds derive.
+
+Everything here is kernel-checked: `unseal` lets the kernel unfold the well-founded
+`deriveSubseed`. -/
+
+/-- A leaf of `buildTree f` holds `f` of its index. -/
+theorem buildTree_leaf_eq {L : Type} (f : Nat → L) :
+    ∀ (h p idx : Nat) (v : L), (idx, v) ∈ treeLeaves (buildTree f h p) → v = f idx
+  | 0, p, idx, v, hm => by
+    simp only [buildTree, treeLeaves, List.mem_singleton, Prod.mk.injEq] at hm
+    rw [hm.1, hm.2]
+  | c + 1, p, idx, v, hm => by
+    simp only [buildTree, treeLeaves, List.mem_append] at hm
+    exact hm.elim (buildTree_leaf_eq f c _ idx v) (buildTree_leaf_eq f c _ idx v)
 
 namespace CrossForkExample
 
-/-- Salt `i` of the example session, derived from root seed `7` as an honest writer would. -/
-def salt (i : Nat) : SymSeed := deriveSubseed SymSeed.left SymSeed.right 64 0 (.root 7) 0 i
+/-- The GGM node of block `b` in session `k`. -/
+def seedAt (k : Nat) (b : Peak) : SymSeed :=
+  deriveSubseed SymSeed.left SymSeed.right 64 0 (.root k) b.h b.p
 
-/-- A two-leaf tree: digest `10` at index `0` (branch `A`) and `20` at index `1` (branch `B`). -/
-def tree : DyadicTree (TreeLeaf Nat SymSeed) 1 0 :=
-  buildSequenceTree (fun i => (if i = 0 then 10 else 20, salt i)) 2 1
+/-- Salt `i` of session `k`. -/
+def salt (k i : Nat) : SymSeed := seedAt k ⟨0, i⟩
 
-/-- The example tree, signed by author `1` in domain `0`. -/
-def st : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat where
+/-- Digest `i` of session `k`: `10, 20` in session `7`, and `11, 12, 13` in session `8`. -/
+def digest (k i : Nat) : Nat := if k = 7 then (if i = 0 then 10 else 20) else 11 + i
+
+/-- The first `n` leaves of session `k`, signed by author `1` in domain `0`. -/
+def signed (k n H : Nat) (hn : n ≤ 2 ^ H) : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat where
   domain := 0
   author := 1
-  seqId  := 0
-  n      := 2
-  height := 1
-  tree   := tree
-  hn_le  := by decide
+  seqId  := k
+  n      := n
+  height := H
+  tree   := buildSequenceTree (fun i => (digest k i, salt k i)) n H
+  hn_le  := hn
   honest_unwritten := by
-    intro idx v h hle
-    simp [tree, buildSequenceTree, buildTree, treeLeaves] at h
-    omega
+    intro idx v hv hle
+    rw [buildTree_leaf_eq _ _ _ _ _ hv, ite_eq_right (by omega)]
 
-/-- The redacted witness for leaf `0`. It carries only `salt 0`, and `B`'s leaf appears only as
-  its salted hash. -/
+/-- The forked session, with `B`'s leaf at index `1`. -/
+def st : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat := signed 7 2 1 (by decide)
+
+/-- Session `8` after two leaves. -/
+def st₂ : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat := signed 8 2 1 (by decide)
+
+/-- Session `8` after three leaves. -/
+def st₃ : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat := signed 8 3 2 (by decide)
+
+/-- Every tree the honest writers signed. -/
+def trees : List (SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat) := [st, st₂, st₃]
+
+/-- Branch `B` is the commit with digest `20`. -/
+def inForkA (c : Nat) : Bool := c != 20
+
+/-- The honest signature on a tree. -/
+def sign (t : SignedTree Nat Nat (Msg Nat) SymSeed Nat Nat) : Msg Nat :=
+  .sig t.author (.signMsg t.domain (treeHash symLeafHash Msg.node t.tree) t.seqId t.height)
+
+/-- The redacted witness for `10`. It carries only `salt 7 0`, and `B`'s leaf appears only as its
+  salted hash. -/
 def witnessA : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat) where
   author      := 1
-  seqId       := 0
+  seqId       := 7
   height      := 1
   unwritten   := 0
   firstHidden := false
   runLengths  := [1, 1]
   seedMode    := .revealed
-  seeds       := [salt 0]
-  hashes      := [.leaf 20 (salt 1)]
+  seeds       := [salt 7 0]
+  hashes      := [.leaf 20 (salt 7 1)]
   entries     := [10]
-  signature   := .sig 1 (.signMsg 0 (.node (.leaf 10 (salt 0)) (.leaf 20 (salt 1))) 0 1)
+  signature   := sign st
 
-/-- Branch `A` is the commit with digest `10`. -/
-def inForkA (c : Nat) : Bool := c == 10
+/-- The loose proof for `12`. Its step seed also derives the salt of the hidden leaf `11`. -/
+def witnessLoose : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat) :=
+  mkLooseTreeProof 1 8 1 (seedAt 8 (stepBlock 2)) [.leaf 11 (salt 8 0)] 12 (sign st₂)
 
-/-- The example tree has two written leaves: digest `10` at index `0` and digest `20` at
-  index `1`. -/
-theorem tree_leaves : treeLeaves tree = [(0, .written 10 (salt 0)), (1, .written 20 (salt 1))] := rfl
+/-- A non-redacting boundary slice that reveals `11` and `12`. It keeps `cover(0, 3)`, so it also
+  carries the salt of the hidden leaf `13`. -/
+def witnessSlice : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat) where
+  author      := 1
+  seqId       := 8
+  height      := 2
+  unwritten   := 1
+  firstHidden := false
+  runLengths  := [2, 1]
+  seedMode    := .prefix
+  seeds       := (peaks 3).map (seedAt 8)
+  hashes      := [.leaf 13 (salt 8 2)]
+  entries     := [11, 12]
+  signature   := sign st₃
+
+/-- Every witness the fork hands out. -/
+def witnesses : List (PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat)) :=
+  [witnessA, witnessLoose, witnessSlice]
+
+/-- `p` verifies and reveals only commits of branch `A`, as a decidable check. -/
+def accepted (p : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat)) : Bool :=
+  (verifyProofDetail (msgOps Nat (honestSigned trees)) 0 p id).any fun r =>
+    r.2.all fun t => inForkA t.2.1
+
+/-- Unpack `accepted` into the form `ForkWitness` uses. -/
+theorem accepted_spec {p : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat)}
+    (h : accepted p = true) :
+    ∃ root rev, verifyProofDetail (msgOps Nat (honestSigned trees)) 0 p id = some (root, rev) ∧
+      ∀ t ∈ rev, inForkA t.2.1 = true := by
+  unfold accepted at h
+  cases hv : verifyProofDetail (msgOps Nat (honestSigned trees)) 0 p id with
+  | none => simp [hv] at h
+  | some r =>
+    rw [hv] at h
+    exact ⟨r.1, r.2, rfl, List.all_eq_true.mp h⟩
 
 unseal deriveSubseed in
-/-- The redacted witness for leaf `0` verifies and reveals only that leaf. Checked by kernel
-  evaluation. -/
-theorem witnessA_verifies :
-    verifyProofDetail (msgOps Nat (honestSigned [st])) 0 witnessA id =
-      some (.node (.leaf 10 (salt 0)) (.leaf 20 (salt 1)), [(0, 10, salt 0)]) := by
+/-- All three witnesses verify and reveal only `A`. Checked by kernel evaluation. -/
+theorem witnesses_accepted : witnesses.all accepted = true := by
   decide +kernel
 
-/-- The example's salts come from session root `7`, as the honest-writer hypothesis requires. -/
-theorem hhonest : ∀ st' ∈ [st], ∀ idx d s, (idx, TreeLeaf.written d s) ∈ treeLeaves st'.tree →
-    s = deriveSubseed SymSeed.left SymSeed.right 64 0 (.root ((fun _ => 7) st')) 0 idx := by
-  intro st' hst' idx d s h
-  rw [List.mem_singleton.mp hst'] at h
-  change (idx, TreeLeaf.written d s) ∈ treeLeaves tree at h
-  rw [tree_leaves] at h
-  simp only [List.mem_cons, Prod.mk.injEq, TreeLeaf.written.injEq, List.not_mem_nil, or_false] at h
-  rcases h with ⟨rfl, -, rfl⟩ | ⟨rfl, -, rfl⟩ <;> rfl
+/-- A written leaf of a signed tree holds its session's digest and salt. -/
+theorem signed_leaf {k n H : Nat} {hn : n ≤ 2 ^ H} {i d : Nat} {s : SymSeed}
+    (h : (i, TreeLeaf.written d s) ∈ treeLeaves (signed k n H hn).tree) :
+    d = digest k i ∧ s = salt k i := by
+  have := buildTree_leaf_eq _ _ _ _ _ h
+  split at this
+  · simpa using this
+  · cases this
 
-/-- The example satisfies the same-sequence consistency hypothesis: trees of one session agree on
-  every digest. -/
-theorem hconsistent : ∀ st₁ ∈ [st], ∀ st₂ ∈ [st], (fun _ => 7) st₁ = (fun _ => 7) st₂ →
-    ∀ idx c₁ s₁ c₂ s₂, (idx, TreeLeaf.written c₁ s₁) ∈ treeLeaves st₁.tree →
-      (idx, TreeLeaf.written c₂ s₂) ∈ treeLeaves st₂.tree → c₁ = c₂ := by
-  intro st₁ h₁ st₂ h₂ _ idx c₁ s₁ c₂ s₂ m₁ m₂
-  rw [List.mem_singleton.mp h₁] at m₁
-  rw [List.mem_singleton.mp h₂] at m₂
-  change _ ∈ treeLeaves tree at m₁ m₂
-  rw [tree_leaves] at m₁ m₂
-  simp only [List.mem_cons, Prod.mk.injEq, TreeLeaf.written.injEq, List.not_mem_nil, or_false] at m₁ m₂
+/-- Every index below `n` is a written leaf. -/
+theorem signed_mem {k n H : Nat} {hn : n ≤ 2 ^ H} {i : Nat} (hi : i < n) :
+    (i, TreeLeaf.written (digest k i) (salt k i)) ∈ treeLeaves (signed k n H hn).tree := by
+  have := buildTree_leaf_mem
+    (fun i => if i < n then TreeLeaf.written (digest k i) (salt k i) else .unwritten)
+    H 0 i (Nat.zero_le _) (by omega)
+  rwa [ite_eq_left hi] at this
+
+/-- Every written leaf of `trees` holds the digest and salt of its session at its index. -/
+theorem trees_leaf : ∀ t ∈ trees, ∀ i d s, (i, TreeLeaf.written d s) ∈ treeLeaves t.tree →
+    d = digest t.seqId i ∧ s = salt t.seqId i := by
+  intro t ht i d s h
+  simp only [trees, List.mem_cons, List.not_mem_nil, or_false] at ht
+  rcases ht with rfl | rfl | rfl <;> exact signed_leaf h
+
+/-- The example's salts come from its session roots, as the honest-writer hypothesis requires. -/
+theorem hhonest : ∀ t ∈ trees, ∀ i d s, (i, TreeLeaf.written d s) ∈ treeLeaves t.tree →
+    s = deriveSubseed SymSeed.left SymSeed.right 64 0 (.root t.seqId) 0 i :=
+  fun t ht i d s h => (trees_leaf t ht i d s h).2
+
+/-- Trees of one session agree on every digest. `st₂` and `st₃` share session `8`. -/
+theorem hconsistent : ∀ t₁ ∈ trees, ∀ t₂ ∈ trees, t₁.seqId = t₂.seqId →
+    ∀ i c₁ s₁ c₂ s₂, (i, TreeLeaf.written c₁ s₁) ∈ treeLeaves t₁.tree →
+      (i, TreeLeaf.written c₂ s₂) ∈ treeLeaves t₂.tree → c₁ = c₂ := by
+  intro t₁ h₁ t₂ h₂ hk i c₁ s₁ c₂ s₂ m₁ m₂
+  rw [(trees_leaf t₁ h₁ i c₁ s₁ m₁).1, (trees_leaf t₂ h₂ i c₂ s₂ m₂).1, hk]
+
+/-- Every digest of session `8` is in branch `A`. -/
+theorem inside_session8 {n H m : Nat} {hn : n ≤ 2 ^ H} (hm : m ≤ n) (h9 : n ≤ 9) :
+    ∀ i < m, ∃ c s, (i, TreeLeaf.written c s) ∈ treeLeaves (signed 8 n H hn).tree ∧
+      inForkA c = true := by
+  intro i hi
+  refine ⟨_, _, signed_mem (by omega), ?_⟩
+  change (11 + i != 20) = true
+  rw [bne_iff_ne]
   omega
 
+/-- The three witnesses are fork witnesses for branch `A`. -/
+theorem witnesses_fork : ∀ p ∈ witnesses,
+    ForkWitness (msgOps Nat (honestSigned trees)) trees (·.seqId) inForkA 0 p := by
+  intro p hp
+  refine ⟨accepted_spec (List.all_eq_true.mp witnesses_accepted p hp), ?_⟩
+  simp only [witnesses, List.mem_cons, List.not_mem_nil, or_false] at hp
+  rcases hp with rfl | rfl | rfl
+  · exact .inl rfl
+  · exact .inr ⟨st₂, by simp [trees], by decide +kernel, inside_session8 (by decide +kernel) (by decide)⟩
+  · exact .inr ⟨st₃, by simp [trees], rfl, inside_session8 (by decide) (by decide)⟩
+
 /-- **Non-vacuity, kernel-checked.** The concrete fork satisfies every hypothesis of
-    `crossFork_secrecy`, has a leaf outside `A`, and that leaf's salt stays underivable. -/
+    `crossFork_secrecy`, uses every seed mode, and has a leaf outside `A` whose salt stays
+    underivable. -/
 theorem crossFork_nonvacuous :
-    (∀ st' ∈ [st], st'.height ≤ 64) ∧
-    (∀ p ∈ [witnessA], p.seedMode = .revealed ∧
-      ∃ root rev, verifyProofDetail (msgOps Nat (honestSigned [st])) 0 p id = some (root, rev) ∧
-        ∀ t ∈ rev, inForkA t.2.1 = true) ∧
-    OutsideSalt [st] inForkA (salt 1) ∧
-    ¬ DerivableFrom witnessA.seeds (salt 1) := by
-  have hheight : ∀ st' ∈ [st], st'.height ≤ 64 := by
-    intro st' h; rw [List.mem_singleton.mp h]; decide
-  have hwit : ∀ p ∈ [witnessA], p.seedMode = .revealed ∧
-      ∃ root rev, verifyProofDetail (msgOps Nat (honestSigned [st])) 0 p id = some (root, rev) ∧
-        ∀ t ∈ rev, inForkA t.2.1 = true := by
-    intro p hp
-    rw [List.mem_singleton.mp hp]
-    refine ⟨rfl, _, _, witnessA_verifies, ?_⟩
-    intro t ht; rw [List.mem_singleton.mp ht]; rfl
-  have hout : OutsideSalt [st] inForkA (salt 1) :=
-    ⟨st, List.mem_singleton_self _, 1, 20, by
-      change _ ∈ treeLeaves tree; rw [tree_leaves]; simp, rfl⟩
-  refine ⟨hheight, hwit, hout, ?_⟩
-  have := crossFork_salt_not_derivable (msgOps Nat (honestSigned [st])) rfl rfl
-    (msgOps_collisionResistant Nat _) [st] (msgOps_eufCma [st]) (fun _ => 7) hhonest hconsistent
-    hheight inForkA 0 [witnessA] hwit st (List.mem_singleton_self _) 1 20 (salt 1)
-    (by change _ ∈ treeLeaves tree; rw [tree_leaves]; simp) rfl
-  simpa using this
+    (∀ t ∈ trees, t.height ≤ 64) ∧
+    (∀ p ∈ witnesses,
+      ForkWitness (msgOps Nat (honestSigned trees)) trees (·.seqId) inForkA 0 p) ∧
+    witnesses.map (·.seedMode) = [.revealed, .looseStep, .prefix] ∧
+    OutsideSalt trees inForkA (salt 7 1) ∧
+    ¬ DerivableFrom (witnesses.flatMap (·.seeds)) (salt 7 1) := by
+  have hheight : ∀ t ∈ trees, t.height ≤ 64 := by
+    intro t ht
+    simp only [trees, List.mem_cons, List.not_mem_nil, or_false] at ht
+    rcases ht with rfl | rfl | rfl <;> decide
+  have hst : st ∈ trees := List.mem_cons_self ..
+  have hleaf : (1, TreeLeaf.written 20 (salt 7 1)) ∈ treeLeaves st.tree := signed_mem (by decide)
+  exact ⟨hheight, witnesses_fork, rfl, ⟨st, hst, 1, 20, hleaf, rfl⟩,
+    crossFork_salt_not_derivable (msgOps Nat (honestSigned trees)) rfl rfl
+      (msgOps_collisionResistant Nat _) trees (msgOps_eufCma trees) (·.seqId) hhonest hconsistent
+      hheight inForkA 0 witnesses witnesses_fork st hst 1 20 (salt 7 1) hleaf rfl⟩
+
+/-- `witnessSlice` with the seed of its hidden block replaced by `B`'s salt. -/
+def witnessForged : PeakProof Nat Nat SymSeed (Msg Nat) Nat (Msg Nat) :=
+  { witnessSlice with seeds := [seedAt 8 ⟨1, 0⟩, salt 7 1] }
+
+unseal deriveSubseed in
+/-- **Why `VerbatimInside.seeds_honest` is a hypothesis.** Verification does not authenticate a
+    `Prefix` seed whose block reveals no leaf. `witnessForged` verifies, reveals only `A`, and is
+    cut from a sequence wholly inside `A`, but it hands over the salt of `B`'s leaf. -/
+theorem prefix_seed_unauthenticated :
+    accepted witnessForged = true ∧ DerivableFrom witnessForged.seeds (salt 7 1) :=
+  ⟨by decide +kernel, .base (by simp [witnessForged])⟩
 
 end CrossForkExample
 
-/-! ## 8. Known leak: the pre-fork leaf count
+/-! ## 9. Known leak: the pre-fork leaf count
 
 TODO(count-hiding). A redacted fork proof does *not* hide the pre-fork leaf count `n`. The
 hidden run `[r, 2^H)` is emitted as one hash per aligned block. A block that is all padding

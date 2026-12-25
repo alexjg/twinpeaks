@@ -754,7 +754,9 @@ verify the compacted proof (section 5) before discarding them.
 
 To fork an admitted history to an ancestor-closed commit set `D`:
 1. Retain verbatim any fragment wholly inside `D` (re-slicing with
-   `redact = true` if any proof extends outside `D`).
+   `redact = true` if any proof extends outside `D`). An unredacted proof
+   extends outside `D` if any leaf in its `[0, n)` is outside `D`, even a hidden
+   one: its seeds derive the salts of hidden leaves too.
 2. Drop items disjoint from `D`.
 3. Decompose straddling fragments inside `D` and slice all covering proofs with
    `redact = true`, setting `seed_mode = Revealed`, `unwritten = 0`,
@@ -766,6 +768,9 @@ To fork an admitted history to an ancestor-closed commit set `D`:
    any tracker state for the affected sequences.
    Redaction gives no protection against a party that retains such a copy, or
    that received one before the fork.
+
+When forking to `D`, a writer whose sequence has any leaf outside `D` MUST be
+retired and its `K_root` erased before any fork witness is shared.
 
 ---
 
