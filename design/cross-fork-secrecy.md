@@ -12,6 +12,16 @@ This note has two parts:
 
 ## The Game
 
+### In plain terms
+
+A history forks into two branches, `A` and `B`. The adversary writes two versions of `B`, for example "we accept the offer" and "we reject the offer". The challenger flips a secret coin to pick one, and builds the real history with it. The adversary then gets the proofs for everything in `A`, including the history from before the fork, and has to say which version of `B` was picked.
+
+The adversary does not have to reconstruct `B`: it already knows both versions word for word. This matches the real threat, because commit contents are often guessable, and the danger is that someone _confirms_ a guess. If the adversary cannot tell two versions apart that it wrote itself, it cannot confirm a guess about `B` either.
+
+Blind guessing is right half the time, so what counts is how much better than that the adversary does. Both versions must have the same number of commits in the same positions, because this note does not claim to hide the shape of `B`.
+
+### Formally
+
 `CFS` is played between a challenger, who runs every honest writer, and an adversary `𝒜`.
 
 1. `𝒜` chooses a history forked into `A` and `B`: the sequences, which leaf positions belong to each branch, and the digests of `A`'s leaves. `𝒜` also chooses _two_ digest assignments `B⁰` and `B¹` for `B`'s leaf positions. Both assignments have the same shape.
