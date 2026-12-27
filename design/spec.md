@@ -772,6 +772,10 @@ To fork an admitted history to an ancestor-closed commit set `D`:
 When forking to `D`, a writer whose sequence has any leaf outside `D` MUST be
 retired and its `K_root` erased before any fork witness is shared.
 
+Given that many versions of the tree may exist (i.e. when updating the signature
+to include more data or forking), all redacted proofs that a fork keeps from one sequence SHOULD be redacted from the same signed tree. Redacted proofs from different trees of one sequence can be compared block by block, which can leak enough information
+to narrow down their leaf counts.
+
 ---
 
 ## 9. Security and privacy
@@ -874,7 +878,8 @@ Consider the same party. From a redacted proof of height `H` it learns that
 the writer's leaf count `n` at the time of the signature satisfied
 `2^(H−1) < n <= 2^H`, and that `n` exceeds the position of the last kept
 leaf. Under the assumptions of section 9.1 the proof gives it no further
-information about `n`.
+information about `n`. This covers redacted proofs sliced from a single signed
+tree; section 9.5 covers proofs from several trees of one sequence.
 
 Redaction sets `unwritten = 0` and drops the pad, so the excised leaves and
 the padding form one hidden suffix. For every candidate `n` of the same height
@@ -907,9 +912,14 @@ A dishonest author's oversized tree can still be shown in a redacted proof
 - That it carries no prefix seeds (`seed_mode = Revealed`), which is true of
   redacted and fallback proofs alike.
 
-Other items kept in the same fork reveal what they reveal. In particular a
-proof from an earlier signature of the same sequence shows a lower bound on
-`n`, never more than the fork already implies.
+Other items kept in the same fork reveal what they reveal:
+
+- An unredacted proof from an earlier signature of the same sequence shows a
+  lower bound on `n`, never more than the fork already implies.
+- Two redacted proofs from different signatures of the same sequence reveal
+  more. A hidden block has the same hash in both only if it was fully written
+  at both signatures, so comparing the hashes narrows down the leaf counts.
+  Section 8.3 says how a fork avoids this.
 
 ### 9.6 What is out of scope
 
