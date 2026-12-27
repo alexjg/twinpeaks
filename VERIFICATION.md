@@ -3,11 +3,11 @@
 Twin Peaks has three layers of assurance. They cover different things, and
 none of them covers everything.
 
-| Layer | What it is about | Tool |
-| --- | --- | --- |
-| Lean model | The *design*: does the scheme, as a mathematical object, have the security and correctness properties claimed? | Lean 4 |
-| Verus proofs | The *Rust code*: is it free of panics and overflow, and does the verifier compute exactly what the specification says? | Verus |
-| Tests | End-to-end behaviour of the compiled crate, including the parts neither prover reaches. | `cargo test` |
+| Layer        | What it is about                                                                                                       | Tool         |
+|--------------|------------------------------------------------------------------------------------------------------------------------|--------------|
+| Lean model   | The *design*: does the scheme, as a mathematical object, have the security and correctness properties claimed?         | Lean 4       |
+| Verus proofs | The *Rust code*: is it free of panics and overflow, and does the verifier compute exactly what the specification says? | Verus        |
+| Tests        | End-to-end behaviour of the compiled crate, including the parts neither prover reaches.                                | `cargo test` |
 
 The two provers meet at the verifier. Verus proves the Rust `verify_proof`
 against the specification `spec_verify_proof`. Lean proves the security
@@ -39,31 +39,31 @@ The headline theorems are in
 The construction `twinPeaksScheme ops` is defined for an arbitrary
 `ops : CryptoOps ...`, with any seed type.
 
-| Theorem | Statement | Holds for |
-| --- | --- | --- |
-| `twinPeaks_satisfies_auth` | The construction satisfies every law of `SatisfiesAuthSpec` (below). | any seed type, under `LawfulCrypto` and `SoundCrypto` (`CollisionResistant`, `EufCma`) |
-| `twinPeaks_forkAuthenticated` | Forking an authenticated commit graph with no signing key authenticates exactly the kept commits, and every surviving proof is redacted and cannot be reunited. | any seed type, no cryptographic assumption |
-| `twinPeaks_satisfies_secrecy` | The construction satisfies every law of `SatisfiesSecrecySpec` (below). | symbolic seeds, under `SoundCrypto` and `SymbolicSeeds` |
-| `twinPeaks_satisfies_spec` | Both of the above together: every law of `SatisfiesSpec`. | symbolic seeds, under all the assumptions below |
-| `twinPeaks_forkRedactionSafe` | `twinPeaks_forkAuthenticated`, and the fork exposes no blinding secret of a discarded commit. | symbolic seeds, under all the assumptions below |
-| `forkCutsChainCleanly_holds` | In any commit graph, a fork cuts a causal chain at a single prefix, and the difference of two forks cuts it at one contiguous slice. | any commit graph |
+| Theorem                       | Statement                                                                                                                                                       | Holds for                                                                              |
+|-------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------------------------------|
+| `twinPeaks_satisfies_auth`    | The construction satisfies every law of `SatisfiesAuthSpec` (below).                                                                                            | any seed type, under `LawfulCrypto` and `SoundCrypto` (`CollisionResistant`, `EufCma`) |
+| `twinPeaks_forkAuthenticated` | Forking an authenticated commit graph with no signing key authenticates exactly the kept commits, and every surviving proof is redacted and cannot be reunited. | any seed type, no cryptographic assumption                                             |
+| `twinPeaks_satisfies_secrecy` | The construction satisfies every law of `SatisfiesSecrecySpec` (below).                                                                                         | symbolic seeds, under `SoundCrypto` and `SymbolicSeeds`                                |
+| `twinPeaks_satisfies_spec`    | Both of the above together: every law of `SatisfiesSpec`.                                                                                                       | symbolic seeds, under all the assumptions below                                        |
+| `twinPeaks_forkRedactionSafe` | `twinPeaks_forkAuthenticated`, and the fork exposes no blinding secret of a discarded commit.                                                                   | symbolic seeds, under all the assumptions below                                        |
+| `forkCutsChainCleanly_holds`  | In any commit graph, a fork cuts a causal chain at a single prefix, and the difference of two forks cuts it at one contiguous slice.                            | any commit graph                                                                       |
 
 The laws of `SatisfiesAuthSpec` are proved for any seed type, and each is also
 a separate theorem (`twinPeaks_unforgeable`, `twinPeaks_sign_complete`, ...)
 with only the hypotheses its proof uses:
 
-| Law | Meaning | Assumptions used |
-| --- | --- | --- |
-| `unforgeable` | A proof that verifies under a domain authenticates a non-empty sublist of something that author really signed in that domain. | `CollisionResistant`, `EufCma` |
-| `sign_complete` | Signing a commit appends it to the session and yields a proof that verifies for it. | `LawfulCrypto` |
-| `in_order_compacts` | In-order proofs always fold into a tracker. | `LawfulCrypto` |
-| `ingest_nonblocking` | Any verified single-commit proof that does not fold yields a standalone redacted proof instead of blocking. | none |
-| `compact_single` | A tracker with any non-zero number of commits exports one zero-hash, non-redacted, splittable proof for all of them. | none |
-| `slice_empty`, `slice_complete` | Slicing returns a verifying proof for exactly the kept commits, or nothing if none are kept. Without redaction this is promised only for a splittable proof (`isSplittable`: one that carries prefix seeds, as `slice_proof` requires); on any other proof a non-redacting slice returns nothing. | none |
-| `slice_redact_marks_redacted`, `redaction_preserved`, `redacted_cannot_reunite` | Redaction is permanent. | none |
-| `boundary_split_reunites` | Two non-redacting slices of a compact proof reunite into a compact proof for all the commits. | none |
-| `redaction_hides_count_shape` | Two sessions whose lengths need the same tree height, redacted to the same kept positions, give proofs of identical shape (height, runs, seed and hash counts). | none |
-| `newWriter_empty`, `newTracker_empty` | Fresh writers and trackers are empty. | none |
+| Law                                                                             | Meaning                                                                                                                                                                                                                                                                                           | Assumptions used               |
+|---------------------------------------------------------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|--------------------------------|
+| `unforgeable`                                                                   | A proof that verifies under a domain authenticates a non-empty sublist of something that author really signed in that domain.                                                                                                                                                                     | `CollisionResistant`, `EufCma` |
+| `sign_complete`                                                                 | Signing a commit appends it to the session and yields a proof that verifies for it.                                                                                                                                                                                                               | `LawfulCrypto`                 |
+| `in_order_compacts`                                                             | In-order proofs always fold into a tracker.                                                                                                                                                                                                                                                       | `LawfulCrypto`                 |
+| `ingest_nonblocking`                                                            | Any verified single-commit proof that does not fold yields a standalone redacted proof instead of blocking.                                                                                                                                                                                       | none                           |
+| `compact_single`                                                                | A tracker with any non-zero number of commits exports one zero-hash, non-redacted, splittable proof for all of them.                                                                                                                                                                              | none                           |
+| `slice_empty`, `slice_complete`                                                 | Slicing returns a verifying proof for exactly the kept commits, or nothing if none are kept. Without redaction this is promised only for a splittable proof (`isSplittable`: one that carries prefix seeds, as `slice_proof` requires); on any other proof a non-redacting slice returns nothing. | none                           |
+| `slice_redact_marks_redacted`, `redaction_preserved`, `redacted_cannot_reunite` | Redaction is permanent.                                                                                                                                                                                                                                                                           | none                           |
+| `boundary_split_reunites`                                                       | Two non-redacting slices of a compact proof reunite into a compact proof for all the commits.                                                                                                                                                                                                     | none                           |
+| `redaction_hides_count_shape`                                                   | Two sessions whose lengths need the same tree height, redacted to the same kept positions, give proofs of identical shape (height, runs, seed and hash counts).                                                                                                                                   | none                           |
+| `newWriter_empty`, `newTracker_empty`                                           | Fresh writers and trackers are empty.                                                                                                                                                                                                                                                             | none                           |
 
 "None" means the law holds for every `ops`: it carries verification from
 given proofs (or a tracker's verified state) to the results, and says nothing
@@ -71,15 +71,36 @@ about who signed what.
 
 The laws of `SatisfiesSecrecySpec` are proved for symbolic seeds only:
 
-| Law | Meaning |
-| --- | --- |
-| `redaction_confidential` | The blinding secret of an excluded commit cannot be derived from a redacted proof's exposed secrets. |
+| Law                            | Meaning                                                                                                                                                 |
+|--------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------|
+| `redaction_confidential`       | The blinding secret of an excluded commit cannot be derived from a redacted proof's exposed secrets.                                                    |
 | `redaction_hides_count_opaque` | Every hidden hash of a redacted proof covers at least one position whose secret cannot be derived from the proof: an excised commit's salt, or the pad. |
-| `canDerive_mem` | Exposed secrets are derivable (so the derivation relation is not vacuous). |
+| `canDerive_mem`                | Exposed secrets are derivable (so the derivation relation is not vacuous).                                                                              |
 
 `redaction_hides_count_shape` and `redaction_hides_count_opaque` together
 are count hiding as one law; `SatisfiesSpec.redaction_hides_count` states that
 conjunction and derives it from the two fields.
+
+#### Cross-fork secrecy
+
+Redaction confidentiality is about one proof. Cross-fork secrecy is about all
+the proofs a fork hands out: a peer that holds every witness for the kept
+branch `A`, from any number of sequences, cannot test a guess about the
+contents of the other branch `B`. A witness is either redacted, or an
+unredacted proof all of whose leaves are in `A`. This is not a law of
+`SatisfiesSpec`. The theorems are in
+[`lean/TwinPeaks/Impl/CrossFork.lean`](lean/TwinPeaks/Impl/CrossFork.lean):
+
+| Theorem                                                            | Statement                                                                                                                                                             | Holds for                                                                                             |
+|--------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------|-------------------------------------------------------------------------------------------------------|
+| `crossFork_salt_not_derivable`                                     | The seeds and pads of all the witnesses together derive no salt of a leaf outside `A`.                                                                                | symbolic seeds, any other primitives, under `SoundCrypto` and the assumptions on honest writers below |
+| `crossFork_secrecy`                                                | Every equality test the peer can compute from the witnesses has the same outcome when the contents of every leaf outside `A` are relabelled by an injective function. | symbolic seeds, hashes and signatures (`msgOps`), under the assumptions on honest writers below       |
+| `crossFork_relabelled_world`, `crossFork_worlds_indistinguishable` | The relabelled view is what the same witnesses look like in a world where `B` holds the relabelled contents, and the two worlds pass the same equality tests.         | as `crossFork_secrecy`                                                                                |
+| `CrossForkExample.crossFork_nonvacuous`                            | A concrete fork with a witness of each seed mode and a hidden `B` leaf satisfies the hypotheses.                                                                      | the example                                                                                           |
+
+[`design/cross-fork-secrecy.md`](design/cross-fork-secrecy.md) builds on these
+theorems to bound the advantage of a computational adversary in the
+random-oracle model. That argument is written by hand. No prover checks it.
 
 ### What is assumed
 
@@ -112,6 +133,27 @@ in addition, `SymbolicSeeds`:
 - `padSeparated` says the pad is not a GGM seed or a descendant of one. It
   stands for the pad being derived under its own key (`K_PAD`).
 
+The cross-fork secrecy theorems do not use `SymbolicSeeds`. They state their
+assumptions on honest writers directly:
+
+- Every salt of a tree is derived from the root seed of its sequence
+  (`hhonest`), and so is its pad (`hpad`).
+  `crossFork_salt_not_derivable` assumes only that no pad derives a salt
+  (`hpadSep`).
+- Trees of the same sequence agree on the commit at each index
+  (`hconsistent`), because a sequence is append-only.
+- Tree heights are at most 64 (`hheight`), so every leaf has its own salt. The
+  verifier rejects heights `≥ 64`.
+- An unredacted witness carries the seeds its writer derived
+  (`VerbatimInside.seeds_honest`). Verification does not check this for a seed
+  whose block reveals no leaf: `CrossForkExample.prefix_seed_unauthenticated`
+  is a proof that verifies and carries a salt of `B`.
+- A pad that a witness still carries is the pad of an honestly signed tree.
+
+For `crossFork_secrecy` and the two-world theorems, `CollisionResistant` and
+`EufCma` are not assumptions: they are proved for `msgOps`, where hashes are
+free constructors and a signature verifies only if an honest writer made it.
+
 How to read the authenticity results: no real hash function is injective, so
 `CollisionResistant` holds of no concrete instance, including the one built
 from the Rust crate's BLAKE3 functions. What the proofs establish is that,
@@ -130,17 +172,22 @@ distinguish all natural heights and positions; see section 5 of
 
 - Secrecy is symbolic. Seeds are terms (`SymSeed`), and "cannot be
   derived" means not reachable by the derivation rules. There are no
-  probabilities, so nothing here is an indistinguishability or
-  computational-security proof. In particular the two count-hiding laws show
+  probabilities, so nothing here is a computational-security proof. The
+  cross-fork theorems do prove two worlds indistinguishable, but only for the
+  equality tests of the symbolic model. The two count-hiding laws show
   that the leaf count influences only values built from secrets the holder
   cannot derive; they do not show that those values are indistinguishable.
   The authenticity and correctness laws do not depend on this model: they
   hold for any seed type.
 - Count hiding covers honest sessions. `redaction_hides_count_shape` is
   about proofs compacted from a tracker, which use the minimal tree height.
+- Cross-fork secrecy covers contents, not shape. Both worlds have the same leaf
+  counts, positions and heights, so these theorems do not extend count hiding
+  to several proofs.
 - Erasure is modelled, not enforced. `redaction_confidential` is about what
   a redacted proof contains. It says nothing about a party that kept an
-  unredacted copy.
+  unredacted copy. The cross-fork theorems likewise cover only the witnesses
+  the fork hands out.
 - It is a model. Byte layouts, the concrete BLAKE3 keys, and Ed25519
   strictness rules are abstracted away.
 
@@ -161,7 +208,9 @@ grep -rn 'sorry\|^axiom' lean/TwinPeaks       # expect only prose mentions
 and add `#print axioms TwinPeaks.Impl.twinPeaks_satisfies_spec` (or
 `twinPeaks_satisfies_auth`, `twinPeaks_satisfies_secrecy`,
 `twinPeaks_forkAuthenticated`, `twinPeaks_forkRedactionSafe`) at the end of
-`Refinement.lean`; Lean then lists every axiom the proof depends on. The
+`Refinement.lean`, or
+`#print axioms TwinPeaks.Impl.crossFork_worlds_indistinguishable` at the end of
+`CrossFork.lean`; Lean then lists every axiom the proof depends on. The
 expected answer is Lean's three standard ones: `propext`, `Classical.choice`
 and `Quot.sound`.
 
@@ -388,6 +437,7 @@ is deliberately regenerated.
 | Slicing succeeds on every accepted input when `keep` keeps a revealed leaf (boundary slicing: of a proof with prefix seeds) | — | proved, from structural well-formedness alone (no domain, key or signature), with the only other errors `MissingPrefixSeeds`, `UnresolvedEntry` and `EmptySlice` exactly characterized; the composition writer → slicer → `verify_proof` is machine-checked (`tracker::compose::full_proof_then_slice`) | yes |
 | Slicing reveals exactly the leaves `keep` accepted, at their original indices with their original entries | proved for any seed type, no cryptographic assumption | proved | yes |
 | A redacted proof exposes no secret of a discarded commit | proved for symbolic seeds | in part: each of its seeds is derived for a block of kept leaves | — |
+| A peer that holds all the proofs a fork hands out cannot test a guess about the contents of the other branch | proved for symbolic seeds, hashes and signatures; the random-oracle bound in `design/cross-fork-secrecy.md` is argued by hand | in part: `redact_proof` returns a `Revealed` proof with no pad that reveals only leaves `keep` accepted, and that the specification accepts if it accepts the input. No Rust function builds a whole fork, so the caller must follow `design/spec.md` §8.3 | — |
 | A redacted proof hides the pre-fork leaf count | for honest sessions: equal shape proved for any seed type, no cryptographic assumption; opacity of hidden hashes proved for symbolic seeds | equal shape proved for `redact_proof` itself: two accepted proofs of the same height, redacted to the same kept positions, give outputs with the same first-run kind, run lengths, seed count and hash count (`tracker::compose::redact_two_same_shape`); opacity is not a Verus claim | one regression test |
 | Trackers compact any prefix to one proof | proved for any seed type, no cryptographic assumption | proved: `full_proof` is accepted by the specification with the tracked root over the tracked history | yes |
 | A tracker that follows its writer admits each of the writer's steps (`admit_step` returns `Advanced`, never a fallback) | — | proved, and the composition writer → `verify_proof` → tracker is machine-checked (`tracker::compose::step_then_admit`), for a tracker whose log is the writer's and whose stored seeds come from the writer's root seed, both kept by the step; in general, exactly when the step is contiguous, its seeds pass the checks and the specification accepts its extension witness | yes |

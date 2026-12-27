@@ -14,6 +14,7 @@
 //! [`Tracker::admit_step`] falls back, the fallback form passes [`verify_proof`] with the step's
 //! root. It also states the fallback reasons of [`FrontierTracker::admit_step`] as equivalences,
 //! derived from that function's contract.
+use crate::block::{pow2, pow2_64_eq};
 use crate::compact::{reunite_proof, spec_reunited};
 use crate::domain::Domain;
 use crate::frontier_tracker::verus_proofs::{
@@ -23,7 +24,6 @@ use crate::frontier_tracker::verus_proofs::{
 use crate::frontier_tracker::{FallbackReason, FrontierTracker, StepOutcome};
 use crate::frontier_writer::verus_proofs::{spec_ext_split, spec_root_seeds};
 use crate::frontier_writer::{PreparedStep, spec_step_accepted};
-use crate::block::{pow2, pow2_64_eq};
 use crate::proof::{PeakProof, SeedMode, spec_is_loose_form, spec_leaf_span};
 use crate::slice::{KeepPredicate, redact_proof, slice_proof, spec_keep_pair};
 use crate::spec::{
