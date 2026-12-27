@@ -1,6 +1,6 @@
 # Post-quantum Twin Peaks
 
-_Status: proposal. Nothing here is implemented, and [`spec.md`](spec.md) still describes the current format._
+_Status: proposal. [`spec.md`](spec.md) already describes the version 2 hashes, author IDs, random sequence IDs and 256-bit seeds. The type changes, the ML-DSA-65 profile, batching and signing once per flush are not implemented._
 
 Twin Peaks was designed around Ed25519, which a large quantum computer would break. The post-quantum replacements have signatures 40 to 120 times larger. This note says what has to change.
 
@@ -11,8 +11,9 @@ Twin Peaks was designed around Ed25519, which a large quantum computer would bre
 3. **Proofs name the author by a 32-octet ID**, not by a public key, and the statement binds that ID.
 4. **One signature can cover many sequences.** A batch is itself a Twin Peaks sequence whose leaves are statements.
 5. **`seq_id` becomes random** instead of being derived from `K_root`.
+6. **Seeds, salts and pads grow to 256 bits.** The hash function stays BLAKE3.
 
-Items 1, 2, 3 and 5 change the format, so they belong in one version bump. Item 4 can follow separately.
+Items 1, 2, 3, 5 and 6 change the format, so they belong in one version bump. Item 4 can follow separately.
 
 ## Does the design survive large signatures?
 
@@ -22,13 +23,13 @@ This is the cost of 10,000 commits written in sessions of 50. It counts signatur
 
 | Scheme | Public key | Signature | One signature per commit | One per sequence (today) | One per batch |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Ed25519 | 32 B | 64 B | 640 KB | 25.6 KB | 12.9 KB |
-| ML-DSA-44 | 1,312 B | 2,420 B | 24.2 MB | 497 KB | 15.3 KB |
-| ML-DSA-65 | 1,952 B | 3,309 B | 33.1 MB | 675 KB | 16.2 KB |
-| ML-DSA-87 | 2,592 B | 4,627 B | 46.3 MB | 938 KB | 17.5 KB |
-| SLH-DSA-128s | 32 B | 7,856 B | 78.6 MB | 1.58 MB | 20.7 KB |
+| Ed25519 | 32 B | 64 B | 640 KB | 38.4 KB | 25.8 KB |
+| ML-DSA-44 | 1,312 B | 2,420 B | 24.2 MB | 510 KB | 28.1 KB |
+| ML-DSA-65 | 1,952 B | 3,309 B | 33.1 MB | 687 KB | 29.0 KB |
+| ML-DSA-87 | 2,592 B | 4,627 B | 46.3 MB | 951 KB | 30.4 KB |
+| SLH-DSA-128s | 32 B | 7,856 B | 78.6 MB | 1.60 MB | 33.6 KB |
 
-"One signature per commit" counts signatures only. The other columns include 64 octets per sequence (three seeds and a pad), and the last also includes 64 octets for the batch.
+"One signature per commit" counts signatures only. The other columns include 128 octets per sequence (three seeds and a pad), and the last also includes 128 octets for the batch.
 
 Two costs remain:
 
@@ -53,7 +54,7 @@ The statement extends the message of §3.4 with the author ID:
 M(D, author, seq_id, H) = BLAKE3_KEYED(K_SIGN(D), R_n || seq_id || BE1(H) || author)
 ```
 
-This is 81 octets, so it is the one hash that needs two BLAKE3 compressions instead of one. It is computed once per signature.
+This is 81 octets, so it needs two BLAKE3 compressions. It is computed once per signature.
 
 ### Why the core does not name a scheme
 
@@ -78,36 +79,110 @@ Strong unforgeability is not required: a second valid signature on the same stat
 
 The cost is that a verifier must get the public key from somewhere else, once per author. It MUST check that the key matches the ID.
 
+### Origins
+
+A proof has to say whose sequence it comes from. We call that pair its _origin_:
+
+```rust
+pub struct Origin { pub author: AuthorId, pub seq_id: SequenceId }
+
+pub struct PeakProof<R = Digest, I = Origin> { origin: I, entries: Vec<R>, /* … */ }
+
+pub trait OriginResolver<I> {
+    fn resolve(&self, reference: &I) -> Option<Origin>;
+}
+```
+
+`I` works for origins as `R` already does for entries: it is whatever reference the embedding finds convenient, and a resolver turns it into the exact octets. The hashes and the statement use only the resolved octets, so every peer computes the same values whatever its `I` is.
+
+Two references could resolve to the same origin, or a table could change. Results therefore report the resolved `Origin`, and comparisons use it, never the reference.
+
+#### In Automerge
+
+Automerge already refers to actors and authors by index, so it can use a small index for `I`. It should be an index into a table of _sequences_, not Automerge's actor index:
+
+- **An actor is not a sequence.** An actor can continue after a restart, but a sequence cannot, because `K_root` is never persisted. Rotation (§6.3) also starts a new sequence for the same actor. So one actor can own many sequences.
+- **Actor indexes move.** The actor table is sorted, so adding an actor renumbers the ones after it. A sequence table can be append-only, and then its indexes never change.
+- **Actor IDs have no fixed length.** A `SequenceId` is always 16 octets, so every hash that binds it has a fixed layout.
+
+Each entry of the sequence table holds a `seq_id` and an author. Automerge already collects all unsigned local changes into one set of signing requests, which is a natural place to [sign once per flush](#signing-once-per-flush).
+
+One thing in Automerge would have to change: each signature carries a scheme tag.
+
+### The scheme is a type parameter
+
+An embedding describes its one scheme by implementing a trait:
+
+```rust
+pub trait Scheme {
+    type VerifyingKey;
+    type Signature;
+
+    fn author_id(key: &Self::VerifyingKey) -> AuthorId;
+    fn verify(key: &Self::VerifyingKey, statement: &Statement, sig: &Self::Signature) -> bool;
+}
+```
+
+The parameter appears only on types that have something to do with signatures:
+
+| Type | Has `S: Scheme` | Reason |
+| --- | :---: | --- |
+| `PeakProof<R, I>`, `Unauthenticated<R, I>` | no | They mean the same thing whoever signed |
+| `Verified<R, I, S>`, `VerifiedBatch<S>` | yes | They record the scheme that was checked |
+| `Writer<S>`, `Tracker<S>` | yes | A tracker cannot accept a proof that was checked under another scheme |
+| `Origin`, `Statement` | no | They are hashed or signed, so every peer must agree on their octets |
+
+This is not agility. The scheme is fixed when the program is compiled, and never appears on the wire. An embedding writes `type Tracker = twinpeaks::Tracker<MlDsa65>` once.
+
+Signing is not part of the trait. A writer already prepares a step, hands out the statement, and completes the step with the signature, so the key can live in an HSM or behind an asynchronous API.
+
 ### Making the check hard to forget
 
 A core that returns success without checking a signature is easy to misuse, so the types must prevent that:
 
 ```rust
-/// A well-formed proof. Nobody has checked who authorized it.
-pub struct Unauthenticated<'a, R> { /* private */ }
+/// A well-formed proof. Nobody has checked who signed it.
+pub struct Unauthenticated<R, I> { /* private */ }
 
-pub trait Authorizer {
-    type Error;
+impl<R, I> Unauthenticated<R, I> {
+    /// Check a signature made directly on this proof's statement.
+    pub fn authenticate<S: Scheme>(
+        self,
+        key: &S::VerifyingKey,
+        sig: S::Signature,
+    ) -> Result<Verified<R, I, S>, AuthError>;
 
-    /// Check that `author` authorized `statement`.
-    fn authorize(&self, author: &AuthorId, statement: &Statement) -> Result<(), Self::Error>;
-}
-
-impl<'a, R> Unauthenticated<'a, R> {
-    /// The only way to obtain a `Verified`.
-    pub fn authenticate<A: Authorizer>(self, authorizer: &A) -> Result<Verified<'a, R>, A::Error>;
+    /// Look this proof's statement up in a batch that has already been verified.
+    pub fn authenticate_in<S: Scheme>(
+        self,
+        batch: &Arc<VerifiedBatch<S>>,
+    ) -> Result<Verified<R, I, S>, AuthError>;
 }
 ```
 
-`Unauthenticated` exposes the author ID and the statement, but not the revealed entries. Trackers keep accepting only `Verified`.
+- These two methods are the only ways to obtain a `Verified`, and `Writer` and `Tracker` accept nothing else.
+- `Unauthenticated` exposes the resolved origin and the statement, but not the revealed entries. Subduction's `Signed<T>` withholds its payload in the same way.
+- `authenticate` checks that `author_id(key)` equals the proof's author, so a scheme's implementer cannot forget to.
+- A batch is verified once, however many proofs use it. `authenticate_in` does no signature check.
 
-The writer still checks each new signature before it updates its state, so `complete_step` takes an `Authorizer` too.
+### Verified proofs keep their signature
 
-### Signatures travel next to proofs
+`PeakProof` loses its `signature` field. Slicing, redaction and reunification never look at the signature, so they no longer need to copy it.
 
-`PeakProof` loses its `signature` field. Slicing, redaction and reunification never look at the signature, so they no longer need to copy it. Several proofs that share an authorization can also carry it once.
+A peer still has to store the signature and pass it on, so `Verified` owns the proof together with the evidence for it:
+
+```rust
+pub enum Evidence<S: Scheme> {
+    Direct(S::Signature),
+    Batched(Arc<VerifiedBatch<S>>),
+}
+```
+
+Proofs from one batch share one copy. This follows Keyhive's `Verified<T>` and Subduction's `VerifiedSignature<T>`, which both keep the signed original. Today's `Verified<'a, R>` borrows the proof instead.
 
 An embedding that pairs a proof with the wrong signature gets a verification failure, not a wrong acceptance.
+
+ML-DSA signing is randomized by default, so one statement can have many valid signatures. Two proofs are "the same" when their statements and contents are equal, and equality MUST NOT depend on the signature.
 
 ## Recommended profile: ML-DSA-65
 
@@ -119,11 +194,31 @@ An embedding that pairs a proof with the wrong signature gets a verification fai
 | Author ID | `BLAKE3::derive_key("twinpeaks-v2 author ML-DSA-65", public_key)` |
 
 - **Why not ML-DSA-44?** It is 27% smaller, and it already matches the strength of our 256-bit hashes. We prefer ML-DSA-65 as a margin against better attacks on lattices. With batching, the difference is about 900 octets per batch.
-- **Why not SLH-DSA?** Its security rests only on hash functions, which makes it the conservative choice. But the smallest signature is 7,856 octets, and that variant is slow to sign, while Twin Peaks signs on every step. It suits a protocol that signs rarely.
+- **Why not SLH-DSA?** See [below](#slh-dsa).
 - **Why not CNSA 2.0?** That suite requires ML-DSA-87 and SHA-384 or SHA-512, so it rules out BLAKE3 as well. It would be a different design.
 - **Hybrids.** A protocol that wants a classical signature next to ML-DSA can define "both must verify" as its one scheme. The core does not change.
 
 The profile lives in its own crate, so that the core depends on no signature library.
+
+### SLH-DSA
+
+Twin Peaks is itself built from hashes, which makes SLH-DSA a natural candidate.
+
+In its favour:
+
+- **Fewer assumptions.** Twin Peaks already fails if its hash function does. SLH-DSA also relies only on hash functions, so nothing would depend on lattices.
+- **Small public keys.** An SLH-DSA-128 public key is 32 octets, so it can serve as the author ID directly, and no separate key distribution is needed.
+- **Batching hides its size.** In the table above, the total with batching is 33.6 KB, against 29.0 KB for ML-DSA-65.
+
+Against it:
+
+- **Signing is slow.** Twin Peaks spends tens of hashes on a step. One SLH-DSA signature takes roughly a hundred thousand to two million, depending on the variant, so the hashing that we already do pays for none of it.
+- **Live edits are large.** Until it is compacted, each step carries a signature of 7,856 octets (`128s`) or 17,088 octets (`128f`, which signs faster). ML-DSA-65 needs 3,309.
+- **The hash function differs.** The standard uses SHA-2 or SHAKE, not BLAKE3. The two share a kind of assumption, but no code.
+
+So it becomes attractive only with both [batching](#batching) and [signing once per flush](#signing-once-per-flush), when signatures are rare. Because the scheme is a parameter, a protocol can make that choice without a change to Twin Peaks.
+
+NIST's draft SP 800-230 (April 2026) adds variants with smaller signatures, limited to `2^24` signatures per key. It is not final, and the draft does not intend them for general use.
 
 ## Batching
 
@@ -158,12 +253,12 @@ A sequence's statement `M` is authorized by a batch if:
 2. `M` is one of the batch proof's revealed entries; and
 3. the author's signature on the batch statement is valid.
 
-Batches do not nest: step 3 requires a signature, not another batch.
+Batches do not nest: step 3 requires a signature, not another batch. Steps 1 and 3 are the same for every sequence in the batch, so a verifier does them once and keeps the result as a `VerifiedBatch`.
 
 ### Size
 
-- **Everything together.** A bundle that contains every sequence of a batch needs one signature, at most `16 · popcount(m)` octets of seeds and one pad, for `m` sequences. The verifier recomputes the statements, so they are not sent.
-- **One sequence alone.** Its proof needs the signature, one seed and `H` hashes, where `H` is the height of the batch tree. For 200 sequences that is 272 octets on top of the signature and header fields.
+- **Everything together.** A bundle that contains every sequence of a batch needs one signature, at most `32 · popcount(m)` octets of seeds and one pad, for `m` sequences. The verifier recomputes the statements, so they are not sent.
+- **One sequence alone.** Its proof needs the signature, one seed and `H` hashes, where `H` is the height of the batch tree. For 200 sequences that is 288 octets on top of the signature and header fields.
 
 ### Rules for the author
 
@@ -195,33 +290,42 @@ This is independent of the signature scheme, and can be a separate change.
 
 ## Hash strength against quantum attacks
 
-Grover's algorithm searches `2^k` candidates in about `2^(k/2)` sequential steps.
+With 256-bit seeds, Twin Peaks targets 128-bit security against quantum attackers, assuming BLAKE3 behaves as an ideal hash. Signatures use ML-DSA-65 (NIST level 3).
 
-| Value | Size | Attack | Verdict |
-| --- | ---: | --- | --- |
-| Node, leaf and statement hashes | 256 bits | collision | keep |
-| Seeds, salts and pads | 128 bits | Grover, about `2^64` sequential steps | keep |
-| `K_root`, through `seq_id` | 128 bits | Grover against many targets at once | **fix** |
+Grover's algorithm finds a `k`-bit secret in about `2^(k/2)` steps. The steps must run mostly in sequence: `M` machines give a speedup of only `√M`.
 
-A `2^64` search is comparable to breaking AES-128, which is NIST's category 1. It must run mostly in sequence, because Grover gains little from parallel hardware.
+| Value | Size | What an attacker must do | Classical | Quantum |
+| --- | ---: | --- | ---: | ---: |
+| `K_root`, seeds, salts and pads | 256 bits | guess the secret | `2^256` | `2^128` |
+| The same, before this change | 128 bits | guess the secret | `2^128` | `2^64` |
+| Node, leaf and statement hashes | 256 bits | find a second preimage | `2^256` | `2^128` |
+| Node, leaf and statement hashes | 256 bits | find a collision | `2^128` | about `2^128` in practice |
+
+- **Why the seeds grow.** They were the one place where a quantum attacker did clearly better than `2^128`. They protect redacted commits, and an attacker can store a proof today and attack it later. The cost is 16 more octets for each seed and pad, and a second compression for each leaf hash.
+- **Collisions.** Quantum algorithms that find a collision in fewer steps exist on paper, but they need very large memories. Once the hardware is counted, none is known to beat the classical attack. A collision also helps only an author who wants to show two histories, which §9.2 already puts out of scope. An outsider who wants to forge a proof needs a second preimage.
+
+### Why BLAKE3 stays
+
+For 256-bit outputs, BLAKE3 and cSHAKE256 have the same generic strength in every row above. BLAKE3 is much faster in software. Keccak has a larger margin (24 rounds against 7) and is a NIST standard, but we know of no attack that makes this matter here.
+
+A longer BLAKE3 output would add nothing: its authors state that outputs beyond 256 bits give no additional security.
 
 ### `seq_id` must not be a hash of `K_root`
 
-Seeds, salts and leaf hashes all bind `seq_id`, so a guess can be checked against only one sequence. There is one exception:
+Seeds, salts and leaf hashes all bind `seq_id`, so a guess can be checked against only one sequence. Version 1 had an exception:
 
 ```text
 seq_id = BLAKE3_KEYED(K_SEQ, K_root)[0..16]
 ```
 
-`seq_id` is public, and nothing else goes into this hash. An attacker who collects `S` sequence IDs can check one guess for `K_root` against all of them. Finding _some_ `K_root` then takes about `2^128 / S` classical steps, or about `2^64 / √S` quantum steps. For a billion sequences that is about `2^98` and `2^49`. A recovered `K_root` exposes every salt of its sequence.
+`seq_id` is public, and nothing else goes into this hash. An attacker who collects `S` sequence IDs can check one guess for `K_root` against all of them. With a 128-bit `K_root`, finding _some_ `K_root` takes about `2^128 / S` classical steps, or about `2^64 / √S` quantum steps. For a billion sequences that is about `2^98` and `2^49`. A 256-bit `K_root` puts both out of reach, but the loss is easy to avoid altogether. A recovered `K_root` exposes every salt of its sequence.
 
-§9.3 currently says that collecting proofs from many sequences does not help an attacker. That is true of seeds and salts, but not of `K_root`.
-
-The fix is to choose `seq_id` at random, independently of `K_root`, and to bind it into the pad, which is the only other hash of `K_root` that lacks it:
+The fix is to choose `seq_id` at random, independently of `K_root`, and to bind it into the pad and the padding hashes, which also lacked it:
 
 ```text
 seq_id = 16 uniformly random octets
-pad_n  = BLAKE3_KEYED(K_PAD, K_root || seq_id || BE8(n))[0..16]
+pad_n  = BLAKE3_KEYED(K_PAD, K_root || seq_id || BE8(n))
+U(pad_n, h, p) = BLAKE3_KEYED(K_UNWRITTEN, pad_n || seq_id || BE1(h) || BE8(p))
 ```
 
 `K_SEQ` is no longer needed. A writer still draws both values fresh, and never persists `K_root`.
@@ -232,6 +336,8 @@ The cross-fork secrecy bound counts classical queries. A quantum adversary can q
 
 ## Alternatives considered
 
+- **The signature as a parameter of `PeakProof`.** It would keep each proof and its signature in one value, but every proof in a batch would need its own copy or reference, and slicing would have to pass it through.
+- **Actor IDs as sequence IDs.** They look alike, because Automerge's default actor ID is also 16 random octets. But an actor can own several sequences, and two sequences must never share an ID.
 - **One log per author.** A single tree for all of an author's commits needs only one signature. But two writers cannot append at the same time without a lock, and in our measurements proofs for older commits were 35–75% larger. Batching gets most of the saving and keeps writers independent.
 - **Certified session keys.** The long-term key signs a short-lived key for each session. This does not help: every session then stores a key _and_ a signature.
 - **Aggregate signatures.** We know of no standardized way to aggregate ML-DSA signatures. Proof systems that could do it are large and complex.
@@ -240,13 +346,13 @@ The cross-fork secrecy bound counts classical queries. A quantum adversary can q
 ## Effect on the existing proofs
 
 - **Lean.** The key and signature types are already abstract, so an author ID and an authorization fit in their place. The signing hash gains an argument, the sequence ID becomes a free value instead of a hash, and the pad binds it.
-- **Verus.** The Ed25519 contracts leave the trusted base. `verify_proof` is proved to return the right statement, and `Verified` means that the `Authorizer` accepted it. Each `Authorizer` becomes something its own author has to justify.
+- **Verus.** The Ed25519 contracts leave the trusted base. `verify_proof` is proved to return the right statement, and `Verified` means that `S::verify` accepted it, directly or through a batch. Each `Scheme` becomes something its own author has to justify.
 - **Test vectors.** All of them change.
 
 ## Order of work
 
 1. Update `spec.md`: statements, author IDs, random `seq_id`, and `v2` context strings throughout.
-2. Update the Lean model, then the Rust core and its Verus proofs.
+2. Update the Lean model, then the Rust core and its Verus proofs. Since every BLAKE3 context string changes anyway, consider Keyhive's convention: a fixed path with a version and date, and a compile-time check that no two are the same.
 3. Add the ML-DSA-65 profile crate and new test vectors.
 4. Add batching: spec, Lean unforgeability proof, Rust.
 5. After the cross-fork secrecy work is merged, extend it to batches.
