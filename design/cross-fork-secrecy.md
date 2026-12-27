@@ -21,30 +21,21 @@ This note has two parts:
    - an unredacted proof kept verbatim ([§8.3 step 1](spec.md#83-forking-and-redaction)), if every leaf in its `[0, n)` is inside `A`, hidden leaves included.
 4. `𝒜` outputs a guess `b'`. Its advantage is `|Pr[b' = b] − 1/2|`.
 
-For example, with one sequence of five leaves that forks after leaf 2:
+For example, `𝒜` might choose one sequence of five leaves that forks after leaf 2. History runs left to right, and the tree holds only one of the two `B` assignments:
 
 ```mermaid
-flowchart TB
-    subgraph choose["1. 𝒜 chooses the history"]
-        direction LR
-        subgraph A["Branch A: one set of digests"]
-            direction LR
-            a0["leaf 0<br/>a₀"] --> a1["leaf 1<br/>a₁"] --> a2["leaf 2<br/>a₂"]
-        end
-        subgraph B1["Branch B, assignment B¹"]
-            direction LR
-            y3["leaf 3<br/>y₃"] --> y4["leaf 4<br/>y₄"]
-        end
-        subgraph B0["Branch B, assignment B⁰"]
-            direction LR
-            x3["leaf 3<br/>x₃"] --> x4["leaf 4<br/>x₄"]
-        end
-        a2 -. "if b = 1" .-> y3
-        a2 -. "if b = 0" .-> x3
+flowchart LR
+    subgraph A["Branch A"]
+        a0["leaf 0<br/>a₀"] --> a1["leaf 1<br/>a₁"] --> a2["leaf 2<br/>a₂"]
     end
-    choose --> C["2. Challenger flips secret b,<br/>then builds and signs<br/>the tree over A and Bᵇ"]
-    C --> W["3. 𝒜 gets witnesses for A:<br/>a₀, a₁, a₂ and their salts.<br/>B appears only as hashes"]
-    W --> G["4. 𝒜 guesses b"]
+    subgraph B1["Branch B, assignment B¹"]
+        y3["leaf 3<br/>y₃"] --> y4["leaf 4<br/>y₄"]
+    end
+    subgraph B0["Branch B, assignment B⁰"]
+        x3["leaf 3<br/>x₃"] --> x4["leaf 4<br/>x₄"]
+    end
+    a2 -.-> y3
+    a2 -.-> x3
 
     classDef inA fill:#d5e8f7,stroke:#2b6ca3,color:#10222f
     classDef inB fill:#fbe3cf,stroke:#b8621b,color:#2f1c0c
