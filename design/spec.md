@@ -754,7 +754,9 @@ verify the compacted proof (section 5) before discarding them.
 
 To fork an admitted history to an ancestor-closed commit set `D`:
 1. Retain verbatim any fragment wholly inside `D` (re-slicing with
-   `redact = true` if any proof extends outside `D`).
+   `redact = true` if any proof extends outside `D`). An unredacted proof
+   extends outside `D` if any leaf in its `[0, n)` is outside `D`, even a hidden
+   one: its seeds derive the salts of hidden leaves too.
 2. Drop items disjoint from `D`.
 3. Decompose straddling fragments inside `D` and slice all covering proofs with
    `redact = true`, setting `seed_mode = Revealed`, `unwritten = 0`,
@@ -766,6 +768,13 @@ To fork an admitted history to an ancestor-closed commit set `D`:
    any tracker state for the affected sequences.
    Redaction gives no protection against a party that retains such a copy, or
    that received one before the fork.
+
+When forking to `D`, a writer whose sequence has any leaf outside `D` MUST be
+retired and its `K_root` erased before any fork witness is shared.
+
+Given that many versions of the tree may exist (i.e. when updating the signature
+to include more data or forking), all redacted proofs that a fork keeps from one sequence SHOULD be redacted from the same signed tree. Redacted proofs from different trees of one sequence can be compared block by block, which can leak enough information
+to narrow down their leaf counts.
 
 ---
 
@@ -858,13 +867,19 @@ hashing assumption of section 9.1. Testing a guess therefore requires guessing a
   one of them reveals the salt of the other. The same applies to the pad.
   Section 6.4 exists to prevent this.
 
+_Cross-fork secrecy_ extends this from one proof to all of them. Holding every
+redacted witness for one branch of a fork reveals nothing about the digests of
+the other branch beyond its shape, even when digests are guessable. The
+argument is in [`cross-fork-secrecy.md`](cross-fork-secrecy.md).
+
 ### 9.4 Count hiding
 
 Consider the same party. From a redacted proof of height `H` it learns that
 the writer's leaf count `n` at the time of the signature satisfied
 `2^(H−1) < n <= 2^H`, and that `n` exceeds the position of the last kept
 leaf. Under the assumptions of section 9.1 the proof gives it no further
-information about `n`.
+information about `n`. This covers redacted proofs sliced from a single signed
+tree; section 9.5 covers proofs from several trees of one sequence.
 
 Redaction sets `unwritten = 0` and drops the pad, so the excised leaves and
 the padding form one hidden suffix. For every candidate `n` of the same height
@@ -897,9 +912,14 @@ A dishonest author's oversized tree can still be shown in a redacted proof
 - That it carries no prefix seeds (`seed_mode = Revealed`), which is true of
   redacted and fallback proofs alike.
 
-Other items kept in the same fork reveal what they reveal. In particular a
-proof from an earlier signature of the same sequence shows a lower bound on
-`n`, never more than the fork already implies.
+Other items kept in the same fork reveal what they reveal:
+
+- An unredacted proof from an earlier signature of the same sequence shows a
+  lower bound on `n`, never more than the fork already implies.
+- Two redacted proofs from different signatures of the same sequence reveal
+  more. A hidden block has the same hash in both only if it was fully written
+  at both signatures, so comparing the hashes narrows down the leaf counts.
+  Section 8.3 says how a fork avoids this.
 
 ### 9.6 What is out of scope
 

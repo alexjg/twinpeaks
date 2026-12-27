@@ -13,6 +13,9 @@ namespace TwinPeaks.VerusSpec
 variable {Domain Digest Hash Seed SeqId PubKey PrivKey Sig : Type}
 variable [Inhabited Digest] [Inhabited Hash] [Inhabited Seed]
 
+-- Many lemmas need only some of the `Inhabited` instances above.
+set_option linter.unusedSectionVars false
+
 /-! ## Machine-integer round trips -/
 
 theorem u8_rt {h : Nat} (hh : h ≤ 63) : (UInt8.ofNat h).toNat = h := by
@@ -74,8 +77,8 @@ theorem spec_cover_eq : ∀ (rem pos : Nat), spec_cover pos rem = (cover pos rem
     · simp [h0]
     · have hle := stepHeight_pow_le pos rem (by omega)
       have hpos := Nat.two_pow_pos (stepHeight pos rem)
-      simp only [h0, if_false, spec_step_height_eq, pow2_eq]
-      rw [dif_neg (by omega)]
+      simp only [h0, ite_false, spec_step_height_eq, pow2_eq]
+      rw [dite_eq_right (by omega)]
       simp [ih (rem - 2 ^ stepHeight pos rem) (by omega), toBlock]
 
 theorem pow_le_63 {h : Nat} (hle : 2 ^ h ≤ 2 ^ 63) : h ≤ 63 :=
@@ -456,7 +459,7 @@ theorem spec_header_valid_iff (P : AbstractPeakProof PubKey SeqId Seed Hash Dige
     rw [List.all_map]; rfl
   have e4 : ∀ {α : Type} (l : List α), l.length ≥ 1 ↔ (!l.isEmpty) = true := by
     intro α l; cases l <;> simp
-  simp only [e1, e2, e3, e4, List.isEmpty_map, decide_eq_true_eq, and_assoc]
+  simp only [e1, e2, e3, e4, List.isEmpty_map, and_assoc]
   constructor
   · rintro ⟨a, b, c, d, e, f, g, h, i, j, k⟩; exact ⟨a, decide_eq_true b, decide_eq_true c, d, f, g, h, i, e, j, k⟩
   · rintro ⟨a, b, c, d, f, g, h, i, e, j, k⟩; exact ⟨a, of_decide_eq_true b, of_decide_eq_true c, d, e, f, g, h, i, j, k⟩

@@ -879,7 +879,7 @@ theorem verifyProof_sound_blocks
                   ops.verify proof.author
                     (ops.hashSign domain r proof.seqId proof.height)
                     proof.signature) = true
-              · simp only [hcond, ↓reduceIte, Option.some.injEq, Prod.mk.injEq] at hver
+              · simp only [hcond, ↓reduceIte] at hver
                 rcases hver with ⟨rfl, rfl⟩
                 simp only [Bool.and_eq_true, beq_iff_eq] at hcond
                 rcases hcond with ⟨rfl, hsig⟩
@@ -1277,7 +1277,7 @@ theorem looseTree_verifies
   | zero =>
     have hh_eq : treeHeight 1 = 0 := by unfold treeHeight; simp
     have hhdr : headerChecksOk ops proof = true := by
-      simp [headerChecksOk, proof, mkLooseTreeProof, sumLengths, n, hh_eq, hlaw.valid_pubOf,
+      simp [headerChecksOk, proof, mkLooseTreeProof, sumLengths, hh_eq, hlaw.valid_pubOf,
         mkPad_isSome]
     have hwc : wideCoverForProof proof = some (some [(sb, stepSeed)], []) := by
       unfold wideCoverForProof; dsimp only [proof, mkLooseTreeProof]
@@ -1482,6 +1482,6 @@ theorem convertLooseToFallback_verifies
             dsimp only [n, sb] at hparse_eq
             rw [hparse_eq]
             exact hver
-          · simp only [hcond, ↓reduceIte] at hwc_raw; cases hwc_raw
+          · simp only [hcond] at hwc_raw; cases hwc_raw
 
 end TwinPeaks

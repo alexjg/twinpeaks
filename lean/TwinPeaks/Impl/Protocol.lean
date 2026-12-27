@@ -177,7 +177,7 @@ theorem appendWriterStep_preserves_valid {Digest PubKey : Type}
     have hmap_ad : adopted.map (LeafEntry.digest ∘ LeafEntry.mk false) = adopted := by
       induction adopted with
       | nil => rfl
-      | cons hd tl ih => simp [List.map_cons, Function.comp_def, ih]
+      | cons hd tl ih => simp [List.map_cons, Function.comp_def]
     rw [hmap_ad]
     refine DistinctList.append (DistinctList.append hv.s3_nodup had_nodup ?_)
         (DistinctList.cons (by simp) DistinctList.nil) ?_
