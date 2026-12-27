@@ -20,7 +20,7 @@ A `Writer` is one signing session; a `Tracker` follows one session on a peer. Bo
 ```rust
 use ed25519_dalek::{Signer, SigningKey};
 use twinpeaks::{
-    Digest, Domain, IdentityResolver, PublicKey, RootSeed, Signature, StepOutcome, Tracker,
+    Digest, Domain, IdentityResolver, PublicKey, RootSeed, SequenceId, Signature, StepOutcome, Tracker,
     Writer, redact_proof_with, verify_proof,
 };
 
@@ -29,7 +29,7 @@ let author = PublicKey(sk.verifying_key().to_bytes());
 let domain = Domain::from_context(b"my-commit-graph-v1");
 
 // One in-memory signing session (for example one open tab), and a peer's tracker for it.
-let mut writer = Writer::new(domain, author, RootSeed::random().unwrap());
+let mut writer = Writer::new(domain, author, SequenceId::random().unwrap(), RootSeed::random().unwrap());
 let mut tracker = Tracker::new(domain, author, writer.seq_id());
 
 let c0 = Digest([0x01; 32]);

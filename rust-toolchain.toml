@@ -1,0 +1,14 @@
+[toolchain]
+# Development + CI toolchain. Single source of truth: the Nix flake reads
+# `channel` (`rustVersion`), and rustup reads this file on non-Nix runners.
+#
+# Pinned to the toolchain Verus 0.2026.11.02.8bf68ee is built against:
+# verification/deps_args.py builds the blake3 / ed25519-dalek / zeroize
+# rlibs that `rust_verify` links, so the two must be the same rustc.
+# The flake checks that this, nix/verus.nix and deps_args.py agree.
+#
+# This is NOT the MSRV. The MSRV is `package.rust-version` in Cargo.toml,
+# enforced by `nix run .#ci-msrv`.
+channel = "1.99.1"
+components = ["clippy", "rust-src", "rustfmt"]
+targets = ["thumbv6m-none-eabi", "wasm32-unknown-unknown"]
