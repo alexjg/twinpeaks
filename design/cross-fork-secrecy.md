@@ -5,13 +5,13 @@ history learns nothing about the _contents_ of the other branch `B`. Commit
 contents often have low entropy (short text edits, small counters), so we
 assume the adversary can enumerate every candidate digest. The 128-bit leaf
 salt is the only thing that protects a `B` leaf `H(0, i) = BLAKE3_KEYED(K_LEAF,
-d_i || salt[i])`.
+d_i || salt[i] || seq_id)`.
 
 > [!IMPORTANT]
-> `B`'s _shape_ is public: its leaf positions, the run lengths, the tree height
-> and the witnesses themselves. Only salts, and the GGM seeds that derive them,
-> are secret. See ADR-012. The leaf count is part of the shape, and today it
-> leaks: see [TODO: hiding the leaf count](#todo-hiding-the-leaf-count).
+> This note treats `B`'s _shape_ as public: its leaf positions, the run
+> lengths, the tree height and the leaf counts. Only salts, and the GGM seeds
+> that derive them, are secret. See ADR-012. Hiding the pre-fork leaf count is
+> a separate property: see [Relation to count hiding](#relation-to-count-hiding).
 
 This note has two parts:
 
@@ -52,15 +52,14 @@ model, EUF-CMA is _proved_ (`msgOps_eufCma`), not assumed.
 |------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `redacted_seeds_structure`                     | Each seed in a redacted witness is the GGM node of an aligned block, and the witness reveals every leaf of that block.                                                                                                                                       |
 | `VerbatimInside.seedInside`                    | Each seed in a verbatim `Prefix` or `LooseStep` witness is the GGM node of an aligned block of written `A` leaves.                                                                                                                                           |
-| `crossFork_salt_not_derivable`                 | The seeds of _all_ `A` witnesses, redacted or verbatim, from any number of sequences, derive no salt of any leaf outside `A`.                                                                                                                                |
+| `crossFork_salt_not_derivable`                 | The seeds and pads of _all_ `A` witnesses, redacted or verbatim, from any number of sequences, derive no salt of any leaf outside `A`.                                                                                                                       |
 | `crossFork_secrecy`                            | Every equality test the adversary can compute from the witnesses has the same outcome when the contents of every leaf outside `A` are relabelled by any injective `π`.                                                                                       |
 | `crossFork_relabelled_world`                   | The relabelled frame is exactly the frame of honest `A` witnesses in the world `W'` where `B` holds the `π`-relabelled contents. `W'` differs from `W` only in `B`'s contents, and each relabelled witness verifies in `W'` and reveals the same `A` leaves. |
 | `crossFork_worlds_indistinguishable`           | The adversary's views in `W` and `W'` pass exactly the same equality tests.                                                                                                                                                                                  |
 | `CrossForkExample.crossFork_nonvacuous`        | A concrete fork with one witness of each seed mode satisfies every hypothesis and has a hidden `B` leaf. Checked by the kernel.                                                                                                                              |
 | `CrossForkExample.prefix_seed_unauthenticated` | Counterexample: without the honest-seeds hypothesis below, a verifying `Prefix` witness can carry a `B` salt. Checked by the kernel.                                                                                                                         |
-| `CountLeak.forks_padding`                      | Counterexample to hiding the count: redacted forks with the same header still reveal `n`. Checked by the kernel. See the TODO below.                                                                                                                         |
 
-All theorems depend only on `propext`, `Classical.choice` and `Quot.sound`. The `CountLeak` theorems need only `propext` and `Quot.sound`.
+All theorems depend only on `propext`, `Classical.choice` and `Quot.sound`.
 
 The honest-writer hypotheses are:
 
@@ -73,16 +72,18 @@ The honest-writer hypotheses are:
   check this: a `Prefix` proof may hide a whole cover block, and then nothing
   binds that block's seed. The seeds of redacted witnesses need no such
   hypothesis, because each one derives a revealed leaf's salt.
+- Pads come from the same root: `pad = hashPad(K_root, n)`. A witness that
+  still carries a pad carries its writer's own. Redacted fork proofs carry none.
 
 ## Computational argument
 
 ### Model
 
-The seven keys of §2.2 are fixed public constants, and every secret (`K_root`,
-GGM seeds, salts) is part of a hash _message_, not a key. A standard PRF
+The keys of §2.2 are fixed public constants, and every secret (`K_root`, GGM
+seeds, salts, pads) is part of a hash _message_, not a key. A standard PRF
 assumption therefore does not apply. We model each `BLAKE3_KEYED(K_x, ·)` as an
-independent random oracle `O_x`, for `x ∈ {LEAF, NODE, UNWRITTEN, SIGN(D), SEQ,
-GGM_L, GGM_R}`. Each oracle returns 32 octets, truncated to 16 where §2.2 says
+independent random oracle `O_x`, for `x ∈ {LEAF, NODE, UNWRITTEN, PAD, SIGN(D),
+SEQ, GGM_L, GGM_R}`. Each oracle returns 32 octets, truncated to 16 where §2.2 says
 `[0..16]`. Ed25519 is used as a black box: a signature is a function of the
 signing key and the 32-octet message `M`.
 
@@ -119,16 +120,20 @@ holds the value of a node in `Hid`:
 
 | Oracle | Input | Secret field |
 | --- | --- | --- |
-| `O_GGM_L`, `O_GGM_R` | `seed(16) ‖ BE1(c) ‖ BE8(p)` | `seed` |
-| `O_LEAF` | `digest(32) ‖ salt(16)` | `salt` |
+| `O_GGM_L`, `O_GGM_R` | `seed(16) ‖ seq_id(16) ‖ BE1(c) ‖ BE8(p)` | `seed` |
+| `O_LEAF` | `digest(32) ‖ salt(16) ‖ seq_id(16)` | `salt` |
 | `O_SEQ` | `k_root(16)` | `k_root` |
+| `O_PAD` | `k_root(16) ‖ BE8(n)` | `k_root` |
 
-`O_NODE`, `O_UNWRITTEN` and `O_SIGN(D)` have no secret field, so their inputs
-are never private. The challenger makes exactly these private queries:
+`O_NODE`, `O_UNWRITTEN` and `O_SIGN(D)` inputs are never private: they hold no
+`Hid` value. A pad is an input of `O_UNWRITTEN`, but it is not in `Hid`, because
+it derives no salt and no digest depends on it. `𝒜` may even hold it. The
+challenger makes exactly these private queries:
 
 - the children of each `Hid` node, `Hid` or not;
 - the leaf hash of each `B` leaf;
-- `seq_id` of each sequence that has a `B` leaf, since its `K_root` is in `Hid`.
+- `seq_id` and every `pad_n` of each sequence that has a `B` leaf, since its
+  `K_root` is in `Hid`.
 
 #### Step 3: the games
 
@@ -138,8 +143,9 @@ are never private. The challenger makes exactly these private queries:
   - each `Hid` value is sampled directly as a uniform 16-octet string;
   - each private query is answered from a second table that is indexed by the
     _node_ it belongs to, not by its input bytes. This covers a `Hid` node's
-    child, a `B` leaf's hash, and a sequence's `seq_id`. So two trees of the
-    same sequence share an entry, and distinct nodes never do;
+    child, a `B` leaf's hash, a sequence's `seq_id`, and its pad at each `n`.
+    So two trees of the same sequence share an entry, and distinct nodes never
+    do;
   - the adversary's queries always go to the public table.
 
 In `G'_b`, no computation that `𝒜` can observe uses a `Hid` value. The
@@ -191,10 +197,10 @@ Order the challenger's GGM nodes top-down. When a node is
 reached, its value is one of two things:
 
 - a fresh uniform 16-octet string: a root, a `Hid` node, or a private child;
-- the truncated output of a public oracle on `parent ‖ BE1(c) ‖ BE8(p)`.
+- the truncated output of a public oracle on `parent ‖ seq_id ‖ BE1(c) ‖ BE8(p)`.
 
-In the second case the output is fresh unless an earlier node in the same
-position `(c, p)` has an equal parent value. That would already be a
+In the second case the output is fresh unless an earlier node with the same
+`seq_id` and position `(c, p)` has an equal parent value. That would already be a
 collision. So until the first collision, every value is uniform and
 independent of the earlier ones. The challenger computes at most `M ≤ 65 · L`
 nodes, since every node lies on the 65-node path to a written leaf. A birthday
@@ -214,70 +220,42 @@ Steps 4–6 together give the theorem. ∎
 
 ### Reading the bound
 
-The first term is the cost of a multi-target attack. An adversary with `q`
-hash evaluations that sees `N` hidden nodes recovers some `B` salt with
-probability about `q · N / 2^128`. For example, `N = 2^30` hidden nodes and
-`q = 2^70` queries give `2^-28`. This limit is set by the 128-bit salt and seed
-width. It is not a weakness of the GGM tree.
+The first term is a union bound over all `N` hidden nodes, and it is loose.
+Every GGM and leaf input binds the `seq_id` and a position, so one such query
+can match only one hidden node, however many sequences `𝒜` has collected.
+Only `O_SEQ` and `O_PAD` inputs lack a `seq_id`, and those can match any hidden
+`K_root`. Even the loose bound is small: `N = 2^30` hidden nodes and `q = 2^70`
+queries give at most `2^-28`. The 128-bit salt and seed width sets this limit,
+not the GGM tree.
 
-## TODO: hiding the leaf count
+## Relation to count hiding
 
-> [!WARNING]
-> A redacted fork proof does not hide the pre-fork leaf count `n`. Spec §9
-> ("Leaf count is not hidden") states this. Every related note in the repo is
-> tagged `TODO(count-hiding)`, so `rg 'count-hiding'` finds them all.
+The CFS game fixes the shape, so both worlds have the same leaf counts. Hiding
+the pre-fork leaf count `n` is a separate property, which the spec provides
+with a per-signature pad (§3.3, §9.4). `CountHiding.lean` proves that redacted
+proofs of the same height have the same shape. `redacted_hidden_blocks_blinded`
+in `Refinement.lean` proves that every hidden hash has an input the holder
+cannot derive.
 
-### The leak
+Two things remain open.
 
-The hidden run `[r, 2^H)` is emitted as one hash per aligned block (§8.1 step
-3). A block that is all padding hashes to the public constant `UNWRITTEN[h]`,
-so anyone can tell which hidden blocks are empty. `n` stays hidden only within
-the one block that holds the boundary between written leaves and padding.
-`H = tree_height(n)` reveals `n ∈ (2^(H-1), 2^H]` in all cases.
+- **Equivalence for different counts.** No theorem yet states that worlds with
+  different `n` are statically equivalent, the way `crossFork_secrecy` does for
+  different contents.
+- **Several trees of one sequence.** §9.4 covers a holder of _one_ redacted
+  proof. Redacted proofs cut from two signatures of the same sequence can be
+  compared: a block that was fully written at both has the same hash in both,
+  and any other block does not. For height-3 trees that keep the first five
+  leaves, the holder compares a proof cut at `n` with one cut at `8`:
 
-`CountLeak` in `CrossFork.lean` forks height-3 trees to their first five
-leaves:
+  | `n` | Block `[5, 6)` | Block `[6, 8)` | Holder learns   |
+  |-----|----------------|----------------|-----------------|
+  | 5   | differs        | differs        | `n = 5`         |
+  | 6   | equal          | differs        | `n ∈ {6, 7}`    |
+  | 7   | equal          | differs        | `n ∈ {6, 7}`    |
 
-| `n` | Hidden blocks    | Attacker learns |
-|-----|------------------|-----------------|
-| 5   | padding, padding | `n = 5`         |
-| 6   | leaf, padding    | `n = 6`         |
-| 7   | leaf, mixed      | `n ∈ {7, 8}`    |
-| 8   | leaf, leaf-only  | `n ∈ {7, 8}`    |
-
-All four proofs have the same header (`forks_same_header`). The CFS result
-does not depend on the count, because it treats the shape as public.
-
-### Planned fix
-
-This change needs a new wire-format version, so it will go on its own branch.
-
-1. **Fixed height.** Every tree of a sequence has the same height `H`, for
-   example `12 = log₂ K_hard`. `2^H` caps a sequence, so rotation becomes
-   required. This removes the factor-of-2 leak.
-2. **Per-tree chaff for padding.** Replace `UNWRITTEN[h]` with
-   `KEYED(K_UNWRITTEN, c_n ‖ BE1(h) ‖ BE8(p))`, where
-   `c_n = KEYED(K_PAD, K_root ‖ BE8(n))` is one chaff seed for each signed tree:
-   - unredacted proofs carry `c_n` (16 octets), so verifiers can still check
-     that `[n, 2^H)` is empty;
-   - redacted proofs drop `c_n`, so padding blocks look like any other
-     hidden hash.
-3. **One tree per sequence when forking.** Slice every fork witness of a
-   sequence from the same tree, the reunited proof of §8.2.
-
-Three traps to avoid:
-
-- **Chaff must differ per tree, so `c_n` binds `n`.** With fixed per-block
-  chaff, an older tree of the same sequence would show which blocks are still
-  padding.
-- **Chaff must not be derived from GGM nodes.** Seeds to the right of `n`
-  derive the salts of future leaves.
-- **Two straddling trees can be compared.** Blocks that are fully written are
-  equal in both, which is why rule 3 exists.
-
-The symbolic proof would add an opaque `chaff` term that cannot be derived
-without `c_n`. It would show that worlds with the same `r` and different `n`
-are statically equivalent.
+  Slicing every fork witness of a sequence from one tree, the reunited proof of
+  §8.2, avoids this. The spec does not require it yet.
 
 ## What this does not cover
 
