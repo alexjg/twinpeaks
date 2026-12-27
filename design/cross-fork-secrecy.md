@@ -3,11 +3,11 @@
 A peer that holds every fork witness for one branch `A` of a forked history learns nothing about the _contents_ of the other branch `B`. The content of commits frequently have low entropy (English text, small counters, etc), so we assume the adversary can brute force contents and compare to digests unless they are sufficiently salted. The 128-bit leaf salt is the only thing that protects a `B` leaf `H(0, i) = BLAKE3_KEYED(K_LEAF, d_i || salt[i] || seq_id)`.
 
 > [!IMPORTANT]
-> This note treats `B`'s _shape_ as public: its leaf positions, the run lengths, the tree height and the leaf counts. Only salts, and the GGM seeds that derive them, are secret. See ADR-012. Hiding the pre-fork leaf count is a separate property: see [Relation to count hiding](#relation-to-count-hiding).
+> This note treats `B`'s _shape_ as public: its leaf positions, the run lengths, the tree height and the leaf counts. Only salts, and the GGM seeds that derive them, are secret. Hiding the pre-fork leaf count is a separate property: see [Relation to count hiding](#relation-to-count-hiding).
 
 This note has two parts:
 
-- A symbolic proof, machine-checked in Lean (`lean/TwinPeaks/Impl/CrossFork.lean`).
+- A symbolic proof, machine-checked in Lean ([`lean/TwinPeaks/Impl/CrossFork.lean`](../lean/TwinPeaks/Impl/CrossFork.lean)).
 - A computational argument in the random-oracle model that builds on the symbolic proof.
 
 ## The Game
@@ -170,7 +170,7 @@ The first term is a union bound over all `N` hidden nodes, and it is loose. Ever
 
 ## Relation to count hiding
 
-The CFS game fixes the shape, so both worlds have the same leaf counts. Hiding the pre-fork leaf count `n` is a separate property, which the spec provides with a per-signature pad ([§3.3](spec.md#33-merkle-nodes-and-unwritten-padding), [§9.4](spec.md#94-count-hiding)). `CountHiding.lean` proves that redacted proofs of the same height have the same shape. `redacted_hidden_blocks_blinded` in `Refinement.lean` proves that every hidden hash has an input the holder cannot derive.
+The CFS game fixes the shape, so both worlds have the same leaf counts. Hiding the pre-fork leaf count `n` is a separate property, which the spec provides with a per-signature pad ([§3.3](spec.md#33-merkle-nodes-and-unwritten-padding), [§9.4](spec.md#94-count-hiding)). [`CountHiding.lean`](../lean/TwinPeaks/Impl/CountHiding.lean) proves that redacted proofs of the same height have the same shape. `redacted_hidden_blocks_blinded` in [`Refinement.lean`](../lean/TwinPeaks/Impl/Refinement.lean) proves that every hidden hash has an input the holder cannot derive.
 
 Two things remain open.
 
